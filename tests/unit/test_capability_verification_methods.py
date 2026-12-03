@@ -1,7 +1,7 @@
 """Unit tests for the _verify_*_capability methods in verification.py.
 
-Covers the 13 verify methods (lines 360-1341) and their alternative discovery
-helpers, plus _verify_schema_values and _get_verification_strategy.
+Covers the verify methods and their alternative discovery helpers, plus
+_verify_schema_values and _get_verification_strategy.
 """
 
 
@@ -67,7 +67,7 @@ class TestGetVerificationStrategy:
         assert verifier._get_verification_strategy("nonexistent") is None
 
     def test_returns_strategy_for_known(self, verifier):
-        strategy = verifier._get_verification_strategy("user_roles")
+        strategy = verifier._get_verification_strategy("organization_types")
         assert strategy is not None
         assert callable(strategy)
 
@@ -76,6 +76,21 @@ class TestGetVerificationStrategy:
         for name in verifier.verification_strategies:
             strategy = verifier._get_verification_strategy(name)
             assert callable(strategy), f"Strategy for {name!r} must be callable"
+
+
+# ===== user roles =====
+
+class TestUserRolesAreNotVerified:
+    """The roles a user can be granted are platform policy, not what current users happen to hold."""
+
+    @pytest.mark.asyncio
+    async def test_every_listed_role_is_kept_without_reading_users(self, verifier, mock_client):
+        roles = ["ROLE_TENANT_ADMIN", "ROLE_API_CONSUMER", "ROLE_READ_ONLY"]
+
+        verified = await verifier.verify_capabilities("customers", {"user_roles": roles})
+
+        assert verified == {"user_roles": roles}
+        mock_client.get.assert_not_awaited()
 
 
 # ===== _verify_currency_capability =====
@@ -416,89 +431,6 @@ class TestDiscoverTrialPeriodsAlternative:
         mock_client.get = AsyncMock(side_effect=RuntimeError("fail"))
         with pytest.raises(ValueError, match="Failed to discover trial periods"):
             await verifier._discover_trial_periods_alternative()
-
-
-# ===== _verify_user_role_capability =====
-
-class TestVerifyUserRoleCapability:
-
-    @pytest.mark.asyncio
-    async def test_cache_hit(self, verifier):
-        verifier._cache_capabilities("user_roles", {"ADMIN", "USER"}, "users")
-        assert await verifier._verify_user_role_capability("users", "ADMIN") is True
-
-    @pytest.mark.asyncio
-    async def test_cache_miss(self, verifier):
-        verifier._cache_capabilities("user_roles", {"ADMIN"}, "users")
-        assert await verifier._verify_user_role_capability("users", "SUPERADMIN") is False
-
-    @pytest.mark.asyncio
-    async def test_circuit_open_with_cache(self, verifier):
-        verifier._cache_capabilities("user_roles", {"ADMIN"}, "users")
-        open_circuit(verifier)
-        assert await verifier._verify_user_role_capability("users", "ADMIN") is True
-
-    @pytest.mark.asyncio
-    async def test_circuit_open_no_cache_raises(self, verifier):
-        open_circuit(verifier)
-        with pytest.raises(ValueError, match="circuit breaker open"):
-            await verifier._verify_user_role_capability("users", "ADMIN")
-
-    @pytest.mark.asyncio
-    async def test_api_discovery(self, verifier, mock_client):
-        mock_client.get = AsyncMock(return_value={
-            "data": [{"role": "ADMIN"}, {"role": "USER"}]
-        })
-        assert await verifier._verify_user_role_capability("users", "USER") is True
-
-    @pytest.mark.asyncio
-    async def test_alternative_discovery(self, verifier, mock_client):
-        # Primary returns empty, alternative finds roles in org users
-        mock_client.get = AsyncMock(side_effect=[
-            {"data": []},  # primary: users endpoint
-            {"data": [{"users": [{"role": "VIEWER"}]}]},  # alternative: organizations
-        ])
-        assert await verifier._verify_user_role_capability("users", "VIEWER") is True
-
-    @pytest.mark.asyncio
-    async def test_all_fail_raises(self, verifier, mock_client):
-        mock_client.get = AsyncMock(side_effect=[
-            {"data": []},
-            {"data": []},
-        ])
-        with pytest.raises(ValueError, match="User role verification failed"):
-            await verifier._verify_user_role_capability("users", "X")
-
-
-# ===== _discover_user_roles_alternative =====
-
-class TestDiscoverUserRolesAlternative:
-
-    @pytest.mark.asyncio
-    async def test_finds_roles_in_org_users(self, verifier, mock_client):
-        mock_client.get = AsyncMock(return_value={
-            "data": [{"users": [{"role": "ADMIN"}, {"role": "USER"}]}]
-        })
-        assert await verifier._discover_user_roles_alternative() == {"ADMIN", "USER"}
-
-    @pytest.mark.asyncio
-    async def test_finds_roles_list(self, verifier, mock_client):
-        mock_client.get = AsyncMock(return_value={
-            "data": [{"users": [{"roles": ["ADMIN", "EDITOR"]}]}]
-        })
-        assert await verifier._discover_user_roles_alternative() == {"ADMIN", "EDITOR"}
-
-    @pytest.mark.asyncio
-    async def test_empty_raises(self, verifier, mock_client):
-        mock_client.get = AsyncMock(return_value={"data": []})
-        with pytest.raises(ValueError, match="No user roles discovered"):
-            await verifier._discover_user_roles_alternative()
-
-    @pytest.mark.asyncio
-    async def test_api_error_raises(self, verifier, mock_client):
-        mock_client.get = AsyncMock(side_effect=RuntimeError("fail"))
-        with pytest.raises(ValueError, match="Failed to discover user roles"):
-            await verifier._discover_user_roles_alternative()
 
 
 # ===== _verify_organization_type_capability =====

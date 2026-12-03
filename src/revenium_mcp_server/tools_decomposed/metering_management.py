@@ -28,6 +28,7 @@ from typing import (
 )
 
 if TYPE_CHECKING:
+    from ..analytics.paging import PageInfo
     from ..auth.tenant_context import TenantContext
 from loguru import logger
 
@@ -40,7 +41,11 @@ from ..auth.tenant_scope import TenantScope, tenant_scope
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..common.tool_surface import public_tool_for, tool_call
 from ..common.tenant_scoped_store import TenantScopedStore
-from ..common.validation import validate_pagination_params
+from ..common.validation import (
+    MAX_PAGE_INDEX,
+    refuse_arguments_the_action_ignores,
+    validate_pagination_params,
+)
 from ..endpoint_registry import configured_api_base_url, get_endpoint_path
 from .unified_tool_base import ToolBase
 from ..common.error_handling import (
@@ -1226,13 +1231,26 @@ _SYNC_VALIDATED_OPTIONAL_STRING_FIELDS: Tuple[str, ...] = (
     "entrypoint",
 )
 
+# A count above 0 in any of these lets input_tokens be 0 (BACK-6573), so only
+# prompt-cache counts belong here, never output-side counts such as reasoning.
+_CACHE_TOKEN_ARGUMENTS: Tuple[str, ...] = ("cache_creation_tokens", "cache_read_tokens")
+
 # Optional token counts beyond input and output, metered as sent and 0 when
 # omitted. Validated by the output_tokens rule (>= 0, <= 10,000,000).
-_TOKEN_DETAIL_FIELDS: Tuple[str, ...] = (
-    "reasoning_tokens",
-    "cache_creation_tokens",
-    "cache_read_tokens",
-)
+_TOKEN_DETAIL_FIELDS: Tuple[str, ...] = ("reasoning_tokens", *_CACHE_TOKEN_ARGUMENTS)
+
+
+def _reports_cache_tokens(arguments: Dict[str, Any]) -> bool:
+    """True when a cache count is above 0, so input 0 is a call served wholly from the cache."""
+    return any(
+        type(arguments.get(field)) is int and arguments[field] > 0
+        for field in _CACHE_TOKEN_ARGUMENTS
+    )
+
+
+def _non_positive_input_error(value: int) -> str:
+    return f"• input_tokens: Must be a positive integer (> 0), got {value}"
+
 
 # Every field the sync fast-path validator reads. The validation cache key is
 # built from exactly these, so a cached verdict can only be reused for a payload
@@ -1472,6 +1490,93 @@ _LOOKUP_DEFAULT_PAGES = 10
 # Every page filters by transactionId, so a full page costs nothing extra.
 _LOOKUP_DEFAULT_PAGE_SIZE = PLATFORM_MAX_PAGE_SIZE
 _RECENT_DEFAULT_PAGE_SIZE = 20
+_RECENT_LOOKUP_ACTION = "lookup_recent_transactions"
+_RECENT_ANALYSIS_ACTION = "analyze_recent_transactions"
+
+
+def _recent_transactions_page(arguments: Dict[str, Any]) -> int:
+    """The page lookup_recent_transactions reads, bounded like every other paged list."""
+    page = arguments.get("page")
+    if page is None:
+        return 0
+    return int(validate_pagination_params({"page": page}, action=_RECENT_LOOKUP_ACTION)["page"])
+
+
+def _refuse_a_page_on_the_recent_analysis(arguments: Dict[str, Any]) -> None:
+    refuse_arguments_the_action_ignores(
+        _RECENT_ANALYSIS_ACTION,
+        arguments,
+        ("page",),
+        honoured_by=(_RECENT_LOOKUP_ACTION,),
+        known_actions=(_RECENT_ANALYSIS_ACTION,),
+        alternative=(
+            "It always samples the newest transactions: widen the sample with page_size, "
+            f"or read an older page with {_RECENT_LOOKUP_ACTION}"
+        ),
+    )
+
+
+def _recent_transactions_paging_lines(
+    paging: "PageInfo", rows_on_page: int, page: int, page_size: int
+) -> str:
+    """The platform total and whether more pages follow, read from the HAL page object."""
+    lines = _recent_transactions_total_line(paging)
+    if paging.number is not None and paging.total_pages is not None:
+        if paging.next_number is not None:
+            lines += _more_available_line(paging.next_number, page_size, "", "for next page")
+        return lines
+    if rows_on_page == page_size:
+        missing = "page count" if paging.total_pages is None else "page number"
+        lines += _more_available_line(
+            page + 1, page_size, f"possibly; the platform sent no {missing}. ", "to check"
+        )
+    return lines
+
+
+def _recent_transactions_total_line(paging: "PageInfo") -> str:
+    from ..analytics.paging import counted
+
+    transactions = (
+        None
+        if paging.total_elements is None
+        else counted(paging.total_elements, "transaction", "transactions")
+    )
+    pages = None if paging.total_pages is None else counted(paging.total_pages, "page", "pages")
+    if transactions is None and pages is None:
+        return "**Total**: not reported by the platform\n"
+    if transactions is None:
+        return f"**Total**: transaction count not reported, on {pages}\n"
+    if pages is None:
+        return f"**Total**: {transactions}\n"
+    return f"**Total**: {transactions} on {pages}\n"
+
+
+def _more_available_line(next_page: int, page_size: int, hedge: str, purpose: str) -> str:
+    if next_page > MAX_PAGE_INDEX:
+        return (
+            f"**More Available**: {hedge}Further rows are past page {MAX_PAGE_INDEX}, the last page "
+            "this tool can read; narrow the filters (start_date and end_date, model, provider) "
+            "to reach them\n"
+        )
+    return (
+        f"**More Available**: {hedge}Use page={next_page} with page_size={page_size} and the "
+        f"same filters {purpose}\n"
+    )
+
+
+def _empty_recent_transactions_page(paging: "PageInfo", page: int, page_size: int) -> str:
+    """Why a page holds no rows: none match, or the page is past the platform's last one."""
+    from ..analytics.paging import PageInfo, counted, past_last_page_sentence
+
+    if paging.total_pages is None or page < max(paging.total_pages, 1):
+        return "No transactions found for the specified page.\n"
+    requested = PageInfo(number=page, size=page_size, total_pages=paging.total_pages)
+    total = (
+        "transactions (count not reported)"
+        if paging.total_elements is None
+        else counted(paging.total_elements, "transaction", "transactions")
+    )
+    return past_last_page_sentence(requested, total, "and the same filters") + "\n"
 
 
 _JSON_TYPE_LABELS = ((bool, "true/false"), ((int, float), "a number"), (dict, "an object"))
@@ -2351,10 +2456,8 @@ The subscriber data structure has been updated. The old individual fields are no
                     continue
 
                 if field == "input_tokens":
-                    if value <= 0:
-                        errors.append(
-                            f"• {field}: Must be a positive integer (> 0), got {value}"
-                        )
+                    if value < 0:
+                        errors.append(_non_positive_input_error(value))
                         continue
                 elif value < 0:
                     errors.append(f"• {field}: Must be non-negative (>= 0), got {value}")
@@ -2363,6 +2466,11 @@ The subscriber data structure has been updated. The old individual fields are no
                 if value > 10_000_000:
                     errors.append(f"• {field}: Value too large ({value}), maximum is 10,000,000")
                     continue
+
+        # After the loop: string cache counts are converted to int only inside it.
+        input_tokens = arguments.get("input_tokens")
+        if type(input_tokens) is int and input_tokens == 0 and not _reports_cache_tokens(arguments):
+            errors.append(_non_positive_input_error(0))
 
         return errors
 
@@ -2780,8 +2888,9 @@ The subscriber data structure has been updated. The old individual fields are no
                     detailed_message += "• Strings: Ensure non-empty text without special characters (<, >, \", ', &)\n"
                 if any("integer" in error for error in errors):
                     detailed_message += (
-                        "• Numbers: input_tokens must be > 0; output_tokens and "
-                        "duration_ms must be >= 0\n"
+                        "• Numbers: input_tokens must be > 0, or 0 with "
+                        "cache_read_tokens or cache_creation_tokens above 0; "
+                        "output_tokens and duration_ms must be >= 0\n"
                     )
 
                 detailed_message += "\n**📚 Get Help:**\n"
@@ -3274,7 +3383,7 @@ The subscriber data structure has been updated. The old individual fields are no
                     "Use validate_model_provider() to check if your model/provider combination is supported",
                     "Use get_capabilities() to see all required and optional fields",
                     "Ensure all required fields (model, provider, input_tokens, output_tokens, duration_ms) are provided",
-                    "Check that input_tokens is greater than zero and that output_tokens and duration_ms are not negative",
+                    "Check that input_tokens is greater than zero, or zero with cache_read_tokens or cache_creation_tokens above zero, and that output_tokens and duration_ms are not negative",
                 ],
                 examples={
                     "valid_transaction": {
@@ -4965,8 +5074,7 @@ class MeteringManagement(ToolBase):
         client: ReveniumClient,
         arguments: Dict[str, Any],
     ) -> str:
-        # Extract and validate parameters
-        page = arguments.get("page", 0)
+        page = _recent_transactions_page(arguments)
         page_size_key = next(
             (key for key in _RECENT_PAGE_SIZE_KEYS if arguments.get(key) is not None),
             "page_size",
@@ -4977,24 +5085,6 @@ class MeteringManagement(ToolBase):
             arguments = arguments.copy()
             arguments["return_transaction_data"] = "summary"
         return_transaction_data = self._normalize_return_data_parameter(arguments)
-
-        # Validate parameters
-        if not isinstance(page, int) or page < 0:
-            raise create_structured_validation_error(
-                message=f"Invalid page parameter: {page}. Must be a non-negative integer.",
-                field="page",
-                value=page,
-                suggestions=[
-                    "Use page=0 for the first page",
-                    "Use page=1 for the second page, etc.",
-                    "Page numbers are 0-based (start from 0)"
-                ],
-                examples={
-                    "first_page": "lookup_recent_transactions(page=0)",
-                    "second_page": "lookup_recent_transactions(page=1)",
-                    "valid_values": [0, 1, 2, 3, 4]
-                }
-            )
 
         if not isinstance(page_size, int) or not 1 <= page_size <= _LOOKUP_MAX_PAGE_SIZE:
             raise create_structured_validation_error(
@@ -5019,15 +5109,16 @@ class MeteringManagement(ToolBase):
         # Extract completions API filter params from arguments
         filters = _extract_completions_filters(arguments)
 
-        transactions, pagination_info = await self._fetch_recent_transactions_paginated(
+        transactions, paging = await self._fetch_recent_transactions_paginated(
             client, page, page_size, filters=filters
         )
 
         response_text = "**Recent Transactions**\n\n"
-        response_text += f"**Page**: {pagination_info['page']} (size: {pagination_info['page_size']})\n"
-        response_text += f"**Found**: {pagination_info['total_found']} transactions\n"
-        if pagination_info.get('has_more'):
-            response_text += f"**More Available**: Use page={pagination_info['page'] + 1} for next page\n"
+        response_text += f"**Page**: {page} (size: {page_size})\n"
+        response_text += f"**Found**: {len(transactions)} transactions\n"
+        response_text += _recent_transactions_paging_lines(
+            paging, len(transactions), page, page_size
+        )
         response_text += _coding_assistant_scope_note(
             bool(filters.get("includeCodingAssistants")),
             transactions,
@@ -5037,7 +5128,7 @@ class MeteringManagement(ToolBase):
 
         # Display transaction data based on detail level
         if not transactions:
-            response_text += "No transactions found for the specified page.\n"
+            response_text += _empty_recent_transactions_page(paging, page, page_size)
         else:
             for i, transaction in enumerate(transactions, 1):
                 response_text += f"**{i}. Transaction {transaction.get('transactionId', 'N/A')}**\n"
@@ -5065,7 +5156,7 @@ class MeteringManagement(ToolBase):
         page: int = 0,
         page_size: int = 20,
         filters: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    ) -> Tuple[List[Dict[str, Any]], "PageInfo"]:
         """Fetch recent transactions with pagination support.
 
         Args:
@@ -5075,7 +5166,7 @@ class MeteringManagement(ToolBase):
             filters: Optional camelCase API filter params (startDate, endDate, provider, etc.)
 
         Returns:
-            Tuple of (transactions_list, pagination_metadata)
+            The page's transactions and the platform's HAL page object
         """
         endpoint = get_endpoint_path("completions")
         params = {
@@ -5104,25 +5195,12 @@ class MeteringManagement(ToolBase):
             # Legacy API structure with content
             transactions = response["content"]
 
-        # Extract pagination info from response
-        pagination_info = {
-            "page": page,
-            "page_size": page_size,
-            "total_found": len(transactions),
-            "has_more": len(transactions) == page_size,  # Assume more if we got a full page
-        }
-
-        # Add additional pagination metadata if available in response
-        if "page" in response:
-            page_data = response["page"]
-            pagination_info.update({
-                "total_elements": page_data.get("totalElements"),
-                "total_pages": page_data.get("totalPages"),
-                "has_more": not page_data.get("last", True),
-            })
+        # Imported here: the analytics package loads the capability manager, which is
+        # still initialising when the tool modules load (see common/change_history.py).
+        from ..analytics.paging import PageInfo
 
         logger.info(f"📊 Retrieved {len(transactions)} transactions for page {page}")
-        return transactions, pagination_info
+        return transactions, PageInfo.from_envelope(response)
 
     @staticmethod
     def _unwrap_session_transaction(data: Any) -> Any:
@@ -5697,6 +5775,7 @@ class MeteringManagement(ToolBase):
         re-raises for `standardized_tool_execution` so the result carries
         isError. This one does the same.
         """
+        _refuse_a_page_on_the_recent_analysis(arguments)
         # Sample size. `recent_page_size` can still arrive through the params
         # bag, but only _handle_lookup_recent_transactions honours it.
         adjustments: List[str] = []
@@ -6006,7 +6085,7 @@ get_field_documentation()
 ## **Required Fields**
 - `model` (required) - AI model identifier
 - `provider` (required) - AI provider name
-- `input_tokens` (required) - Number of input tokens
+- `input_tokens` (required) - Number of input tokens, as the provider reports them: include the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models (their prompt count, which Revenium nets the read out of); exclude it for Anthropic
 - `output_tokens` (required) - Number of output tokens
 - `duration_ms` (required) - Request duration in milliseconds
 
@@ -6293,7 +6372,7 @@ Browse recent transactions without needing specific transaction IDs. Perfect for
 *Gets 5 recent transactions with comprehensive details*
 
 ### **Parameters for Recent Transactions**
-- `page` (optional): Page number (0-based, default: 0)
+- `page` (optional): Page number (0-based, 0-""" + str(MAX_PAGE_INDEX) + """, default: 0); a larger page is refused before any request. The answer prints the platform's total and, when more pages follow, the next page to read
 - `page_size` (optional): Transactions per page (1-100, default: 20); `size` is read the same way when `page_size` is not sent
 - `return_transaction_data` (optional): Detail level - "no", "summary", "full" (default: "summary"); boolean true selects "full"
 - `include_coding_assistants` (optional): Include coding-assistant records such as Claude Code and Gemini CLI (default: true)
@@ -6317,6 +6396,7 @@ attribution actually landing?" - it is a data-quality check, not an analytics ag
 
 ### **Parameters for Field Analysis**
 - `page_size` (optional): Number of transactions to sample (1-100, default: 20)
+- `page` is not read: the sample is always the newest transactions, and a `page` sent here is refused; read an older page with `lookup_recent_transactions`
 - `include_coding_assistants` (optional): Include coding-assistant records such as Claude Code and Gemini CLI (default: true)
 - Server-side filters narrow the sample before it is analyzed. The ones this tool accepts are `query`, `model`, `provider`, `organization_name`, `agent`, `task_type`, `stop_reason`, `error_reason`, `trace_id`, `transaction_id` and `subscription_id` - a name outside that list (a date range, for one) is rejected before the action runs, so it is not offered here
 
@@ -6519,7 +6599,7 @@ main();
 ### **Required Fields**
 - `model`: String, AI model identifier (max 200 chars)
 - `provider`: String, AI provider name (max 200 chars)
-- `input_tokens`: Integer (> 0, ≤ 10,000,000) - zero is rejected, no real completion consumes no input
+- `input_tokens`: Integer (≤ 10,000,000), above 0. 0 is accepted only when `cache_read_tokens` or `cache_creation_tokens` is above 0, as an Anthropic call served wholly from the prompt cache reports it. As the provider reports them: include the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models (their prompt count, which Revenium nets the read out of); exclude it for Anthropic
 - `output_tokens`: Integer (≥ 0, ≤ 10,000,000) - zero is accepted (embeddings and errored calls legitimately return no output)
 - `duration_ms`: Integer (≥ 0, ≤ 10,000,000) - zero is accepted (republished and synthetic traces carry no measured duration)
 
@@ -6576,7 +6656,7 @@ report the flag. The pin is read-only here - it is set by a platform operator.
 ## **Common Validation Errors**
 
 ### **Field Errors**
-- **Token Counts**: `input_tokens` > 0; `output_tokens` ≥ 0
+- **Token Counts**: `input_tokens` > 0, or 0 when `cache_read_tokens` or `cache_creation_tokens` is above 0; `output_tokens` ≥ 0
 - **Duration**: Milliseconds ≥ 0
 - **String Format**: Remove `<>\"'&` characters
 - **Timestamp**: Use ISO UTC format with 'Z'
@@ -6607,7 +6687,7 @@ report the flag. The pin is read-only here - it is set by a platform operator.
 ## **Required Fields**
 - `model` (string) - AI model identifier (max 200 chars)
 - `provider` (string) - AI provider name (max 200 chars)
-- `input_tokens` (integer) - Input tokens (> 0, ≤ 10,000,000); zero is rejected
+- `input_tokens` (integer) - Input tokens (> 0, ≤ 10,000,000), or 0 when `cache_read_tokens` or `cache_creation_tokens` is above 0. As the provider reports them: include the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models (their prompt count, which Revenium nets the read out of); exclude it for Anthropic
 - `output_tokens` (integer) - Output tokens (≥ 0, ≤ 10,000,000); zero is accepted for embeddings and errored calls
 - `duration_ms` (integer) - Duration in milliseconds (≥ 0, ≤ 10,000,000); zero is accepted
 
@@ -6666,7 +6746,7 @@ report the flag. The pin is read-only here - it is set by a platform operator.
 
 ## **Validation**
 - String fields: 1-500 chars, no `<>\"'&`
-- Tokens/duration: Integers; `input_tokens` > 0, `output_tokens` and `duration_ms` ≥ 0
+- Tokens/duration: Integers; `input_tokens` > 0, or 0 when `cache_read_tokens` or `cache_creation_tokens` is above 0; `output_tokens` and `duration_ms` ≥ 0
 - Quality score: 0.0-1.0 float
 - Timestamps: ISO UTC with 'Z'
 
@@ -6700,7 +6780,7 @@ Use `validate()` before submission."""
 
 ## **Business Rules**
 - Follow AI Model Validation Process above
-- `input_tokens` must be a positive integer (> 0)
+- `input_tokens` must be a positive integer (> 0), or 0 when `cache_read_tokens` or `cache_creation_tokens` is above 0
 - `output_tokens` and `duration_ms` must be non-negative integers (≥ 0): embeddings return no output tokens and republished traces carry no measured duration, and both are metered as-is
 - Attribution fields enable customer billing and cost allocation
 - Transaction verification ensures data integrity
@@ -6708,7 +6788,7 @@ Use `validate()` before submission."""
 ## **Field Validation**
 - **Required**: `model`, `provider`, `input_tokens`, `output_tokens`, `duration_ms`
 - **String fields**: 1-500 chars, no `<>\"'&`
-- **Token counts**: `input_tokens` (> 0, ≤ 10,000,000), `output_tokens` (≥ 0, ≤ 10,000,000)
+- **Token counts**: `input_tokens` > 0, or 0 when `cache_read_tokens` or `cache_creation_tokens` is above 0 (≤ 10,000,000); `output_tokens` (≥ 0, ≤ 10,000,000)
 - **Duration**: Milliseconds (≥ 0, ≤ 10,000,000)
 - **Quality score**: Float 0.0-1.0
 - **Timestamps**: ISO UTC with 'Z' (e.g., "2025-06-16T15:30:45.123Z")
@@ -7852,7 +7932,8 @@ Use `validate()` before submission."""
                 "- **is_streamed**: Boolean (true/false)\n"
                 "- **Timestamps**: ISO UTC format ending in 'Z' (e.g., \"2025-06-16T15:30:45.123Z\")\n"
                 "- **String fields**: Non-empty, max 500 characters, no special characters (<, >, \", ', &)\n"
-                "- **Token counts**: `input_tokens` > 0; `output_tokens` >= 0 "
+                "- **Token counts**: `input_tokens` > 0, or 0 when `cache_read_tokens` "
+                "or `cache_creation_tokens` is above 0; `output_tokens` >= 0 "
                 "(zero is valid for embeddings and errored calls)\n"
                 "- **Duration**: Milliseconds >= 0\n\n"
                 "### **Integration Guide Examples**\n"
@@ -8611,7 +8692,7 @@ Use `validate()` before submission."""
                 parameters={
                     "model": "str (required) - AI model used",
                     "provider": "str (required) - AI provider",
-                    "input_tokens": "int (required) - Input token count",
+                    "input_tokens": "int (required) - Input token count; includes the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models, excludes it for Anthropic",
                     "output_tokens": "int (required) - Output token count",
                     "duration_ms": "int (required) - Request duration",
                 },
@@ -8643,7 +8724,10 @@ Use `validate()` before submission."""
                 name="Browse Recent Transactions",
                 description="Browse recent transactions with pagination. No transaction IDs required - perfect for discovery and monitoring.",
                 parameters={
-                    "page": "int (optional) - Page number for pagination (0-based, default: 0)",
+                    "page": (
+                        f"int (optional) - Page number for pagination (0-based, 0-{MAX_PAGE_INDEX}, default: 0); "
+                        "the answer prints the platform total and the next page when more follow"
+                    ),
                     "page_size": "int (optional) - Number of transactions per page (1-100, default: 20); size is read the same way when page_size is not sent",
                     "return_transaction_data": "str|bool (optional) - Detail level: 'no', 'summary', 'full' (default: 'summary'); true selects 'full'",
                     "include_coding_assistants": "bool (optional) - Include coding-assistant records such as Claude Code and Gemini CLI (default: true)",
@@ -8661,7 +8745,8 @@ Use `validate()` before submission."""
                     "Report which fields the reporting API is returning across a sample of recent "
                     "transactions - presence counts, sample values, a subscriber/credential breakdown, "
                     "fields absent from every record, and fields returned that this tool does not expect. "
-                    "A data-quality check on attribution, not a spend report."
+                    "A data-quality check on attribution, not a spend report. It always samples the "
+                    "newest transactions and refuses a page; lookup_recent_transactions reads older pages."
                 ),
                 parameters={
                     "page_size": "int (optional) - Number of transactions to sample (1-100, default: 20)",
@@ -8737,7 +8822,7 @@ Use `validate()` before submission."""
                 },
                 "input_tokens": {
                     "type": "integer",
-                    "description": "Number of input tokens - required for submit_ai_transaction (> 0, <= 10,000,000)",
+                    "description": "Input tokens, with the cache read for OpenAI, Azure, xAI, Groq, Gemini; without it for Anthropic. Required for submit_ai_transaction (> 0, <= 10M; 0 only with cache_read_tokens or cache_creation_tokens above 0)",
                 },
                 "output_tokens": {
                     "type": "integer",
@@ -8906,7 +8991,12 @@ Use `validate()` before submission."""
                 "page": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Page number for pagination (0-based, default: 0) - used with lookup_recent_transactions",
+                    "maximum": MAX_PAGE_INDEX,
+                    "description": (
+                        f"Page number for pagination (0-based, 0-{MAX_PAGE_INDEX}, default: 0) - used with "
+                        "lookup_recent_transactions, which refuses a larger page; analyze_recent_transactions "
+                        "always samples the newest transactions and refuses a page"
+                    ),
                 },
                 # Search Filters for lookup_recent_transactions and analyze_recent_transactions.
                 # All filters are sent directly to the completions API; only non-None values are included.

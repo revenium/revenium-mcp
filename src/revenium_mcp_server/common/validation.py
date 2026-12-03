@@ -3,7 +3,19 @@
 This module provides shared validation functions used across the MCP server.
 """
 
-from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    Callable,
+    Any,
+    Collection,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+)
 from ..validators import InputValidator
 from ..exceptions import ValidationError
 from .platform_paging import PLATFORM_MAX_PAGE_SIZE
@@ -11,6 +23,7 @@ from .platform_paging import PLATFORM_MAX_PAGE_SIZE
 _SAFE_INT_MAX = 2**53
 # Public alias so per-tool validators share the same ceiling.
 SAFE_INT_MAX = _SAFE_INT_MAX
+MAX_PAGE_INDEX = 10_000
 
 # Re-export common validation functions
 __all__ = [
@@ -27,6 +40,7 @@ __all__ = [
     "refuse_every_argument_the_read_ignores",
     "is_blank",
     "SAFE_INT_MAX",
+    "MAX_PAGE_INDEX",
 ]
 
 
@@ -184,7 +198,7 @@ def validate_pagination_params(arguments: Dict[str, Any], action: str) -> Dict[s
     from .error_handling import ToolError, ErrorCodes
 
     out = arguments.copy()
-    bounds = {"page": (0, 10_000), "size": (1, PLATFORM_MAX_PAGE_SIZE)}
+    bounds = {"page": (0, MAX_PAGE_INDEX), "size": (1, PLATFORM_MAX_PAGE_SIZE)}
 
     for name, (min_value, max_value) in bounds.items():
         if name not in out or out[name] is None:
@@ -518,6 +532,80 @@ def refuse_ignored_filter(filters: Any, key: str, *, listing: str, instead: str)
         f"it is not. {instead}",
         field=f"filters.{key}",
         value=filters[key],
+    )
+
+
+def filter_was_sent(raw_filters: Any, key: str, parameter: str) -> bool:
+    """Whether the caller's own ``filters`` carry a key under either spelling, null included.
+
+    apply_filter_allowlist drops a null as an unset filter, so a narrowing key whose null
+    would answer the whole list is looked up here, before that drop.
+    """
+    return isinstance(raw_filters, Mapping) and (key in raw_filters or parameter in raw_filters)
+
+
+def sent_text_filter(
+    raw_filters: Any,
+    filters: Mapping[str, Any],
+    key: str,
+    parameter: str,
+    *,
+    takes: str,
+    as_sent: Callable[[str], str] = str.strip,
+) -> Optional[str]:
+    """The text sent for a narrowing filter, or None when the caller did not send it.
+
+    Args:
+        raw_filters: The raw ``filters`` value from tool arguments (may be None)
+        filters: What apply_filter_allowlist returned for them
+        key: The snake_case name the caller may write
+        parameter: The query parameter the endpoint declares for it
+        takes: What the filter takes, for the refusal
+        as_sent: How the caller's text becomes the value sent; two spellings that
+            become the same value are one filter, not two
+
+    Raises:
+        ToolError: flagged as an error, when the key was sent with a value that is
+            not one non-blank text, a null included, or under both spellings with
+            two different values.
+    """
+    if not filter_was_sent(raw_filters, key, parameter):
+        return None
+    _refuse_two_spellings_apart(raw_filters, key, parameter, as_sent)
+    value = filters.get(parameter)
+    if not isinstance(value, str) or not value.strip():
+        refuse_text_filter(key, value, takes=takes)
+    return as_sent(value)
+
+
+def refuse_text_filter(key: str, value: Any, *, takes: str) -> NoReturn:
+    """Refuse a narrowing text filter whose value cannot narrow, naming what it takes."""
+    # Local import to avoid a circular dependency at module import time.
+    from .error_handling import raise_refusal
+
+    field = f"filters.{key}"
+    raise_refusal(f"{field} takes {takes}; got {value!r}.", field=field, value=value)
+
+
+def _refuse_two_spellings_apart(
+    raw_filters: Mapping[str, Any], key: str, parameter: str, as_sent: Callable[[str], str]
+) -> None:
+    if key not in raw_filters or parameter not in raw_filters:
+        return
+    written, platform_spelled = raw_filters[key], raw_filters[parameter]
+    if written == platform_spelled:
+        return
+    if isinstance(written, str) and isinstance(platform_spelled, str) and as_sent(written) == as_sent(platform_spelled):
+        return
+    # Local import to avoid a circular dependency at module import time.
+    from .error_handling import raise_refusal
+
+    field = f"filters.{key}"
+    raise_refusal(
+        f"{field} was sent twice with different values, as {key!r} ({written!r}) and as "
+        f"{parameter!r} ({platform_spelled!r}); send it once.",
+        field=field,
+        value={key: written, parameter: platform_spelled},
     )
 
 

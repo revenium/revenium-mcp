@@ -1689,7 +1689,7 @@ class MeteringFieldValidationManagement(ToolBase):
                 parameters={
                     "model": "str (required) - AI model name",
                     "provider": "str (required) - AI provider",
-                    "input_tokens": "int (required) - Number of input tokens",
+                    "input_tokens": "int (required) - Number of input tokens, as the provider reports them: include the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models (their prompt count, which Revenium nets the read out of); exclude it for Anthropic",
                 },
                 examples=[
                     "validate_test_data(model='gpt-4o', provider='openai', input_tokens=1500)"

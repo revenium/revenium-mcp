@@ -60,7 +60,6 @@ class CapabilityVerifier:
             # "aggregation_types": self._verify_aggregation_type_capability,  # DISABLED: Static enum
             # "rating_aggregation_types": self._verify_rating_aggregation_type_capability,  # DISABLED: Static enum
             # DYNAMIC CAPABILITIES - Verify against API
-            "user_roles": self._verify_user_role_capability,
             "organization_types": self._verify_organization_type_capability,
             "alert_types": self._verify_alert_type_capability,
             "metrics": self._verify_metric_capability,
@@ -698,86 +697,6 @@ class CapabilityVerifier:
             self._record_api_failure()
             logger.warning(f"Alternative trial period discovery failed: {e}")
             raise ValueError(f"Failed to discover trial periods from API: {str(e)}")
-
-    async def _verify_user_role_capability(self, resource_type: str, role: str) -> bool:
-        """Verify user role capability with API-only approach."""
-        try:
-            # Check circuit breaker
-            if self._is_circuit_open():
-                logger.debug(f"Circuit breaker open, using cached data for user role {role}")
-                cached_roles = self._get_cached_capabilities("user_roles", resource_type)
-                if cached_roles:
-                    return role in cached_roles
-                # No hardcoded fallback - raise error to force proper API integration
-                raise ValueError(
-                    f"User role verification unavailable - circuit breaker open and no cached data for {role}"
-                )
-
-            # Try to get from cache first (L1/L2)
-            cached_roles = self._get_cached_capabilities("user_roles", resource_type)
-            if cached_roles:
-                logger.debug(f"Using cached user roles: {len(cached_roles)} roles")
-                return role in cached_roles
-
-            # Discover user roles from API
-            logger.info(f"Discovering user roles from API for {resource_type}")
-            discovered_roles = await self._discover_capabilities_from_api(
-                capability_type="user_roles",
-                endpoint="users",
-                field_path="role",
-                resource_type=resource_type,
-            )
-
-            if discovered_roles:
-                result = role in discovered_roles
-                logger.debug(f"User role {role} verification from API discovery: {result}")
-                return result
-
-            # Alternative discovery method
-            alternative_roles = await self._discover_user_roles_alternative()
-            if alternative_roles:
-                self._cache_capabilities("user_roles", alternative_roles, resource_type)
-                return role in alternative_roles
-
-            # If all discovery methods fail, raise error to force proper API integration
-            logger.error(f"All user role discovery methods failed for {role}")
-            raise ValueError(
-                f"User role verification failed - no API discovery methods successful for {role}"
-            )
-
-        except Exception as e:
-            logger.error(f"User role verification failed for {role}: {e}")
-            # No hardcoded fallback - re-raise to force proper error handling
-            raise ValueError(f"User role verification failed for {role}: {str(e)}")
-
-    async def _discover_user_roles_alternative(self) -> Set[str]:
-        """Alternative method to discover supported user roles."""
-        try:
-            response = await self.client.get("organizations", params={"page": 0, "size": 20})
-            self._record_api_success()
-
-            roles = set()
-            if "data" in response and isinstance(response["data"], list):
-                for org in response["data"]:
-                    # Check for user roles in organization data
-                    if "users" in org and isinstance(org["users"], list):
-                        for user in org["users"]:
-                            if "role" in user:
-                                roles.add(user["role"])
-                            if "roles" in user and isinstance(user["roles"], list):
-                                roles.update(user["roles"])
-
-            if roles:
-                logger.info(f"Discovered {len(roles)} user roles: {roles}")
-                return roles
-
-            # If no roles found in API data, raise error instead of hardcoded fallback
-            raise ValueError("No user roles discovered from API - UCM integration required")
-
-        except Exception as e:
-            self._record_api_failure()
-            logger.warning(f"Alternative user role discovery failed: {e}")
-            raise ValueError(f"Failed to discover user roles from API: {str(e)}")
 
     async def _verify_organization_type_capability(self, resource_type: str, org_type: str) -> bool:
         """Verify organization type capability with API-only approach."""

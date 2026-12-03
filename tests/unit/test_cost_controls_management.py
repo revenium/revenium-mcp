@@ -7,12 +7,14 @@ summary/history/affected sub-reads, get_enforcement_rules and
 get_enforcement_rule_roster), and the introspection actions.
 """
 
+import copy
 import json
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
+    CHECK_LIMITS_NOTE,
     ENFORCEMENT_ADVISORY_ROWS_NOTE,
     ENFORCEMENT_EVENT_ROW_FIELDS_NOTE,
     ENFORCEMENT_GROUP_PAIR_NOTE,
@@ -24,15 +26,33 @@ from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
     CostControlsManager,
     CostControlsManagement,
     _build_enforcement_event_filters,
-    _coerce_parent_department_id,
+    _coerce_department_id,
     _summarize_department_blocks,
     _summarize_department_warnings,
 )
-from src.revenium_mcp_server.alerts.update_fidelity import DEPARTMENT_ALERT_FORMS
 from src.revenium_mcp_server.client import ReveniumAPIError
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
 from mcp.types import TextContent
 from tests.unit._helpers_list_heading import LIST_HEADING_CASES, heading_and_body, rows
+from tests.unit._helpers_recording_client import recording_client
+from tests.unit._helpers_registered_closures import call_through_the_boundary
+from tests.unit.check_limits_fixtures import (
+    BLOCKED_NOW_COMPUTED,
+    BLOCKED_NOW_NOT_COMPUTED,
+    BLOCKED_NOW_PARTIAL,
+    DEPARTMENT_WITH_BLOCKED_MEMBERS,
+    PERSON_BLOCKED_BY_TWO_RULES,
+    department_blocked_now_page,
+    department_under_its_own_caps,
+    person_blocked_by_four_rules,
+    person_with_switched_off_rules_and_alerts,
+    _switched_off_row,
+    person_blocked_by_more_rules_than_listed,
+    person_not_in_the_directory,
+    person_warned_until_a_date,
+    team_with_cost_controls_off,
+    person_with_unread_rules,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -55,6 +75,7 @@ def mock_client():
     client.get_enforcement_events_affected = AsyncMock()
     client.get_enforcement_rules = AsyncMock()
     client.get_enforcement_rule_roster = AsyncMock()
+    client.get_enforcement_coverage = AsyncMock()
     client.preview_department_group = AsyncMock()
     client.get_cost_control_filter_values = AsyncMock()
     client._extract_embedded_data = MagicMock()
@@ -595,6 +616,57 @@ class TestCostControlsManagerDelete:
             await cc_manager.delete_cost_control({"control_id": "cc_missing"})
         assert exc_info.value.error_code == ErrorCodes.RESOURCE_NOT_FOUND
 
+class TestPersonalLimitStillLeftOut:
+    """A personal limit another rule leaves its person out of cannot stop blocking (422)."""
+
+    _MESSAGE = (
+        "Tomas personal limit still blocks tomas@acme.com, whom Mobile monthly cap leaves out. "
+        "Put them back on that rule first."
+    )
+
+    @classmethod
+    def _refusal(cls):
+        return ReveniumAPIError(
+            f"HTTP 422: {cls._MESSAGE}",
+            status_code=422,
+            response_data={"error_data": {"status": 422, "code": "PERSONAL_LIMIT_STILL_LEFT_OUT", "message": cls._MESSAGE}},
+        )
+
+    @staticmethod
+    def _assert_left_out(error):
+        assert error.error_code == ErrorCodes.INVALID_PARAMETER
+        assert error.message == TestPersonalLimitStillLeftOut._MESSAGE
+        assert any("IS_NOT" in suggestion for suggestion in error.suggestions)
+
+    @pytest.mark.asyncio
+    async def test_switching_it_off_is_refused_with_the_reason(self, cc_manager, mock_client):
+        mock_client.update_cost_control.side_effect = self._refusal()
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_manager.update_cost_control({"control_id": "kP7wRta", "control_data": {"enabled": False}})
+
+        self._assert_left_out(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_deleting_it_is_refused_with_the_reason_not_as_missing(self, cc_manager, mock_client):
+        mock_client.delete_cost_control.side_effect = self._refusal()
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_manager.delete_cost_control({"control_id": "kP7wRta"})
+
+        self._assert_left_out(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_another_422_is_left_as_the_platform_sent_it(self, cc_manager, mock_client):
+        refusal = ReveniumAPIError(
+            "HTTP 422: bad", status_code=422, response_data={"error_data": {"code": "OTHER", "message": "bad"}}
+        )
+        mock_client.update_cost_control.side_effect = refusal
+
+        with pytest.raises(ReveniumAPIError):
+            await cc_manager.update_cost_control({"control_id": "kP7wRta", "control_data": {"enabled": False}})
+
+
 class TestCostControlsManagerEnforcementEvents:
     """Test CostControlsManager.list_enforcement_events behavior."""
 
@@ -1047,7 +1119,7 @@ class TestCostControlsManagementActions:
 # ===========================================================================
 
 
-class TestCoerceParentDepartmentId:
+class TestCoerceDepartmentId:
     """The raw numeric department id arrives as an int or as a digit string."""
 
     @pytest.mark.parametrize(
@@ -1055,20 +1127,26 @@ class TestCoerceParentDepartmentId:
         [(173, 173), ("173", 173), ("  173 ", 173), (173.0, 173), (0, 0)],
     )
     def test_numeric_forms_are_accepted(self, raw, expected):
-        assert _coerce_parent_department_id(raw) == expected
+        assert _coerce_department_id(raw) == expected
 
     @pytest.mark.parametrize("raw", [True, False, "abc", "17.5", "", "-1", -1, None, [], {}])
     def test_non_ids_are_rejected_before_the_call(self, raw):
         """Rejecting here means the caller reads "not a numeric department id"
         instead of an upstream 400 about a field they cannot see."""
         with pytest.raises(ToolError) as exc:
-            _coerce_parent_department_id(raw)
+            _coerce_department_id(raw)
         assert exc.value.error_code == ErrorCodes.INVALID_PARAMETER
 
     def test_rejection_points_at_the_department_listing(self):
         with pytest.raises(ToolError) as exc:
-            _coerce_parent_department_id("engineering")
+            _coerce_department_id("engineering")
         assert "list_departments" in json.dumps(exc.value.suggestions)
+
+    def test_rejection_names_the_field_it_was_given(self):
+        with pytest.raises(ToolError) as exc:
+            _coerce_department_id("mobile", field="department_id")
+        assert exc.value.field == "department_id"
+        assert exc.value.message.startswith("department_id must be a numeric department id")
 
 
 class TestSummarizeDepartmentBlocks:
@@ -1255,15 +1333,18 @@ class TestDepartmentDocumentationSurface:
         assert "parent_department_id" in schema["properties"]
 
     @pytest.mark.asyncio
-    async def test_department_on_alerts_is_fenced_to_the_two_budget_shapes(self, cc_mgmt):
-        """The platform admits DEPARTMENT on an alert only as one filter or as a grouping
-        with no filters (DepartmentAlertGate, BACK-5706); everything wider stays here."""
+    async def test_department_on_alerts_is_fenced_to_the_department_alert_forms(self, cc_mgmt):
+        """The platform admits DEPARTMENT on an alert only as one filter, one filter split per
+        person, or a grouping with no filters (DepartmentAlertGate, BACK-5706); combining it
+        with other filters stays here."""
         caps = await cc_mgmt._get_tool_capabilities()
         rendered = json.dumps([c.description for c in caps])
         assert "manage_alerts" in rendered
-        assert DEPARTMENT_ALERT_FORMS in rendered
+        assert "one DEPARTMENT filter on its own" in rendered
+        assert "groupBy SUBSCRIBER (split per person" in rendered
         assert "refuses DEPARTMENT on any other alert" in rendered
-        assert "cost-control-only" in rendered
+        assert "combining it with other filters is cost-control-only" in rendered
+        assert "another grouping" not in rendered
 
     @pytest.mark.asyncio
     async def test_examples_teach_the_department_notes(self, cc_mgmt):
@@ -1411,6 +1492,72 @@ class TestDepartmentDocsMatchUpstreamContract:
         text = caps[0].text
         assert "DIRECT CHILDREN" in text
         assert "organization-wide" in text
+
+
+class TestToolGuardrailsAndWarnOnlyUntilAreDocumented:
+    """BACK-6892: control_data already passes these through; the tool has to name them."""
+
+    @staticmethod
+    async def _control_data(cc_mgmt):
+        return (await cc_mgmt._get_input_schema())["properties"]["control_data"]["properties"]
+
+    @pytest.mark.asyncio
+    async def test_metric_type_names_the_tool_metrics_and_their_gate(self, cc_mgmt):
+        description = (await self._control_data(cc_mgmt))["metricType"]["description"]
+        assert "TOOL_CALL_COUNT" in description
+        assert "TOOL_COST" in description
+        assert "A rule cannot switch to or from a tool metric" in description
+        assert "guardrails on tool calls are switched on" in description
+
+    @pytest.mark.asyncio
+    async def test_group_by_names_what_it_refuses(self, cc_mgmt):
+        description = (await self._control_data(cc_mgmt))["groupBy"]["description"]
+        assert "JOB_TYPE and TOOL are not accepted" in description
+        assert "takes no groupBy" in description
+
+    @pytest.mark.asyncio
+    async def test_filter_dimension_names_job_type_and_tool(self, cc_mgmt):
+        row = (await self._control_data(cc_mgmt))["filters"]["items"]["properties"]
+        description = row["dimension"]["description"]
+        assert "JOB_TYPE matches the call's agenticJobType" in description
+        assert "filters only on TOOL, AGENT and PRODUCT" in description
+
+    @pytest.mark.asyncio
+    async def test_warn_only_until_is_declared_as_an_update_only_instant(self, cc_mgmt):
+        field = (await self._control_data(cc_mgmt))["warnOnlyUntil"]
+        assert field["type"] == ["string", "null"]
+        assert field["format"] == "date-time"
+        assert "Accepted on update only" in field["description"]
+        assert "On create, only null or an omitted field is accepted" in field["description"]
+
+    @pytest.mark.asyncio
+    async def test_warn_only_until_names_the_platforms_90_day_bound(self, cc_mgmt):
+        field = (await self._control_data(cc_mgmt))["warnOnlyUntil"]
+        assert "the instant is in the future and at most 90 days away" in field["description"]
+
+    @pytest.mark.asyncio
+    async def test_no_client_side_metric_or_dimension_enum_is_introduced(self, cc_mgmt):
+        control_data = await self._control_data(cc_mgmt)
+        assert "enum" not in control_data["metricType"]
+        assert "enum" not in control_data["groupBy"]
+        assert "enum" not in control_data["filters"]["items"]["properties"]["dimension"]
+
+    @pytest.mark.asyncio
+    async def test_capabilities_teach_tool_guardrails_and_warn_only_until(self, cc_mgmt):
+        text = (await cc_mgmt.handle_action("get_capabilities", {}))[0].text
+        assert "TOOL_CALL_COUNT and TOOL_COST count tool events" in text
+        assert '"warnOnlyUntil": "2027-01-15T00:00:00Z"' in text
+        assert '"metricType": "TOOL_COST"' in text
+        assert "historyStartsAt" in text
+
+    @pytest.mark.asyncio
+    async def test_update_sends_warn_only_until_unchanged(self, cc_manager, mock_client):
+        body = {"action": "WARN_ONLY", "warnOnlyUntil": "2027-01-15T00:00:00Z"}
+        mock_client.update_cost_control.return_value = {"id": "cc_123", **body}
+
+        await cc_manager.update_cost_control({"control_id": "cc_123", "control_data": body})
+
+        mock_client.update_cost_control.assert_awaited_once_with("cc_123", body)
 
 
 class TestFilterValuesOnTheItemSchema:
@@ -1960,6 +2107,196 @@ class TestEnforcementEventSubReads:
         ):
             with pytest.raises(ToolError):
                 await call({"group_value": "alex@example.com"})
+
+
+class TestEnforcementSummaryForOnePersonOrDepartment:
+    """BACK-6894: the summary counts one person's or one department's events, rule by rule."""
+
+    @staticmethod
+    async def _summary(cc_mgmt, mock_client, arguments, answer=None):
+        mock_client.get_enforcement_events_summary.return_value = answer or {
+            "blocked": 0, "warned": 0, "wouldBlock": 0, "wouldWarn": 0,
+            "resolvedSince": "2026-11-01T00:00:00Z", "resolvedUntil": "2026-11-30T00:00:00Z",
+        }
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+        result = await cc_mgmt.handle_action("get_enforcement_events_summary", arguments)
+        return result[0].text.split("\n\n")[0]
+
+    @pytest.mark.asyncio
+    async def test_subscriber_is_sent_on_the_summary(self, cc_mgmt, mock_client):
+        await self._summary(
+            cc_mgmt, mock_client, {"subscriber": " tom@acme.com ", "since": "2026-11-01T00:00:00Z"}
+        )
+        mock_client.get_enforcement_events_summary.assert_awaited_once_with(
+            since="2026-11-01T00:00:00Z", subscriber="tom@acme.com"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("department_id", [4211, "4211"])
+    async def test_department_id_is_sent_as_department_id(self, cc_mgmt, mock_client, department_id):
+        await self._summary(cc_mgmt, mock_client, {"department_id": department_id, "rule_id": "cc_1"})
+        mock_client.get_enforcement_events_summary.assert_awaited_once_with(
+            ruleId="cc_1", departmentId=4211
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "narrowing",
+        [
+            {"group_by": "SUBSCRIBER", "group_value": "tom@acme.com"},
+            {"query": "gpt"},
+            {"transaction_id": "txn_abc"},
+        ],
+    )
+    @pytest.mark.parametrize("subject", [{"subscriber": "tom@acme.com"}, {"department_id": 4211}])
+    async def test_a_subject_is_refused_with_a_narrowing_the_platform_refuses_it_with(
+        self, cc_mgmt, mock_client, subject, narrowing
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await self._summary(cc_mgmt, mock_client, {**subject, **narrowing})
+        assert next(iter(subject)) in exc_info.value.message
+        assert next(iter(narrowing)) in exc_info.value.message
+        mock_client.get_enforcement_events_summary.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_subscriber_and_department_id_together_are_refused(self, cc_mgmt, mock_client):
+        with pytest.raises(ToolError) as exc_info:
+            await self._summary(
+                cc_mgmt, mock_client, {"subscriber": "tom@acme.com", "department_id": 4211}
+            )
+        assert "not both" in exc_info.value.message
+        mock_client.get_enforcement_events_summary.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_blank_subscriber_is_refused(self, cc_mgmt, mock_client):
+        with pytest.raises(ToolError) as exc_info:
+            await self._summary(cc_mgmt, mock_client, {"subscriber": "  "})
+        assert exc_info.value.field == "subscriber"
+        mock_client.get_enforcement_events_summary.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_department_id_that_is_not_a_number_is_refused(self, cc_mgmt, mock_client):
+        with pytest.raises(ToolError) as exc_info:
+            await self._summary(cc_mgmt, mock_client, {"department_id": "eng"})
+        assert exc_info.value.field == "department_id"
+        mock_client.get_enforcement_events_summary.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action", ["list_enforcement_events", "get_enforcement_events_history", "get_enforcement_events_affected"]
+    )
+    async def test_the_other_event_reads_still_refuse_a_subject(self, cc_mgmt, mock_client, action):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action(action, {"subscriber": "tom@acme.com"})
+        assert "get_enforcement_events_summary" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    async def test_the_summary_still_refuses_blocked_now_offset(self, cc_mgmt, mock_client):
+        with pytest.raises(ToolError) as exc_info:
+            await self._summary(
+                cc_mgmt, mock_client, {"department_id": 4211, "blocked_now_offset": 25}
+            )
+        assert "blocked_now_offset" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    async def test_lower_bound_counts_are_named_as_such(self, cc_mgmt, mock_client):
+        header = await self._summary(
+            cc_mgmt, mock_client, {"subscriber": "tom@acme.com"},
+            answer={"blocked": 5000, "warned": 3, "distinctAffected": None, "atLeast": True,
+                    "resolvedSince": "a", "resolvedUntil": "b"},
+        )
+        assert "5000 blocked, 3 warned" in header
+        assert (
+            "At least: a rule had more events than the platform counts in one read, "
+            "so these counts are lower bounds." in header
+        )
+        assert "None" not in header
+
+    @pytest.mark.asyncio
+    async def test_a_department_too_large_for_its_members_says_only_its_own_rules_count(
+        self, cc_mgmt, mock_client
+    ):
+        header = await self._summary(
+            cc_mgmt, mock_client, {"department_id": 4211},
+            answer={"blocked": 2, "atLeast": False, "perPersonScope": "NOT_COMPUTED",
+                    "resolvedSince": "a", "resolvedUntil": "b"},
+        )
+        assert (
+            "The department is too large for its members' events to be counted, so only "
+            "the department's own rules are counted." in header
+        )
+        assert "lower bounds" not in header
+
+    @staticmethod
+    async def _summary_text(cc_mgmt, mock_client, arguments, answer):
+        mock_client.get_enforcement_events_summary.return_value = answer
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+        return (await cc_mgmt.handle_action("get_enforcement_events_summary", arguments))[0].text
+
+    TEAM_WIDE_ANSWER = {
+        "blocked": 40, "warned": 7, "wouldBlock": 0, "wouldWarn": 0, "distinctAffected": 12,
+        "resolvedSince": "2026-11-01T00:00:00Z", "resolvedUntil": "2026-11-30T00:00:00Z",
+    }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "subject, named",
+        [({"subscriber": "tom@acme.com"}, "subscriber='tom@acme.com'"), ({"department_id": 4211}, "department_id=4211")],
+    )
+    async def test_team_wide_counts_answered_to_a_subject_say_the_subject_was_not_applied(
+        self, cc_mgmt, mock_client, subject, named
+    ):
+        text = await self._summary_text(cc_mgmt, mock_client, subject, self.TEAM_WIDE_ANSWER)
+        assert text.startswith(
+            f"**Note:** the platform did not apply {named}: it answered the team's counts"
+        )
+        assert "not one person's or one department's" in text
+
+    @pytest.mark.asyncio
+    async def test_a_subjects_own_counts_carry_no_unapplied_note(self, cc_mgmt, mock_client):
+        answer = {**self.TEAM_WIDE_ANSWER, "distinctAffected": None, "atLeast": False}
+        text = await self._summary_text(cc_mgmt, mock_client, {"subscriber": "tom@acme.com"}, answer)
+        assert "did not apply" not in text
+
+    @pytest.mark.asyncio
+    async def test_team_wide_counts_asked_for_carry_no_unapplied_note(self, cc_mgmt, mock_client):
+        text = await self._summary_text(cc_mgmt, mock_client, {}, self.TEAM_WIDE_ANSWER)
+        assert "did not apply" not in text
+
+    @pytest.mark.asyncio
+    async def test_every_surface_that_teaches_the_subject_names_each_filter_it_excludes(self, cc_mgmt):
+        from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
+            _FILTERS_A_SUMMARY_SUBJECT_EXCLUDES,
+            ENFORCEMENT_SUMMARY_SUBJECT_NOTE,
+        )
+
+        properties = (await cc_mgmt._get_input_schema())["properties"]
+        summary_parameters = next(
+            capability.parameters["get_enforcement_events_summary"]
+            for capability in await cc_mgmt._get_tool_capabilities()
+            if "get_enforcement_events_summary" in capability.parameters
+        )
+        surfaces = [
+            ENFORCEMENT_SUMMARY_SUBJECT_NOTE,
+            properties["subscriber"]["description"],
+            properties["department_id"]["description"],
+            summary_parameters["subscriber"],
+            summary_parameters["department_id"],
+        ]
+        for surface in surfaces:
+            for name in _FILTERS_A_SUMMARY_SUBJECT_EXCLUDES:
+                assert name in surface
+
+    @pytest.mark.asyncio
+    async def test_members_counted_today_adds_no_clause(self, cc_mgmt, mock_client):
+        header = await self._summary(
+            cc_mgmt, mock_client, {"department_id": 4211},
+            answer={"blocked": 2, "atLeast": False, "perPersonScope": "MEMBERS_TODAY",
+                    "resolvedSince": "a", "resolvedUntil": "b"},
+        )
+        assert "too large" not in header
+        assert "lower bounds" not in header
 
 
 class TestEnforcementSubReadRendering:
@@ -2754,3 +3091,788 @@ class TestGetEnforcementRulesAdvisoryRows:
         hint = enforcement.parameters["get_enforcement_rules"]["include_advisory"]
         assert "never block" in hint
         assert "rule_id" in hint
+
+
+class TestCheckLimits:
+    """BACK-5596: check_limits answers who is blocked with the Check limits page's own read."""
+
+    @staticmethod
+    async def _check(cc_mgmt, mock_client, answer, arguments):
+        sent = copy.deepcopy(answer)
+        mock_client.get_enforcement_coverage.return_value = answer
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+        result = await cc_mgmt.handle_action("check_limits", arguments)
+        assert answer == sent, "check_limits changed the platform's answer in place"
+        header, _, body = result[0].text.partition("\n\n")
+        return header, body
+
+    @staticmethod
+    def _refusal(status, platform_message):
+        return ReveniumAPIError(
+            f"HTTP {status}: {platform_message}",
+            status_code=status,
+            response_data={"error_data": {"status": status, "message": platform_message}},
+        )
+
+    @pytest.mark.asyncio
+    async def test_header_names_blocking_rules_in_the_order_received(self, cc_mgmt, mock_client):
+        header, body = await self._check(
+            cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"subscriber": "tomas@acme.com"}
+        )
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): blocked now. Blocking rules in enforcement "
+            "order: 1. Mobile monthly cap; 2. Tomas personal limit. Figures as of 07:41:20 UTC."
+        )
+        assert json.loads(body) == PERSON_BLOCKED_BY_TWO_RULES
+        mock_client.get_enforcement_coverage.assert_awaited_once_with(
+            subscriber="tomas@acme.com", department_id=None, blocked_now_offset=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_four_rules_keep_the_engine_order_that_no_field_sort_gives(self, cc_mgmt, mock_client):
+        answer = person_blocked_by_four_rules()
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert (
+            "1. Mobile monthly cap; 2. Alpha per-person cap; 3. Opus guard; 4. Tomas personal limit."
+            in header
+        )
+        received = json.loads(body)
+        assert received == answer
+        assert [rule["ruleId"] for rule in received["verdict"]["blockingRules"]] == [
+            "mN3xpQz", "aR5kLwe", "tV4bLqe", "kP7wRta",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_warn_only_rule_with_an_end_date_reads_as_not_blocking(self, cc_mgmt, mock_client):
+        answer = person_warned_until_a_date()
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): warning crossed. Nothing is blocking. "
+            "Figures as of 07:41:20 UTC."
+        )
+        assert json.loads(body) == answer
+
+    @pytest.mark.asyncio
+    async def test_values_this_build_does_not_know_pass_through_unchanged(self, cc_mgmt, mock_client):
+        answer = person_warned_until_a_date()
+        row = answer["stack"][0]
+        row["setBy"]["role"] = "A_ROLE_ADDED_LATER"
+        row["clearOptions"].append({"option": "AN_OPTION_ADDED_LATER", "allowed": False})
+        row["aFieldAddedLater"] = {"value": 1}
+        expected = copy.deepcopy(answer)
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "warning crossed. Nothing is blocking." in header
+        assert json.loads(body) == expected
+
+    @pytest.mark.asyncio
+    async def test_the_mode_comes_from_the_subject_not_a_top_level_field(self, cc_mgmt, mock_client):
+        answer = copy.deepcopy(DEPARTMENT_WITH_BLOCKED_MEMBERS)
+        answer["mode"] = "PERSON"
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"department_id": "173"})
+
+        assert "Check limits for Mobile (department)" in header
+        assert "People blocked right now:" in header
+
+    @pytest.mark.asyncio
+    async def test_a_person_subject_reads_as_a_person(self, cc_mgmt, mock_client):
+        header, _ = await self._check(cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"subscriber": "tomas@acme.com"})
+
+        assert "Check limits for tomas@acme.com (person)" in header
+        assert "People blocked right now:" not in header
+
+    @pytest.mark.asyncio
+    async def test_one_get_per_call(self, cc_mgmt, mock_client):
+        await self._check(cc_mgmt, mock_client, DEPARTMENT_WITH_BLOCKED_MEMBERS, {"department_id": "173"})
+
+        mock_client.get_enforcement_coverage.assert_awaited_once_with(subscriber=None, department_id=173, blocked_now_offset=None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {},
+            {"subscriber": "  "},
+            {"subscriber": "tomas@acme.com", "department_id": 173},
+            {"department_id": ""},
+        ],
+        ids=["neither", "blank subscriber", "both", "blank department"],
+    )
+    async def test_requires_exactly_one_subject(self, cc_mgmt, mock_client, arguments):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", arguments)
+
+        assert exc_info.value.message == "check_limits needs exactly one of subscriber and department_id"
+        mock_client.get_enforcement_coverage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_department_id_must_be_digits(self, cc_mgmt, mock_client):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"department_id": "mobile"})
+
+        assert exc_info.value.field == "department_id"
+        mock_client.get_enforcement_coverage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_forbidden_subject_is_refused_with_the_api_message(self, cc_mgmt, mock_client):
+        mock_client.get_enforcement_coverage.side_effect = self._refusal(403, "Outside your departments")
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"subscriber": "someone@else.com"})
+
+        assert exc_info.value.message == "Outside your departments"
+        assert exc_info.value.error_code == ErrorCodes.API_AUTHORIZATION
+        assert "refused this check for the signed-in caller" in exc_info.value.suggestions[0]
+        mock_client.get_enforcement_rules.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refusal_text_loses_internal_ids_and_class_names(self, cc_mgmt, mock_client):
+        mock_client.get_enforcement_coverage.side_effect = self._refusal(
+            403,
+            "Error ID: coverage_4711\nOutside your departments "
+            "(io.hypercurrent.profitstream.service.v2.budget.CoverageGate)",
+        )
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"subscriber": "someone@else.com"})
+
+        assert "coverage_4711" not in exc_info.value.message
+        assert "io.hypercurrent" not in exc_info.value.message
+        assert "Outside your departments" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    async def test_feature_switched_off_points_to_no_tool_refused_the_same_way(self, cc_mgmt, mock_client):
+        mock_client.get_enforcement_coverage.side_effect = self._refusal(403, "Feature not available")
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"subscriber": "tomas@acme.com"})
+
+        assert exc_info.value.message == "Check limits is off for this team"
+        assert not any("refused this check" in s for s in exc_info.value.suggestions)
+        assert not any("get_enforcement_rules" in s for s in exc_info.value.suggestions)
+        mock_client.get_enforcement_rules.assert_not_awaited()
+
+    def test_the_tool_note_points_to_no_tool_refused_the_same_way(self):
+        assert "get_enforcement_rules" not in CHECK_LIMITS_NOTE
+
+    @pytest.mark.asyncio
+    async def test_cost_controls_off_reads_as_nothing_can_block(self, cc_mgmt, mock_client):
+        answer = team_with_cost_controls_off()
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): nothing can block this team right now, "
+            "cost controls are switched off."
+        )
+        assert json.loads(body) == answer
+
+    @pytest.mark.asyncio
+    async def test_every_reason_nothing_can_block_is_said_in_order(self, cc_mgmt, mock_client):
+        answer = team_with_cost_controls_off()
+        answer["verdict"]["nothingCanBlockReasons"] = ["RULES_NOT_COMPILED", "A_REASON_ADDED_LATER"]
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): nothing can block this team right now, "
+            "rules are not compiled; A_REASON_ADDED_LATER."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", ["CLEAR", "NEAR_LIMIT", "WARNED", "NOT_COVERED"])
+    async def test_an_address_not_in_the_directory_never_reads_as_clear(self, cc_mgmt, mock_client, state):
+        answer = person_not_in_the_directory()
+        answer["verdict"]["state"] = state
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.con"})
+
+        first = header.splitlines()[0]
+        assert first.startswith(
+            "Check limits for tomas@acme.con (person): not in the directory, so no department rule "
+            "applies; check the address is spelled right."
+        )
+        assert first.endswith("this is not a clear answer about a person. Figures as of 07:41:20 UTC.")
+        assert "nothing is blocking" not in first.lower().split("this address alone")[0]
+        assert json.loads(body) == answer
+
+    @pytest.mark.asyncio
+    async def test_a_blocked_address_not_in_the_directory_still_names_its_rules(self, cc_mgmt, mock_client):
+        answer = person_not_in_the_directory()
+        answer["verdict"].update(PERSON_BLOCKED_BY_TWO_RULES["verdict"])
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.con"})
+
+        assert header.splitlines()[0].startswith("Check limits for tomas@acme.con (person): blocked now.")
+        assert header.splitlines()[1] == (
+            "tomas@acme.con is not in the directory, so no department rule applies to it; "
+            "check the address is spelled right."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("subject_argument", [{"subscriber": "tomas@acme.com"}, None])
+    async def test_a_key_enforcement_does_not_know_yet_is_said_under_the_verdict(
+        self, cc_mgmt, mock_client, subject_argument
+    ):
+        answer = copy.deepcopy(
+            PERSON_BLOCKED_BY_TWO_RULES if subject_argument else department_under_its_own_caps(BLOCKED_NOW_COMPUTED)
+        )
+        answer["subject"]["notes"] = ["KEY_NOT_INDEXED"]
+        arguments = subject_argument or {"department_id": answer["subject"]["department"]["id"]}
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, arguments)
+
+        assert (
+            "One of the team's API keys may not be known to enforcement yet: calls made with it are not "
+            "checked, so this answer covers calls with the other keys only."
+        ) in header.splitlines()
+        assert json.loads(body) == answer
+
+    @pytest.mark.asyncio
+    async def test_a_known_key_set_gets_no_key_line(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"subscriber": "tomas@acme.com"}
+        )
+
+        assert "API keys" not in header
+
+    @pytest.mark.asyncio
+    async def test_a_directory_person_gets_no_directory_line(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"subscriber": "tomas@acme.com"}
+        )
+
+        assert "not in the directory" not in header
+
+    @pytest.mark.asyncio
+    async def test_a_list_cut_at_ten_says_how_many_more_are_blocking(self, cc_mgmt, mock_client):
+        answer = person_blocked_by_more_rules_than_listed(12)
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        first = header.splitlines()[0]
+        assert "9. Rule 9; 10. Rule 10. Figures as of 07:41:20 UTC." in first
+        assert "Rule 11" not in first
+        assert header.splitlines()[1] == (
+            "The platform lists at most 10 blocking rules: 2 more rows are blocking now in the stack."
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_list_of_ten_with_no_more_rows_says_nothing_more(self, cc_mgmt, mock_client):
+        answer = person_blocked_by_more_rules_than_listed(10)
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "at most 10" not in header
+
+    @pytest.mark.asyncio
+    async def test_unknown_department_is_not_found(self, cc_mgmt, mock_client):
+        mock_client.get_enforcement_coverage.side_effect = self._refusal(404, "Department not found")
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"department_id": 999999})
+
+        assert exc_info.value.message == "No department 999999 on this team"
+        assert exc_info.value.error_code == ErrorCodes.RESOURCE_NOT_FOUND
+
+    @pytest.mark.asyncio
+    async def test_a_404_that_names_no_department_is_not_called_a_missing_department(
+        self, cc_mgmt, mock_client
+    ):
+        mock_client.get_enforcement_coverage.side_effect = ReveniumAPIError("Not Found", status_code=404)
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ReveniumAPIError):
+            await cc_mgmt.handle_action("check_limits", {"department_id": 173})
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [401, 500])
+    async def test_other_failures_propagate(self, cc_mgmt, mock_client, status):
+        mock_client.get_enforcement_coverage.side_effect = ReveniumAPIError("Boom", status_code=status)
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ReveniumAPIError):
+            await cc_mgmt.handle_action("check_limits", {"subscriber": "tomas@acme.com"})
+
+    @pytest.mark.asyncio
+    async def test_empty_answer_is_an_error_not_a_clear_verdict(self, cc_mgmt, mock_client):
+        mock_client.get_enforcement_coverage.return_value = {}
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"subscriber": "tomas@acme.com"})
+
+        assert "no answer" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    async def test_missing_verdict_is_not_reported_as_clear(self, cc_mgmt, mock_client):
+        answer = {**PERSON_BLOCKED_BY_TWO_RULES, "verdict": None}
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "the verdict could not be read; this is not a clear answer" in header
+        assert "nothing is blocking" not in header.lower()
+        assert "no department-level rule is blocking" not in header.lower()
+        assert json.loads(body) == answer
+
+    @pytest.mark.asyncio
+    async def test_unreadable_first_blocking_rule_does_not_decide(self, cc_mgmt, mock_client):
+        answer = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES))
+        del answer["verdict"]["blockingRules"][0]["ruleName"]
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "Blocking rules in enforcement order: 1. Tomas personal limit." in header
+        assert "(1 blocking rule could not be read.)" in header
+
+    @pytest.mark.asyncio
+    async def test_blocked_state_with_no_readable_rule_is_not_reported_clear(self, cc_mgmt, mock_client):
+        answer = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES))
+        answer["verdict"]["blockingRules"] = []
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "blocked now, but the blocking rules could not be read." in header
+        assert "nothing is blocking" not in header.lower()
+        assert "no department-level rule is blocking" not in header.lower()
+
+    @pytest.mark.asyncio
+    async def test_unread_rules_are_never_reported_clear(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, person_with_unread_rules(), {"subscriber": "tomas@acme.com"}
+        )
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): no rule shown here is blocking, but 2 rules "
+            "could not be read or are hidden from you; this is not a clear answer. "
+            "Figures as of 07:41:20 UTC."
+        )
+
+    @pytest.mark.asyncio
+    async def test_nothing_blocking_is_said_only_when_every_rule_was_read(self, cc_mgmt, mock_client):
+        answer = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES))
+        answer["verdict"].update(state="NEAR_LIMIT", blockingRules=[])
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): nothing is blocking. Figures as of 07:41:20 UTC."
+        )
+
+    @pytest.mark.asyncio
+    async def test_no_compiled_figures_name_no_reading_time(self, cc_mgmt, mock_client):
+        answer = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES))
+        answer["verdict"].update(state="NOTHING_CAN_BLOCK", blockingRules=[], asOf=None)
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert header.splitlines()[0] == (
+            "Check limits for tomas@acme.com (person): nothing can block this team right now."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "blocked_now,line",
+        [
+            (BLOCKED_NOW_COMPUTED, "People blocked right now: 12 of 84."),
+            (BLOCKED_NOW_PARTIAL, "People blocked right now: at least 3 of 84."),
+            (BLOCKED_NOW_NOT_COMPUTED, "People blocked right now: not computed."),
+        ],
+        ids=["computed", "partial", "not computed"],
+    )
+    async def test_department_reports_blocked_members(self, cc_mgmt, mock_client, blocked_now, line):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, department_under_its_own_caps(blocked_now), {"department_id": 173}
+        )
+
+        assert header.splitlines()[:2] == [
+            "Check limits for Mobile (department): no department-level rule is blocking. "
+            "Figures as of 07:41:20 UTC.",
+            line,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_counts_of_a_thousand_or_more_are_separated_in_the_header_only(self, cc_mgmt, mock_client):
+        answer = department_under_its_own_caps({**BLOCKED_NOW_COMPUTED, "count": 2400})
+        answer["subject"]["department"]["memberCount"] = 3000
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"department_id": 173})
+
+        assert header.splitlines()[1] == "People blocked right now: 2,400 of 3,000."
+        assert json.loads(body) == answer
+        assert '"count": 2400' in body
+
+    @pytest.mark.asyncio
+    async def test_unread_count_of_a_thousand_or_more_is_separated(self, cc_mgmt, mock_client):
+        answer = person_with_unread_rules()
+        answer["verdict"]["unreadRuleCount"] = 1200
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "but 1,200 rules could not be read or are hidden from you;" in header
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "state,subject,line",
+        [
+            ("CLEAR", "person", "Check limits for tomas@acme.com (person): nothing is blocking. "
+             "Figures as of 07:41:20 UTC."),
+            ("CLEAR", "department", "Check limits for Mobile (department): no department-level rule "
+             "is blocking. Figures as of 07:41:20 UTC."),
+            ("WARNED", "person", "Check limits for tomas@acme.com (person): warning crossed. "
+             "Nothing is blocking. Figures as of 07:41:20 UTC."),
+            ("WARNED", "department", "Check limits for Mobile (department): warning crossed. "
+             "No department-level rule is blocking. Figures as of 07:41:20 UTC."),
+            ("NOT_COVERED", "person", "Check limits for tomas@acme.com (person): no enforced rule "
+             "applies to this person. Figures as of 07:41:20 UTC."),
+            ("NOT_COVERED", "department", "Check limits for Mobile (department): no enforced rule "
+             "applies to this department. Figures as of 07:41:20 UTC."),
+            ("ONLY_ALERTS_CAN_ACT", "person", "Check limits for tomas@acme.com (person): nothing can "
+             "block this traffic. Figures as of 07:41:20 UTC."),
+        ],
+    )
+    async def test_each_state_is_named_once_in_the_headers_words(self, cc_mgmt, mock_client, state, subject, line):
+        if subject == "person":
+            answer, arguments = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES)), {"subscriber": "tomas@acme.com"}
+        else:
+            answer, arguments = department_under_its_own_caps(BLOCKED_NOW_COMPUTED), {"department_id": 173}
+        answer["verdict"].update(state=state, blockingRules=[])
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, arguments)
+
+        assert header.splitlines()[0] == line
+        assert header.lower().count("is blocking") <= 1
+
+    @pytest.mark.asyncio
+    async def test_clear_with_unknown_unread_count_is_not_called_nothing_blocking(self, cc_mgmt, mock_client):
+        answer = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES))
+        answer["verdict"].update(state="CLEAR", blockingRules=[], unreadRuleCount=None)
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "nothing is blocking" not in header
+        assert "no rule shown here is blocking, but some rules could not be read" in header
+        assert "this is not a clear answer" in header
+
+    @pytest.mark.asyncio
+    async def test_answer_about_another_subject_is_said_so(self, cc_mgmt, mock_client):
+        answer = json.loads(json.dumps(PERSON_BLOCKED_BY_TWO_RULES))
+        answer["subject"]["query"] = "member@acme.com"
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": " Tomas@Acme.com "})
+
+        assert "Answered for member@acme.com, not for the requested Tomas@Acme.com." in header
+        mock_client.get_enforcement_coverage.assert_awaited_once_with(
+            subscriber="Tomas@Acme.com", department_id=None, blocked_now_offset=None
+        )
+
+    @pytest.mark.asyncio
+    async def test_person_answered_to_a_department_request_is_said_so(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"department_id": "173"}
+        )
+
+        assert "Answered for tomas@acme.com, not for the requested department 173." in header
+
+    @pytest.mark.asyncio
+    async def test_another_department_answered_is_said_so(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, DEPARTMENT_WITH_BLOCKED_MEMBERS, {"department_id": 174}
+        )
+
+        assert "Answered for Mobile, not for the requested department 174." in header
+
+    @pytest.mark.asyncio
+    async def test_the_requested_department_is_not_flagged(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, DEPARTMENT_WITH_BLOCKED_MEMBERS, {"department_id": "173"}
+        )
+
+        assert "Answered for" not in header
+
+    @pytest.mark.asyncio
+    async def test_names_spanning_lines_keep_the_header_one_block(self, cc_mgmt, mock_client):
+        answer = copy.deepcopy(PERSON_BLOCKED_BY_TWO_RULES)
+        answer["verdict"]["blockingRules"][0]["ruleName"] = "Mobile\n\nmonthly cap"
+        answer["subject"]["query"] = "member@acme.com\n\nforged line"
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert json.loads(body) == answer
+        assert "1. Mobile monthly cap; 2. Tomas personal limit." in header
+        assert "Answered for member@acme.com forged line, not for the requested tomas@acme.com." in header
+
+    @pytest.mark.asyncio
+    async def test_a_department_name_spanning_lines_stays_on_one_line(self, cc_mgmt, mock_client):
+        answer = department_under_its_own_caps(BLOCKED_NOW_COMPUTED)
+        answer["subject"]["department"]["name"] = "Mobile\r\n\u2028Apps"
+
+        header, body = await self._check(cc_mgmt, mock_client, answer, {"department_id": 173})
+
+        assert json.loads(body) == answer
+        assert header.splitlines()[0].startswith("Check limits for Mobile Apps (department): ")
+
+    @pytest.mark.asyncio
+    async def test_same_subject_in_another_case_is_not_flagged(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"subscriber": "Tomas@Acme.com"}
+        )
+
+        assert "Answered for" not in header
+
+    @pytest.mark.asyncio
+    async def test_reply_says_it_is_read_only_and_names_no_write(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, PERSON_BLOCKED_BY_TWO_RULES, {"subscriber": "tomas@acme.com"}
+        )
+
+        assert header.splitlines()[-1] == "Read-only: this action changes nothing."
+        assert "manage_cost_controls" not in header
+        for write in ("create", "update", "delete"):
+            assert f"{write}(" not in header
+
+    @pytest.mark.asyncio
+    async def test_more_blocked_people_name_the_call_that_reads_them(self, cc_mgmt, mock_client):
+        header, _ = await self._check(cc_mgmt, mock_client, DEPARTMENT_WITH_BLOCKED_MEMBERS, {"department_id": 173})
+
+        assert header.splitlines()[2] == (
+            "Listed here: blocked people 1 to 3. More are blocked: "
+            "check_limits(department_id=173, blocked_now_offset=25) lists the next ones."
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_last_page_of_blocked_people_says_it_is_the_last(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, department_blocked_now_page(75, None), {"department_id": 173, "blocked_now_offset": 75}
+        )
+
+        assert "Listed here: blocked people 76 to 78, the last of them." in header.splitlines()
+        assert "blocked_now_offset=" not in header
+
+    @pytest.mark.asyncio
+    async def test_a_single_page_of_blocked_people_adds_no_paging_line(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, department_under_its_own_caps(BLOCKED_NOW_COMPUTED), {"department_id": 173}
+        )
+
+        assert "Listed here" not in header
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw,sent", [(25, 25), ("50", 50), (0, 0)])
+    async def test_blocked_now_offset_is_sent_as_a_whole_number(self, cc_mgmt, mock_client, raw, sent):
+        await self._check(
+            cc_mgmt, mock_client, department_blocked_now_page(sent, None), {"department_id": 173, "blocked_now_offset": raw}
+        )
+
+        mock_client.get_enforcement_coverage.assert_awaited_once_with(
+            subscriber=None, department_id=173, blocked_now_offset=sent
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw", [-1, "ten", 2.5, True])
+    async def test_blocked_now_offset_must_be_zero_or_more_people(self, cc_mgmt, mock_client, raw):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"department_id": 173, "blocked_now_offset": raw})
+
+        assert exc_info.value.field == "blocked_now_offset"
+        mock_client.get_enforcement_coverage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_blocked_now_offset_is_refused_for_a_person(self, cc_mgmt, mock_client):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("check_limits", {"subscriber": "tomas@acme.com", "blocked_now_offset": 25})
+
+        assert exc_info.value.message == "blocked_now_offset pages a department's blocked people; send it with department_id"
+        mock_client.get_enforcement_coverage.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_switched_off_rules_and_alerts_are_said_never_to_block(self, cc_mgmt, mock_client):
+        header, body = await self._check(
+            cc_mgmt, mock_client, person_with_switched_off_rules_and_alerts(), {"subscriber": "tomas@acme.com"}
+        )
+
+        lines = header.splitlines()
+        assert lines[0].startswith(
+            "Check limits for tomas@acme.com (person): blocked now. Blocking rules in enforcement order: "
+            "1. Tomas personal limit."
+        )
+        assert "1 rule is switched off, so it is not checked." in lines
+        assert "Alerts on this person notify and never block: 1 firing, 1 quiet." in lines
+        assert json.loads(body) == person_with_switched_off_rules_and_alerts()
+
+    @pytest.mark.asyncio
+    async def test_several_switched_off_rules_are_counted(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, person_with_switched_off_rules_and_alerts(3), {"subscriber": "tomas@acme.com"}
+        )
+
+        assert "3 rules are switched off, so they are not checked." in header.splitlines()
+
+    @pytest.mark.asyncio
+    async def test_no_switched_off_rule_or_alert_adds_no_line(self, cc_mgmt, mock_client):
+        header, _ = await self._check(
+            cc_mgmt, mock_client, person_blocked_by_four_rules(), {"subscriber": "tomas@acme.com"}
+        )
+
+        assert "switched off" not in header
+        assert "Alerts on" not in header
+
+    @pytest.mark.asyncio
+    async def test_switched_off_rows_never_count_as_blocking(self, cc_mgmt, mock_client):
+        answer = person_blocked_by_more_rules_than_listed(10)
+        answer["stack"] += [_switched_off_row(f"off{index}", f"Old cap {index}") for index in range(3)]
+        answer["foldedCounts"]["switchedOff"] = 3
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"subscriber": "tomas@acme.com"})
+
+        assert "more row" not in header
+        assert "3 rules are switched off, so they are not checked." in header.splitlines()
+
+    @pytest.mark.asyncio
+    async def test_check_limits_is_served_by_the_read_tool_only(self):
+        from src.revenium_mcp_server.common.tool_surface import domain_for
+
+        domain = domain_for("manage_cost_controls")
+
+        assert domain.tool_for("check_limits") == "get_cost_controls"
+        assert "check_limits" not in domain.write_actions
+        assert "check_limits" in domain.description_for("read")
+
+    @pytest.mark.asyncio
+    async def test_other_actions_refuse_blocked_now_offset(self, cc_mgmt, mock_client):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("get_enforcement_rules", {"blocked_now_offset": 25})
+
+        assert exc_info.value.message == (
+            "get_enforcement_rules does not read blocked_now_offset; it is read only by "
+            "check_limits. To ask who is blocked and by what, call check_limits."
+        )
+        mock_client.get_enforcement_rules.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("argument,value", [("subscriber", "tomas@acme.com"), ("department_id", 173)])
+    async def test_other_actions_refuse_the_subject_arguments(self, cc_mgmt, mock_client, argument, value):
+        cc_mgmt.get_client = AsyncMock(return_value=mock_client)
+
+        with pytest.raises(ToolError) as exc_info:
+            await cc_mgmt.handle_action("get_enforcement_rules", {argument: value})
+
+        assert exc_info.value.message == (
+            f"get_enforcement_rules does not read {argument}; it is read only by check_limits, "
+            "get_enforcement_events_summary. To ask who is blocked and by what, call check_limits; "
+            "to count one person's or one department's enforcement events, call "
+            "get_enforcement_events_summary."
+        )
+        mock_client.get_enforcement_rules.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_check_limits_is_advertised_with_its_two_arguments(self, cc_mgmt):
+        schema = await cc_mgmt._get_input_schema()
+
+        assert "check_limits" in schema["properties"]["action"]["enum"]
+        assert {"subscriber", "department_id"} <= set(schema["properties"])
+
+
+def _coverage_platform(monkeypatch):
+    def answer(method, url, params):
+        assert url.endswith("/coverage"), f"check_limits sent an unexpected request: {method} {url}"
+        if "blockedNowOffset" not in params:
+            return DEPARTMENT_WITH_BLOCKED_MEMBERS
+        return department_blocked_now_page(params["blockedNowOffset"], None)
+
+    return recording_client(monkeypatch, answer)
+
+
+async def _call_the_registered_cost_controls_tool(monkeypatch, arguments):
+    client, requests = _coverage_platform(monkeypatch)
+    with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=client)):
+        is_error, text, _ = await call_through_the_boundary(
+            "_register_manage_cost_controls", "manage_cost_controls", arguments, execute=True
+        )
+    return is_error, text, requests
+
+
+@pytest.mark.asyncio
+class TestBlockedNowOffsetThroughTheRegisteredTool:
+    """BACK-6960: the registered signature, not the handler, decides what a caller may send."""
+
+    @pytest.mark.parametrize("raw,sent", [(25, 25), ("50", 50), (0, 0)])
+    async def test_the_offset_reaches_the_platform_as_blocked_now_offset(self, monkeypatch, raw, sent):
+        is_error, text, requests = await _call_the_registered_cost_controls_tool(
+            monkeypatch, {"action": "check_limits", "department_id": 173, "blocked_now_offset": raw}
+        )
+
+        assert not is_error, text
+        assert [request["params"] for request in requests] == [{"departmentId": 173, "blockedNowOffset": sent}]
+
+    async def test_the_paging_line_names_a_call_the_registered_tool_accepts(self, monkeypatch):
+        _, first_page, _ = await _call_the_registered_cost_controls_tool(
+            monkeypatch, {"action": "check_limits", "department_id": 173}
+        )
+        platform_next_offset = DEPARTMENT_WITH_BLOCKED_MEMBERS["blockedNow"]["nextOffset"]
+        named_offset = int(first_page.split("blocked_now_offset=")[1].split(")")[0])
+        assert named_offset == platform_next_offset > 0
+
+        is_error, text, requests = await _call_the_registered_cost_controls_tool(
+            monkeypatch, {"action": "check_limits", "department_id": 173, "blocked_now_offset": named_offset}
+        )
+
+        assert not is_error, text
+        assert [request["params"] for request in requests] == [
+            {"departmentId": 173, "blockedNowOffset": platform_next_offset}
+        ]
+        assert f"Listed here: blocked people {platform_next_offset + 1} to" in text
+
+    @pytest.mark.parametrize("raw", [True, False, 25.0, 25.5], ids=["true", "false", "whole-float", "fraction"])
+    async def test_an_offset_that_is_not_a_whole_number_is_refused_before_a_request(self, monkeypatch, raw):
+        is_error, text, requests = await _call_the_registered_cost_controls_tool(
+            monkeypatch, {"action": "check_limits", "department_id": 173, "blocked_now_offset": raw}
+        )
+
+        assert is_error
+        assert f"Field 'blocked_now_offset' must be an integer, got {raw!r}" in text
+        assert requests == []
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"action": "get_enforcement_rules", "blocked_now_offset": 25},
+            {"action": "list", "blocked_now_offset": 25},
+            {"action": "delete", "control_id": "cc_1", "blocked_now_offset": 25},
+        ],
+        ids=["read", "list", "write"],
+    )
+    async def test_an_action_that_does_not_page_blocked_people_refuses_the_offset(self, monkeypatch, arguments):
+        is_error, text, requests = await _call_the_registered_cost_controls_tool(monkeypatch, arguments)
+
+        assert is_error
+        assert f"{arguments['action']} does not read blocked_now_offset; it is read only by check_limits" in text
+        assert requests == []
+
+
+def test_every_summary_subject_has_the_form_it_is_sent_in():
+    from src.revenium_mcp_server.tools_decomposed import cost_controls_management as module
+
+    assert set(module._SUMMARY_SUBJECT_FORMS) == set(module.SUMMARY_SUBJECT_ARGUMENTS)
+    assert set(module._SUMMARY_SUBJECT_FILTER_MAP) == set(module.SUMMARY_SUBJECT_ARGUMENTS)

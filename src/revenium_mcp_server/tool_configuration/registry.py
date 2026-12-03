@@ -31,6 +31,10 @@ from ..tools_decomposed.customer_management import (
     CUSTOMER_DATA_ARGUMENTS,
     CUSTOMER_DATA_READERS,
 )
+from ..tools_decomposed.directory_people import (
+    SEARCH_DIRECTORY_PEOPLE,
+    TOP_LEVEL_QUERY_ALTERNATIVE,
+)
 from ..tools_decomposed.metering_elements_management import OVERRIDES_READERS
 from .tool_publishing import publish_tools
 from .schema_slimming import (
@@ -363,6 +367,8 @@ class ToolConfigurationRegistry:
             start_date: Optional[str] = None,
             end_date: Optional[str] = None,
             query: Optional[str] = None,
+            # Unpaid totals by organization: get_unpaid_invoice_totals_by_organization
+            currency: Optional[str] = None,
             # Skill usage reads: list_skills / get_skill
             skill_id: Optional[str] = None,
             sort: Optional[str] = None,
@@ -385,6 +391,7 @@ class ToolConfigurationRegistry:
             pr_limit: Optional[Union[int, str]] = None,
             pr_offset: Optional[Union[int, str]] = None,
             people_offset: Optional[Union[int, str]] = None,
+            include_first_merged_on_by_vendor: Optional[Union[bool, str]] = None,
             # PR-health action queue: get_pr_health_queue
             per_cause: Optional[Union[int, str]] = None,
             # PR-health department narrowing (org_unit_id is its deprecated alias, see
@@ -452,6 +459,7 @@ class ToolConfigurationRegistry:
                 "maximum": maximum,
                 "cursor": cursor,
                 "invoice_id": invoice_id,
+                "currency": currency,
                 # Skill usage reads
                 "skill_id": skill_id,
                 "sort": sort,
@@ -472,6 +480,7 @@ class ToolConfigurationRegistry:
                 "pr_limit": pr_limit,
                 "pr_offset": pr_offset,
                 "people_offset": people_offset,
+                "include_first_merged_on_by_vendor": include_first_merged_on_by_vendor,
                 "per_cause": per_cause,
                 "department_id": department_id,
                 "org_unit_id": org_unit_id,
@@ -513,6 +522,7 @@ class ToolConfigurationRegistry:
                 "detect_new_entities",
                 "include_members",
                 "include_pull_requests",
+                "include_first_merged_on_by_vendor",
                 "include_descendants",
                 "assisted_only",
                 "failed_payments_only",
@@ -571,6 +581,9 @@ class ToolConfigurationRegistry:
             include_trend: Optional[Union[bool, str]] = None,
             now: Optional[str] = None,
             group_limit: Optional[Union[int, str]] = None,
+            group_page: Optional[Union[int, str]] = None,
+            group_size: Optional[Union[int, str]] = None,
+            group_search: Optional[str] = None,
             provider: Optional[str] = None,
             # P2 Enhancement: Direct update parameters for flexible UX
             description: Optional[str] = None,
@@ -615,6 +628,9 @@ class ToolConfigurationRegistry:
                 "include_trend": include_trend,
                 "now": now,
                 "group_limit": group_limit,
+                "group_page": group_page,
+                "group_size": group_size,
+                "group_search": group_search,
                 "provider": provider,
                 # P2 Enhancement: Direct update parameters
                 "description": description,
@@ -1686,6 +1702,8 @@ class ToolConfigurationRegistry:
             # Department membership removals and department admins
             person_id: Optional[Union[int, str]] = None,
             department_id: Optional[Union[int, str]] = None,
+            # People-directory search: search_directory_people
+            query: Optional[str] = None,
             # Team Claude organization links (list_cowork_org_links, link_cowork_org, unlink_cowork_org)
             claude_org_uuid: Optional[str] = None,
             credential_id: Optional[str] = None,
@@ -1729,6 +1747,7 @@ class ToolConfigurationRegistry:
                 "policy": policy,
                 "domain": domain,
                 "person_id": person_id,
+                "query": query,
                 "department_id": department_id,
                 "claude_org_uuid": claude_org_uuid,
                 "credential_id": credential_id,
@@ -1770,12 +1789,21 @@ class ToolConfigurationRegistry:
 
             # Before the mapping below, so resource_data is never refused under
             # the per-type name it is copied into.
+            customer_actions = await CustomerManagement()._get_supported_actions()
             refuse_arguments_the_action_ignores(
                 action,
                 arguments,
                 CUSTOMER_DATA_ARGUMENTS.values(),
                 honoured_by=CUSTOMER_DATA_READERS,
-                known_actions=await CustomerManagement()._get_supported_actions(),
+                known_actions=customer_actions,
+            )
+            refuse_arguments_the_action_ignores(
+                action,
+                arguments,
+                ["query"],
+                honoured_by=[SEARCH_DIRECTORY_PEOPLE],
+                known_actions=customer_actions,
+                alternative=TOP_LEVEL_QUERY_ALTERNATIVE,
             )
 
             # PARAMETER MAPPING: resource_data fills the per-type data argument
@@ -2353,6 +2381,9 @@ class ToolConfigurationRegistry:
             change_type: Optional[_JSONScalar] = None,
             changed_by: Optional[_JSONScalar] = None,
             api_key_id: Optional[_JSONScalar] = None,
+            subscriber: Optional[_JSONScalar] = None,
+            department_id: Optional[Union[int, str]] = None,
+            blocked_now_offset: Optional[Union[StrictInt, str]] = None,
             page: Union[int, str] = 0,
             size: Union[int, str] = 20,
             filters: Optional[Union[dict, str]] = None,
@@ -2390,6 +2421,10 @@ class ToolConfigurationRegistry:
                 "change_type": change_type,
                 "changed_by": changed_by,
                 "api_key_id": api_key_id,
+                "subscriber": subscriber,
+                # Both kept out of string_fields for the reason parent_department_id is.
+                "department_id": department_id,
+                "blocked_now_offset": blocked_now_offset,
                 "page": page,
                 "size": size,
                 "filters": filters or {},
@@ -2401,6 +2436,7 @@ class ToolConfigurationRegistry:
                     "action",
                     "control_id",
                     "change_reason",
+                    "subscriber",
                     "subject_type",
                     "subject_id",
                     "change_type",

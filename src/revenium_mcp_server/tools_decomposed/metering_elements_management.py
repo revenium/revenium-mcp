@@ -5,7 +5,7 @@ following the proven alert/source/customer/product/workflow/metering management 
 """
 
 import json
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, NoReturn, Optional, Tuple, Union
 
 if TYPE_CHECKING:
     from ..auth.tenant_context import TenantContext
@@ -512,13 +512,7 @@ class MeteringElementsValidator:
         # UCM-based validation - get field definitions from UCM as single source of truth
         validation_errors = []
 
-        # Get UCM capabilities for validation rules
-        ucm_capabilities = None
-        if hasattr(self, 'ucm_helper') and self.ucm_helper:
-            try:
-                ucm_capabilities = await self.ucm_helper.ucm.get_capabilities("metering_elements")
-            except Exception as e:
-                logger.warning(f"UCM validation unavailable, using basic validation: {e}")
+        ucm_capabilities = await self._ucm_capabilities()
 
         if ucm_capabilities and "schema" in ucm_capabilities:
             # Use UCM schema as single source of truth
@@ -531,15 +525,9 @@ class MeteringElementsValidator:
                 if field not in element_data:
                     validation_errors.append(f"Missing required field: {field}")
 
-            # Validate against UCM validation rules
-            validation_rules = ucm_capabilities.get("validation_rules", {})
-            for field, value in element_data.items():
-                if field in validation_rules:
-                    field_rules = validation_rules[field]
-                    if "enum" in field_rules and value not in field_rules["enum"]:
-                        validation_errors.append(
-                            f"Invalid {field} '{value}'. Must be one of: {field_rules['enum']}"
-                        )
+            validation_errors.extend(
+                message for _, message in _enum_violations(element_data, ucm_capabilities)
+            )
         else:
             # Minimal fallback validation only if UCM is completely unavailable
             logger.warning("Using minimal fallback validation - UCM capabilities unavailable")
@@ -552,6 +540,51 @@ class MeteringElementsValidator:
             return {"valid": False, "errors": validation_errors, "element_data": element_data}
 
         return {"valid": True, "element_data": element_data, "message": "Element data is valid"}
+
+    async def change_violations(self, element_data: Dict[str, Any]) -> List[Tuple[str, str]]:
+        """The create's value rules broken by the fields an update sends, as (field, message) pairs.
+
+        An update sends only the fields it changes, so the create's required
+        fields are not asked for.
+        """
+        ucm_capabilities = await self._ucm_capabilities()
+        if not ucm_capabilities or "schema" not in ucm_capabilities:
+            return []
+        return _enum_violations(element_data, ucm_capabilities)
+
+    async def _ucm_capabilities(self) -> Optional[Dict[str, Any]]:
+        if not self.ucm_helper:
+            return None
+        try:
+            capabilities: Optional[Dict[str, Any]] = await self.ucm_helper.ucm.get_capabilities(
+                "metering_elements"
+            )
+        except Exception as e:
+            logger.warning(f"UCM capabilities unavailable: {e}")
+            return None
+        return capabilities
+
+
+def _raise_validation_failed(errors: List[str], doing: str, field: str) -> NoReturn:
+    errors_text = "\n".join(f"• {error}" for error in errors)
+    raise_refusal(
+        f"**Validation Failed**\n\n"
+        f"**Errors Found:**\n{errors_text}\n\n"
+        f"Please fix the errors above before {doing} the metering element.",
+        field=field,
+    )
+
+
+def _enum_violations(
+    element_data: Dict[str, Any], ucm_capabilities: Dict[str, Any]
+) -> List[Tuple[str, str]]:
+    validation_rules = ucm_capabilities.get("validation_rules", {})
+    return [
+        (field, f"Invalid {field} '{value}'. Must be one of: {validation_rules[field]['enum']}")
+        for field, value in element_data.items()
+        if "enum" in validation_rules.get(field, {})
+        and value not in validation_rules[field]["enum"]
+    ]
 
 
 class MeteringElementsManagement(ToolBase):
@@ -730,7 +763,7 @@ class MeteringElementsManagement(ToolBase):
                     action="create_from_template",
                 )
             elif action == "update":
-                # Handle dry_run mode for update operations
+                await self._refuse_invalid_changes(arguments.get("element_data"))
                 dry_run = arguments.get("dry_run", False)
                 if dry_run:
                     preview = await elements_manager.preview_update(client, arguments)
@@ -854,12 +887,20 @@ class MeteringElementsManagement(ToolBase):
         validation_result = await self.validator.validate_element({"element_data": element_data})
         if validation_result["valid"]:
             return
-        errors_text = "\n".join(f"• {error}" for error in validation_result["errors"])
-        raise_refusal(
-            f"**Validation Failed**\n\n"
-            f"**Errors Found:**\n{errors_text}\n\n"
-            f"Please fix the errors above before creating the metering element.",
-            field="element_data",
+        _raise_validation_failed(validation_result["errors"], "creating", "element_data")
+
+    async def _refuse_invalid_changes(self, element_data: Any) -> None:
+        """Run the create's value rules on an update's changes; a preview and a live update refuse alike."""
+        if not isinstance(element_data, dict):
+            return
+        violations = await self.validator.change_violations(element_data)
+        if not violations:
+            return
+        fields = [f"element_data.{field}" for field, _ in violations]
+        _raise_validation_failed(
+            [message for _, message in violations],
+            "updating",
+            fields[0] if len(fields) == 1 else "element_data",
         )
 
     async def _handle_get_capabilities(
@@ -1008,7 +1049,6 @@ delete(element_id="elem_123")                     # Remove element
 
 ## **Business Rules**
 - Element names must be unique within your organization
-- Type cannot be changed after creation (NUMBER vs STRING)
 - Template-based elements inherit predefined configurations
 
 ## **Next Steps**

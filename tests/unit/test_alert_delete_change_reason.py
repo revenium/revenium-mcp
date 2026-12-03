@@ -10,7 +10,7 @@ from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
 from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, threshold_alert
-from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+from tests.unit._helpers_registered_closures import call_through_the_boundary
 
 REASON = "Retired and replaced by a budget"
 ALERT_PATH = "/profitstream/v2/api/sources/ai/anomaly/anom_5"
@@ -270,7 +270,7 @@ class TestClearAll:
 
 async def _call_manage_alerts(arguments, platform):
     with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)):
-        return await _call_through_the_boundary(
+        return await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", arguments, execute=True
         )
 

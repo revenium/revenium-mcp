@@ -17,10 +17,10 @@ from src.revenium_mcp_server.common.thin_tool_defaults import arguments_filled_o
 from src.revenium_mcp_server.common.validation import is_blank
 from src.revenium_mcp_server.tools_decomposed import alert_management
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
-from tests.unit.test_tool_config_registry_m4 import (
-    _call_through_the_boundary,
-    _get_registered_closure,
-    _make_registry,
+from tests.unit._helpers_registered_closures import (
+    call_through_the_boundary,
+    get_registered_closure,
+    make_registry,
 )
 
 HISTORY_ACTIONS = ("list_changes", "get_changes_summary")
@@ -275,8 +275,8 @@ class TestOneAlertsHistory:
 
 
 async def _declared_arguments():
-    closure = await _get_registered_closure(
-        _make_registry(profile="business"), "_register_manage_alerts"
+    closure = await get_registered_closure(
+        make_registry(profile="business"), "_register_manage_alerts"
     )
     # params is the bag merge_params_argument folds into the named arguments; it never
     # reaches the handler under its own name.
@@ -285,7 +285,7 @@ async def _declared_arguments():
 
 async def _through_the_read_tool(call, platform):
     with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)):
-        return await _call_through_the_boundary(
+        return await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", call, execute=True
         )
 
@@ -320,7 +320,7 @@ class TestNoHistoryReadDropsAnArgument:
 
     @pytest.mark.parametrize("action", HISTORY_ACTIONS)
     async def test_the_registry_adds_nothing_a_history_read_would_refuse(self, action):
-        _, _, reached = await _call_through_the_boundary(
+        _, _, reached = await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", {"action": action, "anomaly_id": "anom_7"}
         )
         added = set(reached) - {"anomaly_id"}
@@ -398,7 +398,7 @@ class TestTheSplitSurface:
     async def test_the_read_tool_runs_list_changes(self):
         platform = _platform()
         with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_alerts",
                 "manage_alerts",
                 {"action": "list_changes", "params": {"anomaly_id": "anom_7"}},
@@ -417,7 +417,7 @@ class TestTheSplitSurface:
         sent = {"anomaly_id": "anom_7", argument: "x"}
         call = {"action": "list_changes", **({"params": sent} if inside_params else sent)}
         with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_alerts", "manage_alerts", call, execute=True
             )
 
@@ -428,7 +428,7 @@ class TestTheSplitSurface:
     async def test_the_write_tool_refuses_a_history_read_and_names_its_sibling(self):
         mcp = FastMCP("alert-change-history-write-side")
         mcp.add_middleware(FrameworkLeakGuardMiddleware())
-        await _make_registry(profile="business")._register_manage_alerts(mcp)
+        await make_registry(profile="business")._register_manage_alerts(mcp)
 
         async with Client(mcp) as client:
             result = await client.call_tool(

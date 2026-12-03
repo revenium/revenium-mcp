@@ -707,6 +707,40 @@ class TestUnpaidInvoiceTotalsAPIMethod:
         assert params["teamId"] == "team_abc"
 
 
+class TestUnpaidInvoiceTotalsByOrganizationAPIMethod:
+    """get_unpaid_invoice_totals_by_organization reads one page of per-organization balances."""
+
+    def setup_method(self):
+        self.client = _make_client()
+        self.client.get = AsyncMock(return_value={"_embedded": {}, "page": {}})
+
+    @pytest.mark.asyncio
+    async def test_sends_the_team_the_page_and_the_filters(self):
+        await self.client.get_unpaid_invoice_totals_by_organization(
+            query="acme", currency="EUR", page=2, size=50
+        )
+        assert (
+            self.client.get.call_args[0][0]
+            == "/profitstream/v2/api/invoices/unpaid-totals/organizations"
+        )
+        assert self.client.get.call_args.kwargs["params"] == {
+            "teamId": "team_abc",
+            "page": 2,
+            "size": 50,
+            "query": "acme",
+            "currency": "EUR",
+        }
+
+    @pytest.mark.asyncio
+    async def test_leaves_out_the_filters_it_is_not_given_and_never_sends_a_sort(self):
+        await self.client.get_unpaid_invoice_totals_by_organization()
+        assert self.client.get.call_args.kwargs["params"] == {
+            "teamId": "team_abc",
+            "page": 0,
+            "size": 20,
+        }
+
+
 # ===========================================================================
 # API convenience methods — Tenant ingestion diagnostics
 # ===========================================================================

@@ -56,6 +56,7 @@ from ..common.money import (
     render_rounded_amount,
     render_usd,
 )
+from ..common.one_line import one_line, quoted
 from ..analytics.formatters.base_formatter import COST_SOURCE_RULE
 from ..analytics.formatters.department_costs_formatter import DepartmentCostsFormatter
 from ..analytics.formatters.savings_findings_formatter import PERSON_ROWS_SHOWN, SavingsFindingsFormatter
@@ -84,7 +85,7 @@ from ..analytics.validation import (
     ValidationError,
     known_names,
     listed_names,
-    top_models_refusal,
+    one_reader_refusal,
     unread_narrowing_refusal,
     validate_savings_findings_params,
 )
@@ -246,7 +247,7 @@ class BusinessAnalyticsManagement(ToolBase):
 
     tool_name: ClassVar[str] = "get_business_analytics"
     tool_description: ClassVar[str] = (
-        "Business analytics and cost analysis with enhanced statistical anomaly detection and new entity detection. Key actions: get_provider_costs, get_model_costs, get_customer_costs, get_api_key_costs, get_agent_costs, get_user_costs, get_department_costs, get_tool_costs, get_top_tools, get_tool_costs_by_agent, get_tool_costs_by_provider, get_tool_cost_and_call_volume, get_ai_assistant_team_medians, get_ai_assistant_savings, get_transaction_count, get_filter_options, get_unpaid_invoice_totals, get_seat_utilization, list_invoices, list_refunds, list_period_charges, list_skills, get_skill, get_pr_health, get_pr_health_engineers, get_pr_health_prs, get_pr_health_pull_requests, get_pr_health_repositories, get_pr_health_breakdown, get_pr_health_queue, get_pr_health_trend, get_pr_health_follow_through, get_merged_prs, get_coverage_ratio, get_task_costs, get_task_completion, get_task_performance, get_profit_margins, get_top_movers, get_token_breakdown, get_team_costs, get_vendor_costs, get_token_vs_tool_cost, get_trace_cost_distribution, get_cost_summary, analyze_cost_anomalies. For anomaly detection use: min_impact_threshold, include_dimensions. For new entity detection use: detect_new_entities, min_new_entity_threshold. Use get_filter_options(dimension=...) to discover valid filter values. Use get_examples() for parameter guidance and get_capabilities() for status."
+        "Business analytics and cost analysis with enhanced statistical anomaly detection and new entity detection. Key actions: get_provider_costs, get_model_costs, get_customer_costs, get_api_key_costs, get_agent_costs, get_user_costs, get_department_costs, get_tool_costs, get_top_tools, get_tool_costs_by_agent, get_tool_costs_by_provider, get_tool_cost_and_call_volume, get_ai_assistant_team_medians, get_ai_assistant_savings, get_transaction_count, get_filter_options, get_unpaid_invoice_totals, get_unpaid_invoice_totals_by_organization, get_seat_utilization, list_invoices, list_refunds, list_period_charges, list_skills, get_skill, get_pr_health, get_pr_health_engineers, get_pr_health_prs, get_pr_health_pull_requests, get_pr_health_repositories, get_pr_health_breakdown, get_pr_health_queue, get_pr_health_trend, get_pr_health_follow_through, get_merged_prs, get_coverage_ratio, get_task_costs, get_task_completion, get_task_performance, get_profit_margins, get_top_movers, get_token_breakdown, get_team_costs, get_vendor_costs, get_token_vs_tool_cost, get_trace_cost_distribution, get_cost_summary, analyze_cost_anomalies. For anomaly detection use: min_impact_threshold, include_dimensions. For new entity detection use: detect_new_entities, min_new_entity_threshold. Use get_filter_options(dimension=...) to discover valid filter values. Use get_examples() for parameter guidance and get_capabilities() for status."
     )
     business_category: ClassVar[str] = "Metering and Analytics Tools"
     tool_type: ClassVar[ToolType] = ToolType.ANALYTICS
@@ -389,7 +390,7 @@ class BusinessAnalyticsManagement(ToolBase):
             # error envelope consistent with manage_tools.
             arguments = validate_pagination_params(arguments, action=action)
 
-            refusal = top_models_refusal(action, arguments) or unread_narrowing_refusal(
+            refusal = one_reader_refusal(action, arguments) or unread_narrowing_refusal(
                 action, arguments
             )
             if refusal is not None:
@@ -439,6 +440,8 @@ class BusinessAnalyticsManagement(ToolBase):
                 return await self._handle_get_filter_options(arguments, ctx=ctx)
             elif action == "get_unpaid_invoice_totals":
                 return await self._handle_get_unpaid_invoice_totals(arguments, ctx=ctx)
+            elif action == "get_unpaid_invoice_totals_by_organization":
+                return await self._handle_get_unpaid_invoice_totals_by_organization(arguments, ctx=ctx)
             elif action == "get_seat_utilization":
                 return await self._handle_get_seat_utilization(arguments, ctx=ctx)
             elif action == "get_task_costs":
@@ -651,7 +654,14 @@ If you're seeing this error, please report it as it indicates a reliability issu
    - Count and total outstanding amount of unpaid invoices (server-side aggregate)
    - UNPAID invoices count in full; PARTIALLY_PAID contribute their remaining balance
 
-6b1. **get_seat_utilization**
+6b1. **get_unpaid_invoice_totals_by_organization**
+   - One page of the team's consuming organizations with what each still owes on its unpaid and partially paid invoices, highest balance first, then by name; an organization that owes nothing is listed at zero
+   - query keeps the organizations whose name contains it, ignoring case; currency (default """ + self._UNPAID_TOTALS_DEFAULT_CURRENCY + """) picks the invoices to total, and every amount is in it
+   - An unpaid invoice that belongs to none of these organizations is in no row, so the rows can add up to less than the get_unpaid_invoice_totals total; that total is the team's, never the sum of a page
+   - Page-numbered (size 1 to 100); the answer ends with the page, the total and the call for the next page
+   - Needs platform release v2.29.0; an earlier platform is reported as not offering it yet
+
+6b2. **get_seat_utilization**
    - Daily Claude Enterprise seat census: seats assigned, pending invites, and distinct active people over the vendor's daily / weekly / 30-day windows
    - Requires from_date and to_date (ISO yyyy-MM-dd); the range may not exceed 366 days and from_date must not be after to_date
    - team_id is optional and defaults to the team on your credentials
@@ -659,6 +669,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
    - Withheld counts render as 'unavailable (withheld by vendor)', never 0; a day missing either adoption input shows no rate
    - An empty census means no Claude Enterprise connection for the team, which is reported as such rather than as zero seats
    - A requested day the census did not return is named as having no census, never left out silently
+   - When the platform sends a per-product breakdown, each day lists active people per Claude product (chat, claude_code and others): daily, weekly and monthly, where monthly is the vendor's window for that product (30 days for most, 28 for claude_tag and chat_cowork_unified), plus entitled where reported. A day read with no product says so; a day without the breakdown shows none
    - A census freshness line reports censusState, whether the latest Claude Enterprise sync read the census: READ, UNREAD (the most recent sync in the last 3 days could not read it, so the counts may be stale) or UNKNOWN (no sync completed in the last 3 days); a response without censusState renders as unknown, never READ
 
 6c. **list_invoices / list_refunds / list_period_charges**
@@ -688,6 +699,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
    - The report lists at most 50 engineers; page through all of them with get_pr_health_engineers
    - Optional department_id narrows every figure to one department (include_descendants=true adds its subtree)
    - The header echoes the cutoff date and excluded repositories the team settings applied, and the date counts start from (countsSince) when the platform sends it
+   - The sync scope is stated when the platform sends it: no VCS credential, or a repository filter that syncs only some repositories, in which case the PR counts cover those repositories while avgCostPerMergedPr still divides the whole team's spend, so it and the estimates read higher
 
 6e1. **get_pr_health_engineers / get_pr_health_prs / get_pr_health_pull_requests**
    - Same source/start_date/end_date window and 366-day rule as get_pr_health, same organization scope
@@ -721,6 +733,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
    - email, include_members and include_pull_requests need group_by='repository'; pr_limit (1-200) and pr_offset need include_pull_requests=true
    - Per-person grouping lists people busiest first with empty days left out; people_offset pages the people (not with group_by)
    - Truncated repository or pull-request lists are always flagged; a missing VCS credential is stated, never shown as zero merges
+   - include_first_merged_on_by_vendor=true adds each coding tool's first day in the window with a merged pull request marked as made with it (not with group_by; the window may span at most 366 days). It answers when a team first merged work from a tool only inside the window, so widen start_date to look further back
 
 6f. **get_coverage_ratio**
    - How much of the providers' billed spend Revenium actually metered, plus the hidden (unmetered) spend
@@ -1120,6 +1133,17 @@ window on every page.
 **Purpose**: Count and total outstanding amount of unpaid invoices for your team (UNPAID in full, PARTIALLY_PAID by remaining balance), aggregated server-side
 **Parameters**: none — the team comes from your credentials
 
+### get_unpaid_invoice_totals_by_organization
+```json
+{
+  "action": "get_unpaid_invoice_totals_by_organization",
+  "query": "acme",
+  "currency": "USD"
+}
+```
+**Purpose**: Break the unpaid balance down by the consuming organization that owes it: one line per organization with its name, id and amount owed, highest balance first. An unpaid invoice that belongs to none of these organizations is in no row, so the rows can add up to less than the get_unpaid_invoice_totals total. Needs platform release v2.29.0.
+**Parameters** (all optional): `page`, `size`, `query` (part of the organization name, any case), `currency` (default """ + self._UNPAID_TOTALS_DEFAULT_CURRENCY + """)
+
 ### get_seat_utilization
 ```json
 {
@@ -1133,7 +1157,7 @@ window on every page.
 - `from_date` (required): first UTC day, inclusive, ISO yyyy-MM-dd
 - `to_date` (required): last UTC day, inclusive, ISO yyyy-MM-dd; the range may not exceed 366 days
 - `team_id` (optional): team hashid; defaults to the team on your credentials
-**Reading the output**: adoption rate is seatsUsed / seatsPaid, where seatsUsed is the trailing 30-day active count (the basis Anthropic's own console uses). A count the vendor withheld renders as 'unavailable (withheld by vendor)', never 0, and its day shows no adoption rate. An empty census reports no Claude Enterprise connection, a different problem from a withheld count. A requested day the census did not return is named as having no census, never left out silently; after a `READ` sync, the day before the sync's UTC day and later days are said to have ended too recently for that sync to include them, not called gaps. The census freshness line, shown even for an empty census, reports `censusState` with `censusCheckedAt`: `READ` means the latest Claude Enterprise sync read the census, `UNREAD` means the most recent sync in the last 3 days could not read it so the counts may be stale, and `UNKNOWN` means no sync completed in the last 3 days. A response without `censusState` renders as unknown, never as `READ`.
+**Reading the output**: adoption rate is seatsUsed / seatsPaid, where seatsUsed is the trailing 30-day active count (the basis Anthropic's own console uses). A count the vendor withheld renders as 'unavailable (withheld by vendor)', never 0, and its day shows no adoption rate. An empty census reports no Claude Enterprise connection, a different problem from a withheld count. A requested day the census did not return is named as having no census, never left out silently; after a `READ` sync, the day before the sync's UTC day and later days are said to have ended too recently for that sync to include them, not called gaps. The census freshness line, shown even for an empty census, reports `censusState` with `censusCheckedAt`: `READ` means the latest Claude Enterprise sync read the census, `UNREAD` means the most recent sync in the last 3 days could not read it so the counts may be stale, and `UNKNOWN` means no sync completed in the last 3 days. A response without `censusState` renders as unknown, never as `READ`. When the platform sends `products` on a day, the day lists active people per Claude product (keyed by Anthropic's product name, such as `chat` or `claude_code`): daily, weekly and monthly, where monthly is the vendor's window for that product (30 days for most, 28 for `claude_tag` and `chat_cowork_unified`), and entitled where the vendor reports it. One person can count under several products, and `claude_tag` counts Slack users, so it can exceed the seat counts. A day read with no product says so; a day without the breakdown shows no product lines.
 
 ### get_task_costs
 ```json
@@ -1334,6 +1358,7 @@ window on every page.
 - draft PRs are counted separately and excluded from the aging/rotting figures
 - at-risk (rotting, still open) and wasted (closed without merge) are separate figures — adding them double-counts open work as waste
 - `avgCostPerMergedPr` is the platform's cost basis (the organization's coding-assistant cost divided by every pull request in the window); every dollar figure is a client-side ESTIMATE in USD (priced count x that average, the priced count being the AI-assisted pull requests opened on or after the report's `Priced since`) and is labelled as one
+- the sync scope (`syncScope`) is stated when sent: no VCS credential means zero counts are no data, and a repository filter (or a GitHub App installed on selected repositories) means the counts cover only the synced repositories while `avgCostPerMergedPr` still divides the whole team's spend, so it reads higher
 - the window scopes the closed/merged counts and the cost basis; the open-PR figures reflect the current synced state
 
 ### get_pr_health_engineers
@@ -1468,7 +1493,8 @@ window on every page.
 - `email`, `include_members`, `include_pull_requests`: need `group_by='repository'`
 - `pr_limit` (1-200) and `pr_offset`: page the merged pull-request list; need `include_pull_requests=true`
 - `people_offset`: page the ranked people of the per-person grouping (default 0); not with `group_by`
-**Reading the answer**: truncated repository and pull-request lists are always flagged, and a tenant with no VCS credential connected is told so instead of seeing zero merges.
+- `include_first_merged_on_by_vendor` (optional): `true` adds, per coding tool (keys like `ClaudeCode`), the first day in the window with a merged pull request marked as made with it; not with `group_by`, and the window may then span at most 366 days
+**Reading the answer**: truncated repository and pull-request lists are always flagged, and a tenant with no VCS credential connected is told so instead of seeing zero merges. A repository filter that narrows the sync is stated with how many repositories it covers. The first merge per coding tool is the first day inside the window only, says so when no tool is marked in the window, and says so when the platform did not return it.
 
 ### get_coverage_ratio
 ```json
@@ -1856,6 +1882,147 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
 """
             raise_refusal(error_response, error_code=ErrorCodes.API_ERROR)
 
+    # Sent explicitly, as _SKILL_DEFAULT_SORT is, because the rows carry no
+    # currency of their own: the answer names the one the caller asked for.
+    _UNPAID_TOTALS_DEFAULT_CURRENCY: ClassVar[str] = "USD"
+    _UNPAID_BY_ORGANIZATION_ROWS: ClassVar[str] = "organizationUnpaidTotalResourceList"
+    _ORGANIZATION_TEXT_MAX_LENGTH: ClassVar[int] = 256
+    UNPAID_BY_ORGANIZATION_NOTE: ClassVar[str] = (
+        "An unpaid invoice that belongs to none of these organizations is in no row, so the rows "
+        "can add up to less than the team total get_unpaid_invoice_totals reports. Rows run from "
+        "the highest balance down, then by name; an organization that owes nothing is listed at zero."
+    )
+    UNPAID_BY_ORGANIZATION_NOT_OFFERED: ClassVar[str] = (
+        "This platform does not offer unpaid totals by organization yet: the read arrives with "
+        "platform release v2.29.0, and the platform answered without naming anything missing, "
+        "so this says nothing about the team."
+    )
+
+    async def _handle_get_unpaid_invoice_totals_by_organization(
+        self, arguments: Dict[str, Any], ctx: Optional["TenantContext"] = None
+    ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
+        """One page of what each consuming organization owes the team on unpaid invoices."""
+        action = "get_unpaid_invoice_totals_by_organization"
+        self._refuse_billing_arguments_not_applied(arguments, action)
+        currency = str(arguments.get("currency") or self._UNPAID_TOTALS_DEFAULT_CURRENCY).strip().upper()
+        query = arguments.get("query")
+        try:
+            logger.info(f"Processing {action} request")
+            client = await self.get_client(ctx=ctx)
+            response = await self._read_unpaid_totals_by_organization(
+                client,
+                page=int(arguments.get("page", 0)),
+                size=int(arguments.get("size", 20)),
+                query=query,
+                currency=currency,
+            )
+            rows, info = self._unpaid_totals_page(response)
+            repeated = f"currency={currency}" + (f" query={query!r}" if query is not None else "")
+            text = self._render_unpaid_totals_by_organization(rows, info, currency, repeated)
+            return [TextContent(type="text", text=text)]
+
+        except (AuthenticationError, PermissionError, ToolError):
+            raise
+        except Exception as e:
+            logger.error(f"Error in {action}: {e}")
+            error_details = self._format_api_error_details(e)
+            raise_refusal(f"""**Unpaid Invoice Totals by Organization Failed**
+
+{error_details}
+
+**Troubleshooting:**
+- Optional: query (part of an organization name), currency (default {self._UNPAID_TOTALS_DEFAULT_CURRENCY}), page, size
+- Verify your API key can view the team's billing data
+
+**For Help:**
+- Use `get_capabilities()` to check current status
+""", error_code=ErrorCodes.API_ERROR)
+
+    async def _read_unpaid_totals_by_organization(self, client: Any, **request: Any) -> Dict[str, Any]:
+        """The platform's page, or a RESOURCE_UNAVAILABLE refusal from a release without the read."""
+        try:
+            return cast(Dict[str, Any], await client.get_unpaid_invoice_totals_by_organization(**request))
+        except ReveniumAPIError as e:
+            # This route's own 404s both name what is missing: the team lookup's
+            # NotFoundException in InvoiceService.unpaidTotalsByOrganization, and the
+            # NotFoundAccessDeniedException from canViewOrganization in the platform's
+            # AuthenticationService, each rendered with its message by ErrorHandler.
+            if not e.answers_an_unmapped_route:
+                raise
+            raise ToolError(
+                message=self.UNPAID_BY_ORGANIZATION_NOT_OFFERED,
+                error_code=ErrorCodes.RESOURCE_UNAVAILABLE,
+                suggestions=[
+                    "get_unpaid_invoice_totals still reads the team's whole unpaid total",
+                    "list_invoices with pay_states=['UNPAID', 'PARTIALLY_PAID'] lists the unpaid invoices themselves",
+                ],
+            ) from e
+
+    @classmethod
+    def _unpaid_totals_page(cls, response: Any) -> Tuple[List[Any], PageInfo]:
+        """The rows and the page of the platform's answer.
+
+        A page with no rows comes without ``_embedded``; every page carries
+        the page block with its total.
+
+        Raises:
+            ValueError: For any other shape, since reading it as an empty page
+                would report an unreadable answer as nothing owed
+        """
+        if isinstance(response, dict):
+            info = PageInfo.from_envelope(response)
+            embedded = response.get("_embedded", {cls._UNPAID_BY_ORGANIZATION_ROWS: []})
+            rows = embedded.get(cls._UNPAID_BY_ORGANIZATION_ROWS) if isinstance(embedded, dict) else None
+            if info.total_elements is not None and isinstance(rows, list):
+                return rows, info
+        shape = sorted(response) if isinstance(response, dict) else type(response).__name__
+        raise ValueError(f"unexpected response shape from unpaid-totals/organizations: {shape!r}")
+
+    def _render_unpaid_totals_by_organization(
+        self, rows: List[Any], info: PageInfo, currency: str, repeated: str
+    ) -> str:
+        title = f"**Unpaid Invoice Totals by Organization** ({currency})"
+        return "\n\n".join(
+            [title, self._unpaid_totals_body(rows, info, currency, repeated), self.UNPAID_BY_ORGANIZATION_NOTE]
+        )
+
+    def _unpaid_totals_body(self, rows: List[Any], info: PageInfo, currency: str, repeated: str) -> str:
+        if not rows:
+            total = info.total_elements
+            if total is not None and total > 0:
+                return past_last_page_sentence(info, counted(total, "organization", "organizations"), repeated)
+            return "No consuming organizations found for the given filters."
+        lines = [self._unpaid_totals_row(row, currency) for row in rows]
+        footer = pagination_lines(info, "organization", "organizations", repeated)
+        if footer:
+            lines.extend(["", *footer])
+        return "\n".join(lines)
+
+    def _unpaid_totals_row(self, row: Any, currency: str) -> str:
+        organization = row.get("organization") if isinstance(row, dict) else None
+        amount = row.get("totalAmount") if isinstance(row, dict) else None
+        return f"- {self._render_organization_label(organization)} | {self._render_billing_amount(amount, currency)}"
+
+    @classmethod
+    def _render_organization_label(cls, organization: Any) -> str:
+        """The organization's quoted name with its id beside it, else whichever of the two was sent, else ``n/a``.
+
+        Both are flattened to one line and the name is quoted, so a name can
+        neither print a balance row of its own nor pass for this row's amount.
+        """
+        name = cls._organization_text(organization, "label")
+        shown_id = cls._organization_text(organization, "id")
+        if name and shown_id:
+            return f"{quoted(name)} ({shown_id})"
+        if name:
+            return quoted(name)
+        return shown_id or "n/a"
+
+    @classmethod
+    def _organization_text(cls, organization: Any, field: str) -> str:
+        value = organization.get(field) if isinstance(organization, dict) else None
+        return one_line(value, cls._ORGANIZATION_TEXT_MAX_LENGTH) if isinstance(value, str) else ""
+
     # ──────────────────────────────────────────────────────────────────────
     # Claude Enterprise seat census (BACK-2762)
     #
@@ -1892,6 +2059,17 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
         "from dailyActive, which would understate adoption and fail to reconcile with the "
         "vendor's number. A day missing either figure shows no rate at all rather than a "
         "rate derived from a substituted zero."
+    )
+    # SeatProductActivity: nullable counts per Claude product on a census day.
+    _SEAT_PRODUCT_FIELDS: ClassVar[tuple] = ("daily", "weekly", "monthly", "entitled")
+    _SEAT_PRODUCTS_NOTE: ClassVar[str] = (
+        "Per-product lines count distinct people active in each Claude product, keyed by "
+        "Anthropic's product name (such as chat, cowork, chat_cowork_unified, claude_code), over "
+        "the day, the trailing 7 days and the vendor's monthly window for that product: 30 days "
+        "for most, 28 for claude_tag and chat_cowork_unified. One person can count under several "
+        "products. claude_tag counts Slack users, including people with no linked Claude account, "
+        "so it can exceed the organization's active and assigned-seat counts. entitled is shown "
+        "only for the products the vendor reports it for."
     )
 
     # censusState is absent from older platform builds. Absence renders as not
@@ -2089,6 +2267,41 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
         return f"{(seats_used / seats_paid) * 100:.1f}%"
 
     @staticmethod
+    def _is_seat_count_or_null(value: Any) -> bool:
+        return value is None or (isinstance(value, int) and not isinstance(value, bool))
+
+    @classmethod
+    def _seat_products_well_formed(cls, products: Any) -> bool:
+        if products is None:
+            return True
+        if not isinstance(products, dict):
+            return False
+        return all(
+            isinstance(activity, dict)
+            and all(cls._is_seat_count_or_null(activity.get(field)) for field in cls._SEAT_PRODUCT_FIELDS)
+            for activity in products.values()
+        )
+
+    def _render_seat_products(self, products: Any) -> List[str]:
+        """One line per Claude product, or nothing for a day read without the breakdown."""
+        if not isinstance(products, dict):
+            return []
+        if not products:
+            return ["  active people by Claude product: none reported by the vendor for this day"]
+        lines = ["  active people by Claude product:"]
+        for name in sorted(products):
+            activity = products[name]
+            counts = ", ".join(
+                f"{window} {self._render_seat_count(activity.get(window))}"
+                for window in ("daily", "weekly", "monthly")
+            )
+            entitled = activity.get("entitled")
+            if entitled is not None:
+                counts += f", entitled {self._render_seat_count(entitled)}"
+            lines.append(f"    - {name}: {counts}")
+        return lines
+
+    @staticmethod
     def _parse_seat_date(value: Any, field: str) -> "datetime":
         """Parse one ISO yyyy-MM-dd bound, or raise a structured error naming it."""
         if value is None or (isinstance(value, str) and not value.strip()):
@@ -2244,10 +2457,8 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
             for day in days:
                 date_ok = self._is_iso_calendar_date(day.get("date"))
                 counts_ok = all(
-                    day.get(field) is None
-                    or (isinstance(day.get(field), int) and not isinstance(day.get(field), bool))
-                    for field in self._SEAT_COUNT_FIELDS
-                )
+                    self._is_seat_count_or_null(day.get(field)) for field in self._SEAT_COUNT_FIELDS
+                ) and self._seat_products_well_formed(day.get("products"))
                 if not date_ok or not counts_ok:
                     raise ToolError(
                         message=(
@@ -2282,8 +2493,12 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                     ),
                 )]
 
-            lines = [header, "", self._SEAT_ADOPTION_NOTE, "", "**Daily census**"]
-            for day in days[: self._SEAT_MAX_DAY_ROWS]:
+            shown_days = days[: self._SEAT_MAX_DAY_ROWS]
+            lines = [header, "", self._SEAT_ADOPTION_NOTE]
+            if any(day.get("products") for day in shown_days):
+                lines.extend(["", self._SEAT_PRODUCTS_NOTE])
+            lines.extend(["", "**Daily census**"])
+            for day in shown_days:
                 date_text = day.get("date") or "unknown date"
                 seats_paid = day.get("seatsPaid")
                 seats_used = day.get("seatsUsed")
@@ -2300,6 +2515,7 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                 adoption = self._render_seat_adoption(seats_used, seats_paid)
                 if adoption is not None:
                     lines.append(f"  adoption rate: {adoption}")
+                lines.extend(self._render_seat_products(day.get("products")))
 
             overflow = len(days) - self._SEAT_MAX_DAY_ROWS
             if overflow > 0:
@@ -2990,6 +3206,7 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
             | {"cursor"}
         ),
         "get_unpaid_invoice_totals": _BILLING_PAGING_ARGUMENTS,
+        "get_unpaid_invoice_totals_by_organization": frozenset({"query", "currency"}) | _BILLING_PAGING_ARGUMENTS,
     }
     _BILLING_RANGE_BOUNDS: ClassVar[FrozenSet[str]] = frozenset(
         {*_BILLING_DATE_FILTERS, "starting_amount", "ending_amount", "minimum", "maximum"}
@@ -3333,6 +3550,13 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
 - Use `get_capabilities()` to check current status
 """, error_code=ErrorCodes.API_ERROR)
 
+    # Decision (BACK-6896): refunds stay read-only here; issuing one (POST
+    # /v2/api/refunds) is not adopted. A refund writes money against a customer's
+    # subscription, on the subscription billing side rather than the AI cost
+    # tracking MCP users come for, and it is credited on a draft invoice or recorded
+    # even when it exceeds that invoice. Refunds are issued in the Revenium app.
+    # Indexed under `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml.
+    # Revisit when MCP users ask to issue refunds from an assistant.
     async def _handle_list_refunds(
         self, arguments: Dict[str, Any], ctx: Optional["TenantContext"] = None
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
@@ -3770,6 +3994,11 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
     # this many days *or more*, so the widest legal window is one day narrower.
     _PR_HEALTH_MAX_WINDOW_DAYS: ClassVar[int] = 366
     _PR_HEALTH_MAX_ENGINEER_ROWS: ClassVar[int] = 50
+    _PR_HEALTH_NARROWED_SYNC_COST_NOTE: ClassVar[str] = (
+        "avgCostPerMergedPr divides the whole team's coding-assistant spend by the pull requests "
+        "in the synced repositories only, so it reads higher than it would with every repository "
+        "synced, and so do the estimates below."
+    )
     # The engineers and pull-requests sub-resources answer 400 above this size.
     _PR_HEALTH_MAX_PAGE_SIZE: ClassVar[int] = 200
     # The tool takes no team argument (the client sends the resolved team) —
@@ -4351,6 +4580,7 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         raw_totals = report.get("totals")
         totals: Dict[str, Any] = raw_totals if isinstance(raw_totals, dict) else {}
         lines = self._render_pr_health_heading("PR Health", report, source, start_date, end_date)
+        lines.extend(self._render_pr_health_sync_scope(report.get("syncScope"), report.get("source") or source))
         lines.extend(["", *self._render_pr_health_totals(totals, self._render_priced_since(report))])
         lines.extend(self._render_pr_health_causes(report.get("causes")))
         lines.extend([
@@ -4362,6 +4592,16 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
             lines.extend(["", "**Most inactive open PRs**"])
             lines.extend(self._render_pr_health_pull_requests(raw_oldest, "", source))
         return lines
+
+    def _render_pr_health_sync_scope(self, scope: Any, source: str) -> List[str]:
+        """The sync scope of the whole report; unsupportedReason speaks only of a repository breakdown it lacks."""
+        if not isinstance(scope, dict):
+            return []
+        report_wide = {field: value for field, value in scope.items() if field != "unsupportedReason"}
+        lines = self._render_vcs_sync_scope(report_wide, source)
+        if scope.get("filterActive") is True:
+            lines.append(self._PR_HEALTH_NARROWED_SYNC_COST_NOTE)
+        return ["", *lines] if lines else []
 
     def _render_pr_health_causes(self, causes: Any) -> List[str]:
         """One line per action-queue cause, or nothing when the platform sent no causes array."""
@@ -5258,6 +5498,16 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         "start_date must not be after end_date; granularity=day spans fewer than 35 days, "
         "week and month fewer than 400, window is unbounded"
     )
+    # The platform checks this flag with QueryWindowBounds, which rejects only
+    # MORE elapsed days than PrHealthConstants.MAX_WINDOW_DAYS, so its widest
+    # window is one day wider than the PR-health report's. This is the first
+    # span refused: 366 elapsed days is the widest read.
+    _FIRST_MERGED_MAX_SPAN_DAYS: ClassVar[int] = _PR_HEALTH_MAX_WINDOW_DAYS + 1
+    _FIRST_MERGED_TITLE: ClassVar[str] = "**First merge per coding tool**"
+    _FIRST_MERGED_USAGE: ClassVar[str] = (
+        "get_merged_prs(source='github', start_date='2026-08-01', end_date='2026-08-31', "
+        "include_first_merged_on_by_vendor=True)"
+    )
 
     def _reject_params_without(
         self, arguments: Dict[str, Any], params: List[str], condition: str, action: str
@@ -5334,6 +5584,7 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
                 suggestions=["Pass the person's mapped email, e.g. email='octocat@example.com'"],
                 examples={"usage": self._VCS_ACTION_USAGE[action]},
             )
+        include_first_merged = self._validate_first_merged_request(arguments, group_by, start, end)
         return {
             "source": source,
             "start_date": start.strftime("%Y-%m-%d"),
@@ -5345,7 +5596,57 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
             "include_pull_requests": include_pull_requests,
             "pr_limit": self._validate_optional_int(arguments, "pr_limit", 1, self._MERGED_PRS_MAX_PR_LIMIT),
             "pr_offset": self._validate_optional_int(arguments, "pr_offset", 0),
+            "include_first_merged_on_by_vendor": include_first_merged,
         }
+
+    def _validate_first_merged_request(
+        self, arguments: Dict[str, Any], group_by: Optional[str], start: "datetime", end: "datetime"
+    ) -> Optional[bool]:
+        """Pre-flight for include_first_merged_on_by_vendor: the grouping and window the platform answers."""
+        include = self._validate_optional_bool(arguments, "include_first_merged_on_by_vendor")
+        if include is not True:
+            return include
+        if group_by is not None:
+            raise create_structured_validation_error(
+                message="include_first_merged_on_by_vendor applies only without group_by",
+                field="include_first_merged_on_by_vendor",
+                value=include,
+                suggestions=[
+                    "Drop group_by: the repository grouping attributes no coding tool, so the "
+                    "platform answers it with an empty map that would read as no tool used",
+                ],
+                examples={"usage": self._FIRST_MERGED_USAGE},
+            )
+        self._reject_span_at_or_over(
+            start,
+            end,
+            self._FIRST_MERGED_MAX_SPAN_DAYS,
+            "include_first_merged_on_by_vendor",
+            arguments.get("end_date"),
+            ["Or drop include_first_merged_on_by_vendor; the counts alone have no span limit at granularity=window"],
+        )
+        return include
+
+    def _render_first_merged_by_vendor(self, report: Dict[str, Any], requested: Optional[bool]) -> List[str]:
+        if requested is not True:
+            return []
+        first_days = report.get("firstMergedOnByVendor")
+        if not isinstance(first_days, dict):
+            return [
+                "",
+                f"{self._FIRST_MERGED_TITLE}: the platform did not return it for this request. A platform "
+                "release without first-merge days ignores include_first_merged_on_by_vendor.",
+            ]
+        lines = [
+            "",
+            f"{self._FIRST_MERGED_TITLE} (the first day in this window with a merged pull request marked "
+            "as made with the tool; days before start_date are not looked at)",
+        ]
+        if not first_days:
+            lines.append("- No merged pull request in this window is marked as made with a coding tool.")
+        ordered = sorted(first_days.items(), key=lambda item: (str(item[1]), str(item[0])))
+        lines.extend(f"- {tool}: {day or 'unknown'}" for tool, day in ordered)
+        return lines
 
     def _render_vcs_sync_scope(self, scope: Any, source: str) -> List[str]:
         """State whether anything is synced at all, so zeros are not read as a quiet period."""
@@ -5369,12 +5670,19 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
             lines.append(f"Not available for this source: {scope['unsupportedReason']}")
         if scope.get("filterActive") is True:
             lines.append(
-                f"Repository filter active: {self._render_count(scope.get('syncedRepositoryCount'))} "
-                "repositories are synced; merges elsewhere are not counted."
+                f"Repository filter active: {self._render_synced_repositories(scope)} "
+                "repositories are synced; pull requests in other repositories are not counted."
             )
         if scope.get("lastSyncedAt"):
             lines.append(f"Last synced: {scope['lastSyncedAt']}")
         return lines
+
+    def _render_synced_repositories(self, scope: Dict[str, Any]) -> str:
+        synced = self._render_count(scope.get("syncedRepositoryCount"))
+        total = scope.get("totalRepositoryCount")
+        if isinstance(total, bool) or not isinstance(total, int):
+            return synced
+        return f"{synced} of {self._render_count(total)}"
 
     def _render_merged_counts(self, row: Dict[str, Any]) -> str:
         return (
@@ -5604,6 +5912,7 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         sync_scope = report.get("syncScope")
         lines.extend(self._render_vcs_sync_scope(sync_scope, source))
         lines.extend(["", *self._render_merged_prs_totals(report)])
+        lines.extend(self._render_first_merged_by_vendor(report, request["include_first_merged_on_by_vendor"]))
         truncation = self._render_merged_prs_truncation(report)
         if truncation:
             lines.extend(["", *truncation])
@@ -7651,6 +7960,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
             "get_transaction_count",
             "get_filter_options",
             "get_unpaid_invoice_totals",
+            "get_unpaid_invoice_totals_by_organization",
             "get_seat_utilization",
             # BACK-2376 task / profitability / spend-mover analytics pack
             "get_task_costs",
@@ -7833,7 +8143,14 @@ If you're seeing this error, please report it as it indicates a reliability issu
                 },
                 "query": {
                     "type": "string",
-                    "description": "Free-text refund search on list_refunds. On get_pr_health_engineers, keeps the engineers whose login or mapped email contains it (at most 100 characters)",
+                    "description": "Free-text refund search on list_refunds. On get_unpaid_invoice_totals_by_organization, keeps the organizations whose name contains it, ignoring case. On get_pr_health_engineers, keeps the engineers whose login or mapped email contains it (at most 100 characters)",
+                },
+                "currency": {
+                    "type": "string",
+                    "description": (
+                        "Currency code of the invoices get_unpaid_invoice_totals_by_organization totals, such as USD or EUR "
+                        f"(default {self._UNPAID_TOTALS_DEFAULT_CURRENCY}); every amount it prints is in it"
+                    ),
                 },
                 "cursor": {
                     "type": "string",
@@ -7948,6 +8265,10 @@ If you're seeing this error, please report it as it indicates a reliability issu
                 "people_offset": {
                     "type": "integer",
                     "description": "Offset into the ranked people of get_merged_prs per-person grouping (default 0). Not with group_by",
+                },
+                "include_first_merged_on_by_vendor": {
+                    "type": "boolean",
+                    "description": "Adds each coding tool's first day in the get_merged_prs window with a merged pull request marked as made with it. Not with group_by; the window may then span at most 366 days",
                 },
                 # Coding-assistant savings findings
                 "level": {
@@ -8198,9 +8519,15 @@ If you're seeing this error, please report it as it indicates a reliability issu
             ),
             ToolCapability(
                 name="Billing Reporting",
-                description="Read-only billing visibility: unpaid-invoice aggregate plus invoice, refund and period-charge listings (numeric-honest — missing amounts render 'n/a', never a fabricated 0)",
+                description="Read-only billing visibility: unpaid-invoice aggregate and its per-organization breakdown plus invoice, refund and period-charge listings (numeric-honest — missing amounts render 'n/a', never a fabricated 0)",
                 parameters={
                     "get_unpaid_invoice_totals": {},
+                    "get_unpaid_invoice_totals_by_organization": {
+                        "page": "int",
+                        "size": "int",
+                        "query": "str (part of the organization name, any case)",
+                        "currency": f"str (default {self._UNPAID_TOTALS_DEFAULT_CURRENCY})",
+                    },
                     "list_invoices": {
                         "page": "int",
                         "size": "int",
@@ -8233,6 +8560,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
                 },
                 examples=[
                     "get_unpaid_invoice_totals()",
+                    "get_unpaid_invoice_totals_by_organization(query='acme', currency='USD')",
                     "list_invoices(page=0, size=20, states=['FINALIZED'])",
                     "list_refunds(query='acme')",
                     "list_period_charges(size=20, invoice_id='inv_1')",
@@ -8247,7 +8575,10 @@ If you're seeing this error, please report it as it indicates a reliability issu
                     "count) divided by seatsPaid, never dailyActive. Numeric-honest: a count the "
                     "vendor withheld renders as 'unavailable (withheld by vendor)' and suppresses "
                     "that day's adoption rate, never a fabricated 0; an empty census reports 'no "
-                    "Claude Enterprise connection found' rather than zero seats"
+                    "Claude Enterprise connection found' rather than zero seats. Where the "
+                    "platform sends it, each day also lists active people per Claude product "
+                    "(chat, claude_code and others) over the day, 7 days and the vendor's monthly "
+                    "window for that product"
                 ),
                 parameters={
                     "get_seat_utilization": {
@@ -8454,6 +8785,9 @@ If you're seeing this error, please report it as it indicates a reliability issu
                         "pr_limit": "int (optional, 1-200, needs include_pull_requests)",
                         "pr_offset": "int (optional, needs include_pull_requests)",
                         "people_offset": "int (optional, per-person grouping only)",
+                        "include_first_merged_on_by_vendor": (
+                            "bool (optional, not with group_by, window at most 366 days)"
+                        ),
                     },
                 },
                 examples=[
@@ -8464,6 +8798,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
                     "granularity=day spans fewer than 35 days, week and month fewer than 400; window is unbounded",
                     "group_by=repository works with granularity=window only",
                     "email, include_members and include_pull_requests are rejected without group_by=repository",
+                    "include_first_merged_on_by_vendor is rejected with group_by and over a window wider than 366 days",
                 ],
             ),
             ToolCapability(

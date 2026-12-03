@@ -875,7 +875,7 @@ class SourceManagement(ToolBase):
                         },
                         "version": {
                             "type": "string",
-                            "description": "Source version (defaults to '1.0.0' if not provided)",
+                            "description": "Source version (defaults to '1.0.0' if not provided; fixed after creation, so an update that changes it is refused)",
                         },
                         "type": {
                             "type": "string",
@@ -1399,7 +1399,7 @@ class SourceManagement(ToolBase):
 
         result_text += "**Optional for creation** (can be auto-generated or custom):\n"
         result_text += "- `description` (auto-generated if not provided)\n"
-        result_text += '- `version` (defaults to "1.0.0" if not provided)\n'
+        result_text += '- `version` (defaults to "1.0.0" if not provided; fixed after creation, so an update that changes it is refused)\n'
         result_text += '- `type` (defaults to "API" if not provided)\n'
         result_text += "- `url` (optional endpoint URL)\n\n"
 

@@ -95,6 +95,14 @@ from .department_admins import (
     unknown_department_error,
     validate_department_id,
 )
+from .directory_people import (
+    DIRECTORY_SEARCH_ACCESS_NOTE,
+    DIRECTORY_SEARCH_MATCH_NOTE,
+    DIRECTORY_SEARCH_QUERY_NOTE,
+    SEARCH_DIRECTORY_PEOPLE,
+    DirectoryPeopleSearch,
+    format_directory_people_text,
+)
 from .pr_health_digest_fields import (
     PR_HEALTH_DIGEST_ALERT_NOTE,
     PR_HEALTH_DIGEST_FIELDS,
@@ -1137,6 +1145,21 @@ DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE = (
     "undo of an import are UI-only too: this tool cannot rewrite anyone's past "
     "departments, list past imports or undo one."
 )
+# Decision (BACK-6893): of the people-directory surface the platform added, the MCP
+# adopts only the people search (search_directory_people). Marking people as left
+# (PUT /v2/api/departments/departures/bulk), its undo (DELETE
+# /v2/api/departments/departures) and the department tree import (POST
+# /v2/api/departments/tree/import) stay in the Revenium UI. A mark covers up to 500
+# people at once and ends their department admin roles, which an undo does not give
+# back; the tree import is a multipart upload of an .xlsx or CSV file that a tool call
+# has no file to send for. Indexed under `decision_exclusions` in
+# .claude/commands/mcp-api-exclusions.yaml. Revisit when users ask to record
+# departures from an assistant and an undo restores what the mark ended.
+DEPARTMENT_DEPARTURES_EXCLUSION_NOTE = (
+    "Marking people as left the company, undoing that mark, and importing the "
+    "department tree from a file stay in the Revenium UI: this tool cannot record a "
+    "departure or create, rename or move departments."
+)
 
 
 DEPARTMENT_ACTION_ALIASES_NOTE = deprecated_aliases_note(
@@ -1471,6 +1494,16 @@ class BaseManager:
                 self._populate_call_count_element_definition(resource)
 
 
+REPORT_AUTHORING_FIELD = "canAuthorReports"
+REPORT_AUTHORING_NOTE = (
+    "canAuthorReports (true or false): whether a Read Only user (ROLE_READ_ONLY) may create "
+    "saved reports and edit and delete the ones they created. It opens no other write and has "
+    "no effect on any other role. Only modifiable by Account Administrators; omit it to leave "
+    "it unchanged. Needs platform release v2.29.0; the user a create or update answers with "
+    "shows canAuthorReports once the platform stores it."
+)
+
+
 class UserManager(BaseManager):
     """Internal manager for user operations."""
 
@@ -1653,7 +1686,8 @@ class UserManager(BaseManager):
                 examples={
                     "usage": "update(resource_type='users', user_id='user_123', user_data={'firstName': 'Updated', 'lastName': 'Name'})",
                     "partial_update": "Only provide the fields you want to update",
-                    "updatable_fields": ["firstName", "lastName", "email", "roles", "status"],
+                    "updatable_fields": ["firstName", "lastName", "email", "roles", "status", REPORT_AUTHORING_FIELD],
+                    REPORT_AUTHORING_FIELD: REPORT_AUTHORING_NOTE,
                     "billing_safety": "🔒 BILLING SAFETY: Partial updates preserve existing user configuration while changing specific fields",
                 },
             )
@@ -3679,7 +3713,7 @@ class CustomerManagement(ToolBase):
                                 "teams",
                             ],
                             "usage": "list(resource_type='organizations')",
-                            "departments": "Departments have their own actions: list_departments(), delete_department_person(), clear_department_assignment(), name_department_admin(), remove_department_admin()",
+                            "departments": "Departments have their own actions: list_departments(), search_directory_people(), delete_department_person(), clear_department_assignment(), name_department_admin(), remove_department_admin()",
                             "example_calls": [
                                 "list(resource_type='organizations')",
                                 "list(resource_type='subscribers')",
@@ -4192,6 +4226,10 @@ class CustomerManagement(ToolBase):
                 result = await department_manager.list_departments(arguments)
                 return [TextContent(type="text", text=_format_departments_text(result))]
 
+            elif action == SEARCH_DIRECTORY_PEOPLE:
+                result = await DirectoryPeopleSearch(client).search(arguments)
+                return [TextContent(type="text", text=format_directory_people_text(result))]
+
             elif action == "delete_department_person":
                 result = await department_manager.delete_department_person(arguments)
                 return [TextContent(type="text", text=_format_department_removal_text(result))]
@@ -4307,6 +4345,7 @@ class CustomerManagement(ToolBase):
                         ],
                         "department_actions": [
                             "list_departments",
+                            SEARCH_DIRECTORY_PEOPLE,
                             "delete_department_person",
                             "clear_department_assignment",
                             NAME_DEPARTMENT_ADMIN,
@@ -4328,6 +4367,7 @@ class CustomerManagement(ToolBase):
                             "lookup_subscriber": "lookup_subscriber(email='joao@acme.com')",
                             "lookup_user": "lookup_user(email='admin@acme.com')",
                             "list_departments": "list_departments()",
+                            SEARCH_DIRECTORY_PEOPLE: "search_directory_people(query='ada')",
                             "delete_department_person": "delete_department_person(person_id=97)",
                             "clear_department_assignment": "clear_department_assignment(email='ash@acme.com')",
                             NAME_DEPARTMENT_ADMIN: "name_department_admin(department_id=173, email='ash@acme.com', dry_run=true)",
@@ -4529,6 +4569,9 @@ class CustomerManagement(ToolBase):
         result_text += "- `list_departments(team_id='jR2kmLs')` - restrict the listing to one team\n"
         result_text += "- Each department reports `name`, `id`, `parentId`, `path` (materialized ancestor-id path, e.g. `/12/40/173/`) and `source`\n"
         result_text += f"- **Types**: {DEPARTMENT_ID_STRING_NOTE}\n"
+        result_text += "- `search_directory_people(query='ada')` - find people by the start of their email or name, with their department\n"
+        result_text += f"- **Search**: {DIRECTORY_SEARCH_MATCH_NOTE} {DIRECTORY_SEARCH_QUERY_NOTE}\n"
+        result_text += f"- **Search access**: {DIRECTORY_SEARCH_ACCESS_NOTE}\n"
         result_text += "- `delete_department_person(person_id=97)` or `delete_department_person(email='ash@acme.com')` - delete one directory person\n"
         result_text += "- `clear_department_assignment(email='ash@acme.com')` - end one person's primary assignment, keeping the person\n"
         result_text += "- **Preview**: with `dry_run=true` both removals only show what would change; no request is sent\n"
@@ -4544,6 +4587,7 @@ class CustomerManagement(ToolBase):
         result_text += f"- **Ids**: {DEPARTMENT_ADMIN_ID_NOTE}\n"
         result_text += "- Departments are created, renamed and deleted in the Revenium UI; this tool cannot change the departments themselves\n"
         result_text += f"- **CSV import**: {DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE}\n"
+        result_text += f"- **Departures and tree import**: {DEPARTMENT_DEPARTURES_EXCLUSION_NOTE}\n"
         result_text += f"- **Renamed**: {DEPARTMENT_ACTION_ALIASES_NOTE}\n\n"
 
         result_text += "## **Business Rules**\n"
@@ -5179,6 +5223,10 @@ class CustomerManagement(ToolBase):
                     "list_departments": {
                         "team_id": "str (optional - defaults to the caller's team/organization)"
                     },
+                    SEARCH_DIRECTORY_PEOPLE: {
+                        "query": "str (required - the start of an email, a name or a last name)",
+                        "team_id": "str (optional - defaults to the ambient team)",
+                    },
                     "delete_department_person": {
                         "person_id": "int (numeric directory person id) - or email, not both",
                         "email": "str (resolved to one directory person upstream) - or person_id",
@@ -5207,6 +5255,7 @@ class CustomerManagement(ToolBase):
                 examples=[
                     "list_departments()",
                     "list_departments(team_id='jR2kmLs')",
+                    "search_directory_people(query='ada')",
                     "delete_department_person(person_id=97)",
                     "delete_department_person(email='ash@acme.com')",
                     "clear_department_assignment(email='ash@acme.com')",
@@ -5216,6 +5265,9 @@ class CustomerManagement(ToolBase):
                 limitations=[
                     "Departments themselves are created, renamed and deleted in the Revenium UI, not through this tool",
                     DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE,
+                    DEPARTMENT_DEPARTURES_EXCLUSION_NOTE,
+                    DIRECTORY_SEARCH_MATCH_NOTE,
+                    DIRECTORY_SEARCH_ACCESS_NOTE,
                     DEPARTMENT_PERSON_DELETE_NOTE,
                     DEPARTMENT_ASSIGNMENT_CLEAR_NOTE,
                     DEPARTMENT_REMOVAL_BUDGET_NOTE,
@@ -5350,6 +5402,7 @@ class CustomerManagement(ToolBase):
             "link_cowork_org",
             "unlink_cowork_org",
             "list_departments",
+            SEARCH_DIRECTORY_PEOPLE,
             "delete_department_person",
             "clear_department_assignment",
             NAME_DEPARTMENT_ADMIN,
@@ -5388,13 +5441,15 @@ class CustomerManagement(ToolBase):
                         "john.doe@acme.com). Users always need a lastName, so give "
                         "one when the email cannot supply it. Subscribers also need "
                         "organizationIds (use list with resource_type='organizations' "
-                        "to find ids). There is no top-level name parameter."
+                        "to find ids). There is no top-level name parameter. Users also "
+                        "take " + REPORT_AUTHORING_NOTE
                     ),
                 },
                 "team_id": {
                     "type": "string",
                     "description": (
                         "Optional team scope for list_departments, "
+                        "search_directory_people, "
                         "delete_department_person, clear_department_assignment, "
                         "name_department_admin, remove_department_admin and "
                         "the three Claude organization link actions; omitted, the "
@@ -5412,6 +5467,13 @@ class CustomerManagement(ToolBase):
                         "person_id) and clear_department_assignment, the person to "
                         "name for name_department_admin, and the admin to remove for "
                         "remove_department_admin (instead of person_id)"
+                    ),
+                },
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "The start of a person's email, name or last name for "
+                        "search_directory_people. " + DIRECTORY_SEARCH_QUERY_NOTE
                     ),
                 },
                 "person_id": {

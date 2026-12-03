@@ -4,8 +4,9 @@ This module provides management functionality for triggered alerts
 in the Revenium platform.
 """
 
+import math
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from loguru import logger
 
@@ -20,7 +21,9 @@ from ..alert_operators import OPERATOR_LABELS, threshold_is_percentage
 from ..analytics_window import CalendarRangeError, utc_instant_bounds
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.error_handling import ErrorCodes, ToolError
-from ..common.money import render_rounded_amount, render_rounded_dollars
+from ..common.money import is_finite_number, render_rounded_amount, render_rounded_dollars
+from ..common.unapplied_filter import unapplied_filter_note
+from ..common.validation import apply_filter_allowlist, sent_text_filter
 from ..date_parser import DEFAULT_WINDOW_DAYS, DateRangeParser
 from ..exceptions import AlertNotFoundError, ValidationError
 from ..log_context import sanitize_error_message
@@ -35,7 +38,10 @@ PRE_RULE_ACTIVITY_VALUE = "Counted (usage from before the rule was created)"
 # anomalyId / ownerId / resolved plus a Pageable (page, size, sort). teamId and
 # page/size are set by the client. There is no `severity` and no `status` on
 # this endpoint; both were being sent by the natural-language path and
-# discarded upstream.
+# discarded upstream. `query`, the person or group name search, arrives with
+# hypercurrent release/v2.29.0; the tool's own `query` argument stays the date
+# window, so the name search has a key of its own.
+NAME_SEARCH_KEY = "name_search"
 ALERT_FILTER_MAP: Dict[str, str] = {
     "type": "type",
     "start": "start",
@@ -44,7 +50,20 @@ ALERT_FILTER_MAP: Dict[str, str] = {
     "owner_id": "ownerId",
     "resolved": "resolved",
     "sort": "sort",
+    NAME_SEARCH_KEY: "query",
 }
+ALERT_FILTER_KEYS = ", ".join(sorted(ALERT_FILTER_MAP))
+
+NAME_SEARCH_FIELD = f"filters.{NAME_SEARCH_KEY}"
+NAME_SEARCH_EXAMPLE = {NAME_SEARCH_KEY: "alice"}
+_NAME_SEARCH_PARAMETER = ALERT_FILTER_MAP[NAME_SEARCH_KEY]
+ALERT_NAME_SEARCH_NOTE = (
+    f"{NAME_SEARCH_KEY} returns only firings whose person or group name contains this text, "
+    "ignoring case; a firing that recorded no name is matched on its grouped value instead. "
+    "The alert rule name is not searched, and the query argument stays a date window."
+)
+
+NON_FINITE_ALERT_VALUE = "n/a"
 
 ALERT_HISTORY_DATE_FORMS = (
     "start and end take a yyyy-MM-dd day (an end day covers the whole UTC day) "
@@ -92,6 +111,20 @@ def _platform_refusal(
     )
 
 
+def alert_history_filters(raw_filters: Any, *, action: str) -> Dict[str, Any]:
+    """The alert history filters bounded to the endpoint, with a name search that cannot narrow refused."""
+    filters = apply_filter_allowlist(raw_filters, ALERT_FILTER_MAP, action=action)
+    name_search = sent_text_filter(
+        raw_filters,
+        filters,
+        NAME_SEARCH_KEY,
+        _NAME_SEARCH_PARAMETER,
+        takes="the text to look for in a person or group name, such as 'alice'",
+    )
+    if name_search is None:
+        return filters
+    return {**filters, _NAME_SEARCH_PARAMETER: name_search}
+
 
 # Import error handlers with fallback
 try:
@@ -118,7 +151,7 @@ except ImportError:
 
 
 
-def format_alert_value(value: float, metric_type: str, is_percentage: bool = False) -> str:
+def format_alert_value(value: float, metric_type: str) -> str:
     """One alert value: a cost metric through render_rounded_dollars (cents from a dollar up,
     six decimals below); anything else through render_rounded_amount (six decimals, or two
     significant digits when smaller) with thousands separators.
@@ -126,7 +159,7 @@ def format_alert_value(value: float, metric_type: str, is_percentage: bool = Fal
     No K or M shortening: a $1,023.49 overshoot of a $1,000 limit must not
     read 1.0K beside "> 1.0K".
     """
-    if "COST" in metric_type and not is_percentage:
+    if "COST" in metric_type:
         return render_rounded_dollars(value)
     if float(value).is_integer():
         return f"{int(value):,}"
@@ -142,6 +175,44 @@ def _window_line(start: Optional[str], end: Optional[str], note: str = "") -> st
     if end:
         return f"**Window:** up to {end} (UTC){note}"
     return ""
+
+
+def _name_search_ignored(term: Any, alerts: List[Dict[str, Any]]) -> bool:
+    """Whether a firing came back whose name proves the platform skipped the name search.
+
+    The platform matches groupDisplayName, or groupValue when no name was recorded; only
+    a recorded name that lacks the term is proof, since groupValue is not in the answer.
+    """
+    if not isinstance(term, str) or not term.strip():
+        return False
+    needle = term.strip().lower()
+    for alert in alerts:
+        name = alert.get("groupDisplayName")
+        if isinstance(name, str) and name.strip() and needle not in name.lower():
+            return True
+    return False
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _names_a_non_finite_number(value: Any) -> bool:
+    """A non-finite float, or the quoted "NaN" / "Infinity" Jackson writes for one by default."""
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return False
+    return _is_number(value) and not math.isfinite(value)
+
+
+def _without_unit_or_sign(value: Any) -> str:
+    return NON_FINITE_ALERT_VALUE if _names_a_non_finite_number(value) else str(value)
+
+
+def _with_plus_when_positive(rendered: str, value: float) -> str:
+    return f"+{rendered}" if value > 0 else rendered
 
 
 class AlertManager:
@@ -356,6 +427,9 @@ class AlertManager:
             resolved = alert.get("resolved", False)
             status_text = "Resolved" if resolved else "Active"
 
+            change_lines = "".join(
+                f"  • {label}: {value}\n" for label, value in self._extract_change_details(alert)
+            )
             alert_text = (
                 f"**{alert_name}** ({status_text})\n"
                 f"  • ID: `{alert.get('id', 'N/A')}`\n"
@@ -364,6 +438,7 @@ class AlertManager:
                 f"  • Metric: {metric_type}\n"
                 f"  • Condition: {condition}\n"
                 f"  • Triggered Value: {triggered_value}\n"
+                f"{change_lines}"
                 f"  • Period: {period_duration}\n"
                 f"  • Team: {team_info}\n"
                 f"  • Detected: {triggered_time}\n"
@@ -389,6 +464,11 @@ class AlertManager:
 
         if query:
             result_text = f'🔍 **Query:** "{query}"\n\n{result_text}'
+
+        name_search = filters.get(_NAME_SEARCH_PARAMETER)
+        if _name_search_ignored(name_search, alerts):
+            note = unapplied_filter_note(NAME_SEARCH_FIELD, name_search, "firings")
+            result_text = f"{note}\n\n{result_text}"
 
         return [TextContent(type="text", text=result_text)]
 
@@ -458,6 +538,9 @@ class AlertManager:
             else "No description"
         )
 
+        change_lines = "".join(
+            f"**{label}:** {value}\n" for label, value in self._extract_change_details(alert)
+        )
         result_text = (
             f"**Alert Event Details**\n\n"
             f"**Alert Name:** {alert_name}\n"
@@ -467,6 +550,7 @@ class AlertManager:
             f"**Metric:** {metric_type}\n"
             f"**Condition:** {condition}\n"
             f"**Triggered Value:** {triggered_value}\n"
+            f"{change_lines}"
             f"**Period:** {period_duration}\n"
             f"**Team:** {team_info}\n"
             f"**Description:** {description}\n"
@@ -848,7 +932,10 @@ class AlertManager:
         return str(threshold)
 
     def _extract_is_percentage(self, alert: Dict[str, Any]) -> bool:
-        """Whether the rule's values are percentages: the nested anomaly first."""
+        """Whether the rule's threshold is a percentage, read from the nested anomaly first.
+
+        The measured values keep the metric's unit whatever this says.
+        """
         anomaly = alert.get("anomaly")
         rule = {**alert, **anomaly} if isinstance(anomaly, dict) else alert
         return threshold_is_percentage(rule)
@@ -904,15 +991,67 @@ class AlertManager:
         """Extract the triggered value from alert history response."""
         # For alert history, get the actual value that triggered the alert
         triggered_value = alert.get("triggeredValue")
-        if triggered_value is not None:
-            if isinstance(triggered_value, (int, float)) and not isinstance(triggered_value, bool):
-                return format_alert_value(
-                    triggered_value,
-                    self._extract_metric_type(alert),
-                    self._extract_is_percentage(alert),
-                )
-            return str(triggered_value)
-        return "N/A"
+        if triggered_value is None:
+            return "N/A"
+        return self._in_metric_unit(alert, triggered_value)
+
+    def _extract_change_details(self, alert: Dict[str, Any]) -> List[Tuple[str, str]]:
+        """The (label, value) lines of a change or model maker firing, in reading order.
+
+        The platform leaves each field out on budget firings, on other threshold firings
+        and on firings recorded before it existed, so an absent field adds no line.
+        """
+        details = []
+        previous = self._extract_previous_period_value(alert)
+        if previous:
+            details.append(("Previous Period Value", previous))
+        measured = self._period_span(alert.get("measuredPeriodStart"), alert.get("measuredPeriodEnd"))
+        if measured:
+            details.append(("Measured Period", measured))
+        change = self._extract_change(alert)
+        if change:
+            details.append(("Change", change))
+        return details
+
+    def _extract_previous_period_value(self, alert: Dict[str, Any]) -> Optional[str]:
+        value = alert.get("previousPeriodValue")
+        if value is None:
+            return None
+        rendered = self._in_metric_unit(alert, value)
+        # The firing carries no previous-period end: the platform's previous period
+        # ends at measuredPeriodStart (AIAlertResource.previousPeriodStart, release/v2.29.0).
+        window = self._period_span(alert.get("previousPeriodStart"), alert.get("measuredPeriodStart"))
+        return f"{rendered} ({window})" if window else rendered
+
+    def _extract_change(self, alert: Dict[str, Any]) -> Optional[str]:
+        value = alert.get("changeValue")
+        if value is None:
+            return None
+        if not is_finite_number(value):
+            return _without_unit_or_sign(value)
+        if alert.get("changeUnit") == "PERCENT":
+            rendered = render_rounded_amount(value, min_decimals=0, grouped=True)
+            return _with_plus_when_positive(f"{rendered}%", value)
+        return _with_plus_when_positive(self._in_metric_unit(alert, value), value)
+
+    def _in_metric_unit(self, alert: Dict[str, Any], value: Any) -> str:
+        """A measured value of the rule's metric; isPercentage says only how the threshold reads.
+
+        The platform's alert monitor never reads isPercentage: triggeredValue and
+        previousPeriodValue are totals of the metric itself (AIAlertResource, release/v2.29.0).
+        """
+        if not is_finite_number(value):
+            return _without_unit_or_sign(value)
+        return format_alert_value(value, self._extract_metric_type(alert))
+
+    def _period_span(self, start: Any, end: Any) -> Optional[str]:
+        if start and end:
+            return f"{self._format_timestamp(start)} to {self._format_timestamp(end)}"
+        if start:
+            return f"from {self._format_timestamp(start)}"
+        if end:
+            return f"up to {self._format_timestamp(end)}"
+        return None
 
     def _extract_alert_type(self, alert: Dict[str, Any]) -> str:
         """Extract alert type from alert history response."""

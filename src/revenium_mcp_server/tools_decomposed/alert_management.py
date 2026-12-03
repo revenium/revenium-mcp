@@ -28,9 +28,24 @@ from mcp.types import EmbeddedResource, ImageContent, TextContent
 
 from ..agent_friendly import UnifiedResponseFormatter
 from ..alerts import AlertManager, AlertSemanticProcessor, AnalyticsEngine, AnomalyManager
-from ..alerts.alert_manager import ALERT_FILTER_MAP, ALERT_HISTORY_DATE_FORMS
+from ..alerts.alert_manager import (
+    ALERT_FILTER_KEYS,
+    ALERT_HISTORY_DATE_FORMS,
+    ALERT_NAME_SEARCH_NOTE,
+    NAME_SEARCH_EXAMPLE,
+    alert_history_filters,
+)
 from ..alerts.anomaly_inventory import read_every_anomaly
-from ..alerts.anomaly_manager import alert_label, put_anomaly
+from ..alerts.anomaly_manager import (
+    alert_label,
+    put_anomaly,
+)
+from ..alerts.rule_metric_filter import (
+    RULE_METRIC_FILTER_KEY,
+    RULE_METRIC_FILTER_NOTE,
+    RULE_METRIC_PARAMETER,
+    upper_cased_rule_metric,
+)
 from ..alerts.notification_recipients import (
     NO_RECIPIENT_MESSAGE,
     RECIPIENT_FIELDS,
@@ -53,8 +68,10 @@ from ..alerts.semantic_processor import (
 from ..alerts.update_fidelity import (
     DEPARTMENT_ALERT_BUDGET_SHAPE,
     DEPARTMENT_ALERT_FORMS,
+    DEPARTMENT_ALERT_OTHER_GROUPINGS,
     DEPARTMENT_ALERT_SWITCHES,
     DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT,
+    MODEL_MAKER_FILTER_NOTE,
     PROVIDER_ALERT_TYPES,
     PROVIDER_FILTER_DIMENSIONS,
     PROVIDER_METRICS,
@@ -64,6 +81,7 @@ from ..alerts.update_fidelity import (
     refuse_stored_alert_rule_breach,
     refuse_unsupported_alert_fields,
     stored_alert_refusal,
+    tool_dimension_note,
     unsupported_alert_fields_note,
 )
 from ..client import ReveniumAPIError, ReveniumClient
@@ -98,7 +116,7 @@ from ..common.one_line import one_line
 from ..common.pagination_performance import validate_pagination_with_performance
 from ..common.thin_tool_defaults import arguments_filled_on_every_call
 from ..common.validation import (
-    apply_filter_allowlist,
+    refuse_arguments_the_action_ignores,
     refuse_every_argument_the_read_ignores,
     refuse_ignored_filter,
     validate_pagination_params,
@@ -150,10 +168,12 @@ _UNAVAILABLE_ACTIONS: Dict[str, str] = {
 # three reads (find, search, findByCreator). teamId and page/size are set by the
 # client, so query, sort and createdById (checked by creator_checked_filters,
 # BACK-5958) are what a caller may set; type is refused in _rule_search_filters.
+# metricType arrives with hypercurrent release/v2.29.0 (see alerts/rule_metric_filter.py).
 _ANOMALY_FILTER_MAP: Dict[str, str] = {
     "query": "query",
     "sort": "sort",
     CREATOR_FILTER_KEY: CREATOR_QUERY_PARAMETER,
+    RULE_METRIC_FILTER_KEY: RULE_METRIC_PARAMETER,
 }
 
 ANOMALY_FILTER_KEYS = ", ".join(sorted(_ANOMALY_FILTER_MAP))
@@ -166,14 +186,40 @@ _RULE_TYPE_FILTER_ALTERNATIVE = (
 RULE_LIST_FILTERS_NOTE = (
     f"accepted keys: {ANOMALY_FILTER_KEYS}; type is refused, because the platform returns "
     "every rule whatever type is sent, so read each rule's type from the list. "
-    f"{CREATOR_FILTER_NOTE}"
+    f"{RULE_METRIC_FILTER_NOTE} {CREATOR_FILTER_NOTE}"
 )
 
 ALERT_RULES_BY_CREATOR_EXAMPLE = f"list(resource_type='anomalies', filters={CREATOR_FILTER_EXAMPLE!r})"
+ALERT_HISTORY_BY_NAME_EXAMPLE = f"list(resource_type='alerts', filters={NAME_SEARCH_EXAMPLE!r})"
 
 
 # The portfolio's documented groupLimit bounds; the platform answers 400 outside them.
 BUDGET_PORTFOLIO_GROUP_LIMIT_RANGE = (1, 100)
+
+# The single budget-progress read's documented group bounds (GroupPageQuery,
+# hypercurrent release/v2.29.0); the platform answers 400 outside them. It reads
+# groupPage as a Java int, and measures the trimmed groupSearch in UTF-16 units.
+BUDGET_GROUP_PAGE_RANGE = (0, 2**31 - 1)
+BUDGET_GROUP_SIZE_RANGE = (1, 100)
+BUDGET_GROUP_SEARCH_MAX_LENGTH = 100
+BUDGET_GROUP_SEARCH_LIMIT = (
+    f"at most {BUDGET_GROUP_SEARCH_MAX_LENGTH} UTF-16 units after trimming (a character outside "
+    "the Basic Multilingual Plane, such as an emoji, counts as 2)"
+)
+
+_BUDGET_GROUP_PAGE_FILTER_MAP = {
+    "group_page": "groupPage",
+    "group_size": "groupSize",
+    "group_search": "groupSearch",
+}
+BUDGET_GROUP_PAGE_ARGUMENTS = tuple(_BUDGET_GROUP_PAGE_FILTER_MAP)
+BUDGET_GROUP_PAGE_PARAMETERS = tuple(_BUDGET_GROUP_PAGE_FILTER_MAP.values())
+
+# AIAnomalyProgressController.getBudgetProgress (hypercurrent release/v2.29.0) answers such an
+# alert with InvalidRequestException, a 400, with or without a group argument; only the budget
+# reset answers it with 422.
+_NOT_A_BUDGET_WITH_A_PERIOD = "an alert that is not a CUMULATIVE_USAGE budget with a tracking period"
+_CHECK_THE_ALERT_TYPE = "Use get(anomaly_id=...) to check the alert's alertType"
 
 # The key search's documented page-size bounds. ProviderDimensionsService.searchApiKeys
 # clamps a size outside them rather than refusing it, which would answer for a page
@@ -211,19 +257,26 @@ DEPARTMENT_FILTER_GUIDANCE = (
     "operator (find the id with manage_customers `list_departments`), and "
     f"`includeDescendants` ({DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT}). On an alert, which "
     "notifies and does not stop spend, DEPARTMENT fits only "
-    f"{DEPARTMENT_ALERT_BUDGET_SHAPE}, in one of two forms: {DEPARTMENT_ALERT_FORMS}. "
-    "To combine a Department filter with other filters or a "
-    "grouping, use \"Enforce a hard stop\" in manage_cost_controls instead. The platform "
-    "refuses any other shape, and accepts these only for a company with "
-    f"{DEPARTMENT_ALERT_SWITCHES}. Its "
-    "refusal is a general message that does not say whether the shape or the company "
-    "setting is the cause, and it is shown as is."
+    f"{DEPARTMENT_ALERT_BUDGET_SHAPE}, in one of these forms: {DEPARTMENT_ALERT_FORMS}. "
+    f"On an alert, {DEPARTMENT_ALERT_OTHER_GROUPINGS}. "
+    "To combine a Department filter with other filters, use \"Enforce a hard stop\" in "
+    "manage_cost_controls instead. The platform refuses any other shape, and accepts these "
+    f"only for a company with {DEPARTMENT_ALERT_SWITCHES}. Its refusal is shown as is."
 )
 
 DEPARTMENT_FILTER_EXAMPLE = (
     'create(anomaly_data={"name": "Department budget", "alertType": "CUMULATIVE_USAGE", '
     '"metricType": "TOTAL_COST", "operatorType": "GREATER_THAN", "threshold": 500, '
     '"periodDuration": "MONTHLY", '
+    '"filters": [{"dimension": "DEPARTMENT", "operator": "IS", "value": "<department id>", '
+    '"includeDescendants": true}]})'
+)
+
+DEPARTMENT_PER_PERSON_EXAMPLE = (
+    'create(anomaly_data={"name": "Engineering per-person budget", '
+    '"alertType": "CUMULATIVE_USAGE", "metricType": "TOTAL_COST", '
+    '"operatorType": "GREATER_THAN", "threshold": 500, "periodDuration": "MONTHLY", '
+    '"groupBy": "SUBSCRIBER", '
     '"filters": [{"dimension": "DEPARTMENT", "operator": "IS", "value": "<department id>", '
     '"includeDescendants": true}]})'
 )
@@ -329,6 +382,21 @@ async def _put_enabled(
         raise_refusal(e.format_user_message(), error_code=e.error_code, field=e.details.get("field"))
 
 
+def _whole_number(value: Any) -> Optional[int]:
+    """``value`` as a whole number, or None for anything else, a boolean included."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(str(value))
+    except ValueError:
+        return None
+
+
+def _utf16_length(text: str) -> int:
+    """The length a Java or Kotlin String gives ``text``: a character outside the BMP counts twice."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _format_budget_share(share: float) -> str:
     """Render a budget-progress share (0.75 means 75%) as a percentage."""
     return f"{share * 100:.1f}".rstrip("0").rstrip(".") + "%"
@@ -379,12 +447,7 @@ def _grouped_budget_parts(entry: Dict[str, Any], group_count: int) -> List[str]:
     percent = entry.get("percentUsed")
     if isinstance(percent, (int, float)):
         parts.append(f"{_format_budget_share(percent)} used summed across groups")
-    worst = entry.get("worstPercentUsed")
-    if isinstance(worst, (int, float)):
-        parts.append(
-            f"highest group {_format_budget_share(worst)} used "
-            "(the figure the per-group alert uses)"
-        )
+    parts.extend(_highest_group_part(entry.get("worstPercentUsed")))
     risk = entry.get("risk")
     if risk:
         parts.append(f"risk {risk} (from the highest group)")
@@ -396,14 +459,145 @@ def _grouped_budget_parts(entry: Dict[str, Any], group_count: int) -> List[str]:
     return parts
 
 
-_DELETED_DEPARTMENT_FIX = "edit the budget to pick another department, or delete the budget."
+def _highest_group_part(worst: Any) -> List[str]:
+    if not isinstance(worst, (int, float)):
+        return []
+    return [f"highest group {_format_budget_share(worst)} used (the figure the per-group alert uses)"]
 
-_BLOCKED_BUDGET_CODES = frozenset({"SPEND_UNAVAILABLE", "DEPARTMENT_DELETED"})
+
+def _grouped_budget_summary(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The figures over every group, or None without them.
+
+    The single read sends them as ``summary`` with a group page; without group arguments
+    it sends every group and no summary, so the same figures are added up from the groups.
+    """
+    summary = entry.get("summary")
+    if not isinstance(summary, dict):
+        summary = _summary_of_every_group(entry)
+    if summary is None:
+        return None
+    if not (is_finite_number(summary.get("totalCurrentValue")) and is_finite_number(entry.get("threshold"))):
+        return None
+    return summary
+
+
+def _every_group(entry: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """The groups of an answer that lists all of them with their spend, or None.
+
+    A portfolio row lists only its highest groups beside totals of its own, and a group
+    page only one page, so neither is added up.
+    """
+    groups = entry.get("groups")
+    if not isinstance(groups, list) or is_finite_number(entry.get("currentValue")):
+        return None
+    if isinstance(entry.get("groupPage"), dict) or "groupCount" in entry:
+        return None
+    if not all(isinstance(group, dict) and is_finite_number(group.get("currentValue")) for group in groups):
+        return None
+    return groups
+
+
+def _lists_no_groups(entry: Dict[str, Any]) -> bool:
+    return _every_group(entry) == []
+
+
+def _no_groups_parts(entry: Dict[str, Any]) -> List[str]:
+    parts = ["no groups listed for this window, so there is no group spend to sum or check"]
+    threshold = entry.get("threshold")
+    if is_finite_number(threshold):
+        parts.append(f"threshold {render_plain_amount(threshold)} per group")
+    return parts
+
+
+def _positive_number(value: Any) -> Optional[float]:
+    return float(value) if is_finite_number(value) and value > 0 else None
+
+
+def _summary_of_every_group(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The platform's group summary, added up from an answer that lists every group.
+
+    As the platform counts it (GroupedBudgetSummary.kt detailSummary), only a threshold
+    above zero puts a group over the limit or gives the highest group's share: the highest
+    checked group's currentValue / threshold, floored at 0, so it reads 0 when every
+    group is a deleted department's.
+    """
+    groups = _every_group(entry)
+    threshold = entry.get("threshold")
+    if not groups or not is_finite_number(threshold):
+        return None
+    limit = _positive_number(threshold)
+    checked = [group for group in groups if not group.get("departmentDeleted")]
+    checked_spend = [group["currentValue"] for group in checked]
+    summary: Dict[str, Any] = {
+        "groupCount": len(groups),
+        "checkedGroupCount": len(checked),
+        "groupsOverLimit": 0 if limit is None else sum(1 for spend in checked_spend if spend >= limit),
+        "totalCurrentValue": sum(group["currentValue"] for group in groups),
+    }
+    if limit is not None:
+        summary["worstPercentUsed"] = max([0.0, *checked_spend]) / limit
+    return summary
+
+
+def _grouped_budget_summary_parts(entry: Dict[str, Any], summary: Dict[str, Any]) -> List[str]:
+    """Render a per-group budget's figures over every group, whatever page or search was asked for.
+
+    A deleted department's group is listed but never checked against the limit, so
+    groupsOverLimit counts out of checkedGroupCount rather than groupCount.
+    """
+    parts = [
+        f"{render_plain_amount(summary['totalCurrentValue'])}"
+        f"/{render_plain_amount(entry['threshold'])} summed across groups"
+    ]
+    parts.extend(_highest_group_part(summary.get("worstPercentUsed")))
+    over = summary.get("groupsOverLimit")
+    checked = summary.get("checkedGroupCount")
+    if isinstance(over, int) and isinstance(checked, int):
+        parts.append(f"{over} of {checked} checked groups at or over the threshold")
+    group_count = summary.get("groupCount")
+    if isinstance(group_count, int) and isinstance(checked, int) and group_count > checked:
+        parts.append(
+            f"{group_count} groups, {group_count - checked} of them deleted departments' "
+            "groups that are never checked"
+        )
+    return parts
+
+
+def _group_page_lines(entry: Dict[str, Any]) -> List[str]:
+    """Say which page of a per-group budget's groups the answer holds, when it holds one."""
+    page = entry.get("groupPage")
+    if not isinstance(page, dict):
+        return []
+    number, total_pages, matching = page.get("number"), page.get("totalPages"), page.get("totalElements")
+    if not (isinstance(number, int) and isinstance(total_pages, int) and isinstance(matching, int)):
+        return []
+    lines = [f"Groups: {_group_page_position(number, total_pages)} · {matching} matching"]
+    if number + 1 < total_pages:
+        lines.append(
+            f"More groups exist: pass group_page={number + 1} with the same group_size and "
+            "group_search for the next page."
+        )
+    return lines
+
+
+def _group_page_position(number: int, total_pages: int) -> str:
+    """The page counted from 1 for the reader, beside the 0-based group_page that asks for it."""
+    if total_pages == 0:
+        return "no group matches"
+    if number >= total_pages:
+        return f"group_page={number} is past the last page, group_page={total_pages - 1}"
+    return f"page {number + 1} of {total_pages} (group_page={number})"
+
+
+_DELETED_DEPARTMENT_FIX = "edit the budget to pick another department, or delete the budget."
 
 _BLOCKED_BUDGET_ACTIONS = {
     "SPEND_UNAVAILABLE": ("Retry later", None),
     "DEPARTMENT_DELETED": ("Not retryable", _DELETED_DEPARTMENT_FIX),
+    "NO_BILLING_DATA": ("Retry later", "check the billing connection if this persists."),
 }
+
+_NO_FIGURES_REASON = "The platform's answer carries no spend and threshold figures for this budget."
 
 _MARKDOWN_SPECIALS = re.compile(r"[\\`*\[\]<>|]|(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
 
@@ -429,17 +623,24 @@ def _blocked_budget_action(code: Optional[str], reason: str) -> Optional[str]:
 
 
 def _budget_blocker(entry: Dict[str, Any]) -> Optional[Tuple[Optional[str], Optional[str]]]:
-    """The (code, reason) of a budget the platform could not read, from a portfolio row or a bulk error item.
-
-    A bulk error item is read only for a code in _BLOCKED_BUDGET_CODES; any other error item keeps its earlier rendering.
-    """
+    """The (code, reason) of a budget the platform could not read, from a portfolio row or a bulk error item."""
     unavailable = entry.get("unavailable")
-    if isinstance(unavailable, dict) and (unavailable.get("code") or unavailable.get("reason")):
-        return unavailable.get("code"), unavailable.get("reason")
+    if isinstance(unavailable, dict):
+        code, reason = _shown_text(unavailable.get("code")), _shown_text(unavailable.get("reason"))
+        if code or reason:
+            return code, reason
     error = entry.get("error")
-    if isinstance(error, dict) and (error.get("code") or error.get("type")) in _BLOCKED_BUDGET_CODES:
-        return error.get("code") or error.get("type"), error.get("message")
+    if isinstance(error, dict):
+        code = _shown_text(error.get("code")) or _shown_text(error.get("type"))
+        message = _shown_text(error.get("message"))
+        if code or message:
+            return code, message
     return None
+
+
+def _shown_text(value: Any) -> Optional[Any]:
+    """The value, or None when nothing of it would show on the rendered line."""
+    return value if value is not None and one_line(value, _MESSAGE_MAX_LENGTH) else None
 
 
 def _format_budget_blocker(code: Optional[str], reason: Optional[str]) -> str:
@@ -571,6 +772,14 @@ class AlertManagement(ToolBase, SlackPromptingMixin):
         """
         try:
             refuse_history_arguments_the_read_ignores(action, arguments)
+            refuse_arguments_the_action_ignores(
+                action,
+                arguments,
+                BUDGET_GROUP_PAGE_ARGUMENTS,
+                honoured_by=("get_budget_progress",),
+                known_actions=await self._get_supported_actions(),
+                alternative="To page one per-group budget's groups, call get_budget_progress with anomaly_id",
+            )
             # Get client
             client = await self.get_client(ctx=ctx)
 
@@ -794,14 +1003,15 @@ class AlertManagement(ToolBase, SlackPromptingMixin):
                     "resource_type": "str (alerts)",
                     "query": "str (natural language)",
                     "filters": (
-                        "dict - accepted keys: type, start, end, anomaly_id, "
-                        "owner_id, resolved, sort (the endpoint declares no "
-                        f"severity or status filter). {ALERT_HISTORY_DATE_FORMS}"
+                        f"dict - accepted keys: {ALERT_FILTER_KEYS} (the endpoint declares no "
+                        f"severity or status filter). {ALERT_HISTORY_DATE_FORMS} "
+                        f"{ALERT_NAME_SEARCH_NOTE}"
                     ),
                 },
                 examples=[
                     "query(resource_type='alerts', query='show high cost alerts from last week')",
                     "list(resource_type='alerts', filters={'resolved': False})",
+                    ALERT_HISTORY_BY_NAME_EXAMPLE,
                 ],
                 limitations=[
                     "Natural language parsing is best-effort",
@@ -1116,9 +1326,7 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
                 # Extract and validate pagination parameters with performance guidance
                 page = arguments.get("page", 0)
                 size = arguments.get("size", 20)
-                filters = apply_filter_allowlist(
-                    arguments.get("filters"), ALERT_FILTER_MAP, action="list alerts"
-                )
+                filters = alert_history_filters(arguments.get("filters"), action="list alerts")
                 query = arguments.get("query")
 
                 # Validate pagination with performance guidance
@@ -1724,8 +1932,9 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
             listing="Alert rules",
             instead=_RULE_TYPE_FILTER_ALTERNATIVE,
         )
-        filters = creator_checked_filters(
-            arguments.get("filters"), _ANOMALY_FILTER_MAP, action=action
+        raw_filters = arguments.get("filters")
+        filters = upper_cased_rule_metric(
+            raw_filters, creator_checked_filters(raw_filters, _ANOMALY_FILTER_MAP, action=action)
         )
         query = arguments.get("query")
         if not query:
@@ -1767,9 +1976,7 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
         elif action == "query":
             arguments = validate_pagination_params(arguments, action="query_alerts")
             query = arguments.get("query")
-            filters = apply_filter_allowlist(
-                arguments.get("filters"), ALERT_FILTER_MAP, action="query alerts"
-            )
+            filters = alert_history_filters(arguments.get("filters"), action="query alerts")
             # Use list with query parameter for natural language search
             return await self.alert_manager.list_alerts(
                 client, arguments.get("page", 0), arguments.get("size", 20), filters, query
@@ -1873,9 +2080,12 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
 list(resource_type="alerts")                    # Recent alert events
 list(resource_type="alerts", filters={{"start": "2026-10-01", "end": "2026-10-15"}})
 query(resource_type="alerts", query="last week") # Natural language search
+{ALERT_HISTORY_BY_NAME_EXAMPLE}  # Firings for one person or group
 get(resource_type="alerts", alert_id="evt_123")  # Specific alert event
 ```
 {ALERT_HISTORY_DATE_FORMS}
+{ALERT_NAME_SEARCH_NOTE}
+A change firing also shows the previous period's value, the measured window and the signed change.
 
 ### **Manage Alert Definitions/Rules**
 ```bash
@@ -1886,6 +2096,7 @@ create_threshold_alert(...)                     # Real-time monitoring rule
 reset_budget(anomaly_id="anom_123")             # Restart a budget alert's current-period accumulation (id from list(resource_type="anomalies"))
 get_budget_portfolio()                          # Budget-progress snapshot for every CUMULATIVE_USAGE alert on your team
 get_budget_progress(anomaly_id="anom_123")      # Current period spend vs. threshold for one budget alert (or anomaly_ids=[...] for several)
+get_budget_progress(anomaly_id="anom_123", group_size=25, group_search="eng")  # One page of a per-group budget's groups, with totals over every group
 search_provider_api_keys(query="prod")          # Find a provider API key's id for an API_KEY filter (ids and masked hints only)
 ```
 A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
@@ -2007,7 +2218,9 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
             f"{API_KEY_FILTER_GUIDANCE}\n\n"
             f"```bash\n{API_KEY_FILTER_EXAMPLE}\n```\n"
             f"\n**DEPARTMENT filters**: {DEPARTMENT_FILTER_GUIDANCE}\n\n"
-            f"```bash\n{DEPARTMENT_FILTER_EXAMPLE}\n```\n"
+            f"```bash\n{DEPARTMENT_FILTER_EXAMPLE}\n{DEPARTMENT_PER_PERSON_EXAMPLE}\n```\n"
+            f"\n**MODEL_MAKER filters**: {MODEL_MAKER_FILTER_NOTE}\n"
+            f"\n**TOOL filters and groupings**: {tool_dimension_note()}\n"
         )
 
         # Alert Types — same fallback chain. Each enum value carries a short
@@ -2341,9 +2554,15 @@ get_budget_progress(anomaly_id="anom_123")
 
 # Progress for a specific set of budget alerts in one call.
 get_budget_progress(anomaly_ids=["anom_123", "anom_456"])
+
+# One page of a per-group budget's groups (anomaly_id only), searched by
+# name or value. A read of one per-group budget gives the totals over
+# every group: summed spend, the highest group's share, and how many groups
+# are over. Without group_* arguments every group is listed.
+get_budget_progress(anomaly_id="anom_123", group_page=0, group_size=25, group_search="eng")
 ```
 
-A budget on one department names it (and "including sub-departments" when it covers them). A budget on a deleted department, or whose spend cannot be loaded, prints "state unavailable" with the reason and what to do, never a figure: retry later, or edit the budget to pick another department or delete it. A department nobody is assigned to prints its $0 figures with the note "No one is assigned to this department."
+A budget on one department names it (and "including sub-departments" when it covers them). A budget on a deleted department, whose spend cannot be loaded, or that is billed by a provider with no billing data yet, prints "state unavailable" with the reason and what to do, never a figure: retry later, or edit the budget to pick another department or delete it. Any other budget the platform could not read, or sent without figures, prints "state unavailable" with the platform's reason or with that missing figures are the reason. A department nobody is assigned to prints its $0 figures with the note "No one is assigned to this department."
 
 **Pro Tip**: Use metric filtering to create targeted budget alerts that track spending for specific providers, models, customers, or products instead of global budgets!""",
                     )
@@ -4601,15 +4820,125 @@ create(resource_type="anomalies", anomaly_data={
             ],
         )
 
+    @classmethod
+    def _single_budget_progress_filters(cls, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """The budget-progress filters plus the group page, which only the single read declares."""
+        filters = cls._budget_progress_filters(arguments)
+        if arguments.get("group_page") is not None:
+            filters[_BUDGET_GROUP_PAGE_FILTER_MAP["group_page"]] = cls._whole_number_in_range(
+                arguments["group_page"],
+                "group_page",
+                BUDGET_GROUP_PAGE_RANGE,
+                ["Pass group_page=0 for the first page of groups"],
+            )
+        if arguments.get("group_size") is not None:
+            filters[_BUDGET_GROUP_PAGE_FILTER_MAP["group_size"]] = cls._whole_number_in_range(
+                arguments["group_size"],
+                "group_size",
+                BUDGET_GROUP_SIZE_RANGE,
+                ["Pass group_size=25 for 25 groups per page", "Omit it for every group"],
+            )
+        if arguments.get("group_search") is not None:
+            filters[_BUDGET_GROUP_PAGE_FILTER_MAP["group_search"]] = cls._validated_group_search(
+                arguments["group_search"]
+            )
+        return filters
+
+    @staticmethod
+    def _validated_group_search(value: Any) -> str:
+        search = str(value)
+        length = _utf16_length(search.strip())
+        if length > BUDGET_GROUP_SEARCH_MAX_LENGTH:
+            raise create_structured_validation_error(
+                message=(
+                    f"group_search must be {BUDGET_GROUP_SEARCH_LIMIT}; it has {length}"
+                ),
+                field="group_search",
+                value=None,
+                suggestions=["Search for part of the group's name or value"],
+            )
+        return search
+
+    @staticmethod
+    def _refuse_group_page_on_the_bulk_read(arguments: Dict[str, Any]) -> None:
+        sent = [name for name in BUDGET_GROUP_PAGE_ARGUMENTS if arguments.get(name) is not None]
+        if not sent:
+            return
+        raise create_structured_validation_error(
+            message=(
+                f"{', '.join(sent)} page the groups of one per-group budget, so they are read "
+                "only with anomaly_id, not with anomaly_ids"
+            ),
+            field=sent[0],
+            value=None,
+            suggestions=[
+                "get_budget_progress(anomaly_id='anom_123', group_size=25) for one budget's groups",
+                f"Drop {', '.join(sent)} to read several budgets with anomaly_ids",
+            ],
+        )
+
+    @staticmethod
+    def _refused_by_the_platform(error: ReveniumAPIError) -> bool:
+        """A 400 about anything but an id the platform cannot decode."""
+        return error.status_code == 400 and not error.names_a_missing_id
+
+    @staticmethod
+    def _budget_progress_refusal(
+        anomaly_id: Any, error: ReveniumAPIError, filters: Dict[str, Any]
+    ) -> ToolError:
+        reason = _single_line(error.platform_message, _MESSAGE_MAX_LENGTH)
+        refused = f"The platform refused the budget progress of {anomaly_id!r} ({reason}). It answers 400 for"
+        if any(name in filters for name in BUDGET_GROUP_PAGE_PARAMETERS):
+            return ToolError(
+                message=(
+                    f"{refused} a group_page, group_size or group_search it does not accept, and "
+                    f"for {_NOT_A_BUDGET_WITH_A_PERIOD}."
+                ),
+                error_code=ErrorCodes.INVALID_PARAMETER,
+                field="anomaly_id",
+                value=str(anomaly_id),
+                suggestions=[
+                    f"Send group_page from {BUDGET_GROUP_PAGE_RANGE[0]}, group_size from "
+                    f"{BUDGET_GROUP_SIZE_RANGE[0]} to {BUDGET_GROUP_SIZE_RANGE[1]} and group_search "
+                    f"of {BUDGET_GROUP_SEARCH_LIMIT}",
+                    _CHECK_THE_ALERT_TYPE,
+                ],
+            )
+        return ToolError(
+            message=f"{refused} {_NOT_A_BUDGET_WITH_A_PERIOD}.",
+            error_code=ErrorCodes.VALIDATION_ERROR,
+            field="anomaly_id",
+            value=str(anomaly_id),
+            suggestions=[
+                _CHECK_THE_ALERT_TYPE,
+                "Budget progress applies to alerts created via create_cumulative_usage_alert",
+            ],
+        )
+
+    @staticmethod
+    def _uncalculated_budget_progress(anomaly_id: Any, error: ReveniumAPIError) -> ToolError:
+        reason = _single_line(error.platform_message, _MESSAGE_MAX_LENGTH)
+        return ToolError(
+            message=(
+                f"The platform could not calculate the budget progress of {anomaly_id!r} ({reason}). "
+                "It answers 422 for a now that is not an ISO-8601 timestamp, and for a budget whose "
+                "settings it cannot calculate."
+            ),
+            error_code=ErrorCodes.VALIDATION_ERROR,
+            field="anomaly_id",
+            value=str(anomaly_id),
+            suggestions=[
+                "Send now as an ISO-8601 timestamp with an offset, such as 2026-07-10T00:00:00Z, or omit it",
+                "Use get(anomaly_id=...) to review the budget's filters, grouping and period",
+            ],
+        )
+
     @staticmethod
     def _whole_number_in_range(
         value: Any, field: str, bounds: Tuple[int, int], suggestions: List[str]
     ) -> int:
         low, high = bounds
-        try:
-            number = None if isinstance(value, bool) else int(str(value))
-        except ValueError:
-            number = None
+        number = _whole_number(value)
         if number is None or not low <= number <= high:
             raise create_structured_validation_error(
                 message=f"{field} must be a whole number from {low} to {high}",
@@ -4631,7 +4960,9 @@ create(resource_type="anomalies", anomaly_data={
         .getBudgetProgressBulk — all three declare exactly @RequestParam now and
         includeTrend (plus ids on the bulk endpoint and a Pageable on the
         portfolio one); the portfolio has since added groupLimit, forwarded by
-        ``_budget_portfolio_filters``.
+        ``_budget_portfolio_filters``, and getBudgetProgress groupPage, groupSize
+        and groupSearch (release/v2.29.0), forwarded by
+        ``_single_budget_progress_filters``.
         """
         filters: Dict[str, Any] = {}
         if "include_trend" in arguments and arguments["include_trend"] is not None:
@@ -4644,10 +4975,12 @@ create(resource_type="anomalies", anomaly_data={
     def _render_budget_progress_entry(entry: Dict[str, Any]) -> str:
         """Render one budget-progress resource as a compact bullet.
 
-        Numeric/shape honesty (BACK-2354 precedent): when the payload lacks a
-        numeric currentValue/threshold the entry is rendered as
-        "state unavailable" rather than fabricated zeros; a missing scalar is
-        omitted rather than printed as Python ``None``.
+        Numeric/shape honesty (BACK-2354 precedent): an entry reads as
+        "state unavailable", not as fabricated zeros, only when it has neither
+        a numeric currentValue and threshold nor, on a single per-group read,
+        the totals ``_grouped_budget_summary`` gives, and always with its reason.
+        A per-group answer that lists no groups says so rather than summing
+        nothing to zero. A missing scalar is omitted rather than printed as Python ``None``.
         """
         # Portfolio/bulk items carry the hashed id under alertId; only the
         # single per-anomaly endpoint returns anomalyId (the numeric internal
@@ -4676,12 +5009,12 @@ create(resource_type="anomalies", anomaly_data={
                 blocked.append(department)
             return " · ".join(blocked) + ": " + _format_budget_blocker(*blocker)
 
-        # A budget-progress resource is only meaningful with numeric spend vs.
-        # threshold — if either is absent/non-numeric, mark the whole entry.
+        summary = _grouped_budget_summary(entry)
+        lists_no_groups = summary is None and _lists_no_groups(entry)
         numeric_ok = isinstance(current, (int, float)) and isinstance(threshold, (int, float))
-        if not numeric_ok:
+        if not (summary is not None or lists_no_groups or numeric_ok):
             metric_suffix = f" — {metric}" if metric else ""
-            unavailable = f"- {label}{metric_suffix}: state unavailable"
+            unavailable = f"- {label}{metric_suffix}: {_format_budget_blocker(None, _NO_FIGURES_REASON)}"
             return f"{unavailable} · {outside}" if outside else unavailable
 
         parts = [f"- {label}"]
@@ -4691,7 +5024,11 @@ create(resource_type="anomalies", anomaly_data={
             parts.append(department)
 
         group_count = entry.get("groupCount")
-        if isinstance(group_count, int):
+        if summary is not None:
+            parts.extend(_grouped_budget_summary_parts(entry, summary))
+        elif lists_no_groups:
+            parts.extend(_no_groups_parts(entry))
+        elif isinstance(group_count, int):
             parts.extend(_grouped_budget_parts(entry, group_count))
         else:
             parts.append(_format_budget_spend(entry))
@@ -4768,9 +5105,11 @@ create(resource_type="anomalies", anomaly_data={
         """Read current budget progress for one anomaly or a specific set.
 
         Exactly one of ``anomaly_id`` (single) or ``anomaly_ids`` (list) is
-        required. The single path uses the per-anomaly endpoint (404 folds to a
-        structured not-found, 422 to a not-a-CUMULATIVE_USAGE explanation, 5xx
-        propagates). The bulk path uses /budgets/progress and renders each item.
+        required. The single path uses the per-anomaly endpoint (an id the
+        platform does not hold folds to a structured not-found, any other 400 to
+        the refusal it answers for, 422 to the reason it cannot calculate the
+        budget, 5xx propagates). The bulk path uses /budgets/progress and renders
+        each item.
         """
         anomaly_id = arguments.get("anomaly_id")
         anomaly_ids = arguments.get("anomaly_ids")
@@ -4798,15 +5137,15 @@ create(resource_type="anomalies", anomaly_data={
                 },
             )
 
-        filters = self._budget_progress_filters(arguments)
-
         if has_single:
+            filters = self._single_budget_progress_filters(arguments)
             try:
                 result = await client.get_anomaly_budget_progress(str(anomaly_id), **filters)
             except ReveniumAPIError as e:
-                # Live dev evidence: bogus ids 400, deleted ids 403 — GET-by-id
-                # has no input other than the id, so 400/403/404 all mean "no
-                # accessible alert for this id". 5xx propagates.
+                if self._refused_by_the_platform(e):
+                    raise self._budget_progress_refusal(anomaly_id, e, filters)
+                # Live dev evidence: bogus ids 400 (the id does not decode), deleted
+                # ids 403. 5xx propagates.
                 if e.status_code in (400, 403, 404):
                     raise ToolError(
                         message=f"Alert not found for id: {anomaly_id!r}",
@@ -4819,40 +5158,26 @@ create(resource_type="anomalies", anomaly_data={
                         ],
                     )
                 if e.status_code == 422:
-                    refusal = _coded_refusal(e, anomaly_id)
-                    if refusal is not None:
-                        raise refusal
-                    raise ToolError(
-                        message=(
-                            f"Alert {anomaly_id!r} is not a CUMULATIVE_USAGE budget alert — "
-                            "only cumulative-usage budgets accumulate spend with progress"
-                        ),
-                        error_code=ErrorCodes.VALIDATION_ERROR,
-                        field="anomaly_id",
-                        value=str(anomaly_id),
-                        suggestions=[
-                            "Use get(anomaly_id=...) to check the alert's alertType",
-                            "Budget progress applies to alerts created via create_cumulative_usage_alert",
-                        ],
-                    )
+                    raise _coded_refusal(e, anomaly_id) or self._uncalculated_budget_progress(anomaly_id, e)
                 raise
 
             # The payload's anomalyId is the numeric internal id; label the
             # response with the hashed id the caller passed so it stays
             # correlatable (live dev evidence: 178302 vs 5jgQQ7).
-            text = (
-                f"**Budget Progress** for `{anomaly_id}`\n\n"
-                + self._render_budget_progress_entry(result)
-                + "\n\n"
-                + json.dumps(result, indent=2, default=str)
-            )
-            return [TextContent(type="text", text=text)]
+            sections = [
+                f"**Budget Progress** for `{anomaly_id}`",
+                self._render_budget_progress_entry(result),
+                "\n".join(_group_page_lines(result)),
+                json.dumps(result, indent=2, default=str),
+            ]
+            return [TextContent(type="text", text="\n\n".join(s for s in sections if s))]
 
+        self._refuse_group_page_on_the_bulk_read(arguments)
         # Bulk path — /budgets/progress returns {"items": [...]}.
         # anomaly_ids is guaranteed non-None here (has_bulk branch); coerce to
         # a concrete list of ids for the client call.
         ids = list(anomaly_ids or [])
-        result = await client.get_budget_progress_bulk(ids, **filters)
+        result = await client.get_budget_progress_bulk(ids, **self._budget_progress_filters(arguments))
         items = result.get("items", []) if isinstance(result, dict) else []
 
         if not items:
@@ -5116,6 +5441,34 @@ create(resource_type="anomalies", anomaly_data={
                     "minimum": BUDGET_PORTFOLIO_GROUP_LIMIT_RANGE[0],
                     "maximum": BUDGET_PORTFOLIO_GROUP_LIMIT_RANGE[1],
                     "description": "get_budget_portfolio only: for a per-group budget, return only this many of its highest groups (omit for every group)",
+                },
+                "group_page": {
+                    "type": "integer",
+                    "minimum": BUDGET_GROUP_PAGE_RANGE[0],
+                    "maximum": BUDGET_GROUP_PAGE_RANGE[1],
+                    "description": (
+                        "get_budget_progress with anomaly_id only: for a per-group budget, the page of "
+                        "its groups to return, starting at 0 (0 when group_size or group_search is given "
+                        "without it). A read of one per-group budget always gives the totals over "
+                        "every group; without any group_* argument it lists every group"
+                    ),
+                },
+                "group_size": {
+                    "type": "integer",
+                    "minimum": BUDGET_GROUP_SIZE_RANGE[0],
+                    "maximum": BUDGET_GROUP_SIZE_RANGE[1],
+                    "description": (
+                        "get_budget_progress with anomaly_id only: groups per page for a per-group "
+                        "budget (25 when group_page or group_search is given without it)"
+                    ),
+                },
+                "group_search": {
+                    "type": "string",
+                    "description": (
+                        "get_budget_progress with anomaly_id only: return only the groups whose name "
+                        "or value contains this text, ignoring case; blank matches every group. The "
+                        f"totals still cover every group. The text may be {BUDGET_GROUP_SEARCH_LIMIT}"
+                    ),
                 },
                 # Query and filtering fields
                 "query": {

@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Union
 from loguru import logger
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
+from ..auth.scoped_login_refusal import ScopedLoginRefused
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.change_history import (
     read_change_history,
@@ -27,6 +28,7 @@ from ..common.change_reason import (
 )
 from ..common.slack_configuration_lookup import slack_configuration_absent
 from ..common.creator_filter import no_rule_by_creator
+from ..common.unapplied_filter import unapplied_filter_note
 from ..common.error_handling import (
     ToolError,
     ErrorCodes,
@@ -52,6 +54,12 @@ from ..alert_operators import (
 from .alert_manager import format_alert_value
 from ..validators import InputValidator
 from .anomaly_inventory import read_every_anomaly
+from .rule_metric_filter import (
+    RULE_LIST_NARROWING,
+    RULE_METRIC_FILTER_FIELD,
+    RULE_METRIC_PARAMETER,
+    metric_filter_ignored,
+)
 from .notification_recipients import (
     RECIPIENT_FIELDS,
     refuse_an_update_that_notifies_nobody,
@@ -390,7 +398,7 @@ class AnomalyManager:
             current_page = page + 1
 
             if total_elements == 0:
-                why = no_rule_by_creator(filters or {}, "alert rule")
+                why = no_rule_by_creator(filters or {}, "alert rule", narrowing=RULE_LIST_NARROWING)
                 return [
                     TextContent(
                         type="text",
@@ -477,6 +485,11 @@ class AnomalyManager:
             f"Found {len(anomalies)} anomalies (Total: {total_elements})\n\n"
             + "\n\n".join(anomaly_list)
         )
+
+        metric = (filters or {}).get(RULE_METRIC_PARAMETER)
+        if metric_filter_ignored(metric, anomalies):
+            note = unapplied_filter_note(RULE_METRIC_FILTER_FIELD, metric, "alert rules")
+            result_text = f"{note}\n\n{result_text}"
 
         return [TextContent(type="text", text=result_text)]
 
@@ -1425,6 +1438,11 @@ class AnomalyManager:
                     slack_detail = f"  - {name} (#{channel_name}) - Workspace: {team_name}"
                     slack_details.append(slack_detail)
 
+                except ScopedLoginRefused as refusal:
+                    refusal.mark_stated()
+                    slack_details.append(
+                        f"  - Configuration ID: {config_id} (channel details are {refusal.brief})"
+                    )
                 except Exception as e:
                     # Handle cases where Slack configuration might not exist or API call fails
                     logger.warning(f"Failed to fetch Slack configuration {config_id}: {e}")

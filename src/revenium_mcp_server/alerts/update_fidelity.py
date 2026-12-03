@@ -64,20 +64,58 @@ TRACKING_PERIODS = (
     "TWELVE_HOURS", "TWENTY_FOUR_HOURS", "SEVEN_DAYS", "THIRTY_DAYS", "DAILY", "WEEKLY",
     "MONTHLY", "QUARTERLY",
 )
-# Dimension in Dimension.kt. groupBy and filters take any of them; whether a DEPARTMENT
-# filter fits the rest of the alert is the platform's call, and its refusal passes through.
+# Dimension in Dimension.kt less JOB_TYPE, which alerts refuse (AIAnomalyFilter.dimension
+# in hypercurrent release/v2.29.0). Whether a DEPARTMENT filter fits the rest of the alert
+# is the platform's call, and its refusal passes through.
 GROUP_BY_DIMENSIONS = (
     "ORGANIZATION", "CREDENTIAL", "PRODUCT", "MODEL", "PROVIDER", "AGENT", "SUBSCRIBER",
-    "TASK_TYPE", "WORKSPACE", "API_KEY", "DEPARTMENT",
+    "TASK_TYPE", "TOOL", "WORKSPACE", "API_KEY", "MODEL_MAKER", "DEPARTMENT",
 )
 ALERT_FILTER_DIMENSIONS = GROUP_BY_DIMENSIONS
+# ToolAlertValidator.refuseToolScopeOnAiMetric (hypercurrent release/v2.29.0).
+TOOL_DIMENSION_METRICS = ("TOOL_COST", "TOOL_CALL_COUNT")
+_TOOL_METRICS = " or ".join(TOOL_DIMENSION_METRICS)
+TOOL_DIMENSION_SCOPE = f"only on a {_TOOL_METRICS} rule"
+TOOL_SCOPE_RULE = (
+    f"A TOOL grouping or filter works {TOOL_DIMENSION_SCOPE}; on any other metric it is "
+    "refused before the request."
+)
+_TOOL_METRICS_NOT_ACCEPTED = (
+    f"{' and '.join(TOOL_DIMENSION_METRICS)} are not in the metric list this server accepts yet"
+)
+
+
+def _either(names: Sequence[str]) -> str:
+    return f"{', '.join(names[:-1])} or {names[-1]}" if len(names) > 1 else names[0]
+
+
+# MakerHostFilterRules (hypercurrent release/v2.29.0): a MODEL_MAKER row takes only
+# EnforcementFilterMatcher.MAKER_HOST_OPERATORS, and only ModelMaker.kt keys, matched exactly.
+MODEL_MAKER_CALLER_OPERATORS = ("EQUALS", "NOT_EQUALS", FILTER_LIST_OPERATOR)
+MODEL_MAKER_OPERATORS = tuple(normalize_filter_operator(name) for name in MODEL_MAKER_CALLER_OPERATORS)
+MODEL_MAKER_KEYS = (
+    "anthropic", "openai", "google", "xai", "meta", "mistral", "deepseek", "alibaba",
+    "zhipu", "moonshot", "amazon", "cohere", "other", "unclassified",
+)
+MODEL_MAKER_FILTER_NOTE = (
+    f"A MODEL_MAKER filter takes only {_either(MODEL_MAKER_OPERATORS)} (EQUALS and "
+    "NOT_EQUALS are sent as IS and IS_NOT), and only these model maker keys, in lower "
+    f"case: {', '.join(MODEL_MAKER_KEYS)}."
+)
+
 # What DepartmentAlertGate (hypercurrent) admits, written once for every text that teaches it.
 DEPARTMENT_ALERT_BUDGET_SHAPE = (
     "a TOTAL_COST CUMULATIVE_USAGE budget on metered data (dataSource SDK, not PROVIDER) "
     "with a budget period and operatorType GREATER_THAN or GREATER_THAN_OR_EQUAL_TO"
 )
 DEPARTMENT_ALERT_FORMS = (
-    "either one DEPARTMENT filter and nothing else, or groupBy DEPARTMENT with no filters"
+    "one DEPARTMENT filter on its own (the department's total), that one DEPARTMENT filter "
+    "with groupBy SUBSCRIBER (split per person: each person in the department against the "
+    "limit), or groupBy DEPARTMENT with no filters (each department against the limit)"
+)
+DEPARTMENT_ALERT_OTHER_GROUPINGS = (
+    "beside a DEPARTMENT filter, groupBy may only be left out or SUBSCRIBER; any other "
+    "grouping, API_KEY and CREDENTIAL included, is refused"
 )
 DEPARTMENT_ALERT_SWITCHES = (
     "department attribution, department budgets and department alert budgets all turned on"
@@ -133,10 +171,6 @@ def provider_refuses_alert_type(alert_type: Optional[str], data_source: Optional
 
 def _is_provider(data_source: Any) -> bool:
     return str(data_source or "").upper() == "PROVIDER"
-
-
-def _either(names: Sequence[str]) -> str:
-    return f"{', '.join(names[:-1])} or {names[-1]}" if len(names) > 1 else names[0]
 
 
 @dataclass(frozen=True)
@@ -468,6 +502,38 @@ def _check_filter_scalar_value(alert: Mapping[str, Any], _stored: Any) -> Option
     return None
 
 
+def _check_model_maker_rows(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
+    for row in _filter_rows(alert):
+        if str(row["dimension"]).upper() != "MODEL_MAKER":
+            continue
+        operator = normalize_filter_operator(row.get("operator"))
+        if operator not in MODEL_MAKER_OPERATORS:
+            return RuleBreach(
+                "filters",
+                row.get("operator"),
+                f"MODEL_MAKER accepts only {_either(MODEL_MAKER_OPERATORS)}; got {row.get('operator')}",
+                (MODEL_MAKER_FILTER_NOTE,),
+                accepted=MODEL_MAKER_OPERATORS,
+            )
+        unlisted = next((key for key in _model_maker_keys(row, operator) if key not in MODEL_MAKER_KEYS), None)
+        if unlisted is not None:
+            return RuleBreach(
+                "filters",
+                unlisted,
+                f"{unlisted!r} is not a MODEL_MAKER value; use one of {', '.join(MODEL_MAKER_KEYS)}",
+                (MODEL_MAKER_FILTER_NOTE,),
+                accepted=MODEL_MAKER_KEYS,
+            )
+    return None
+
+
+def _model_maker_keys(row: Mapping[str, Any], operator: str) -> List[str]:
+    if operator == FILTER_LIST_OPERATOR:
+        return [str(entry) for entry in row.get("values") or [] if not _blank(entry)]
+    value = row.get("value")
+    return [] if value is None else [str(value)]
+
+
 def _check_group_by(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
     group_by = alert.get("groupBy")
     if group_by is None or group_by in GROUP_BY_DIMENSIONS:
@@ -479,6 +545,54 @@ def _check_group_by(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBrea
         (f"Use one of: {', '.join(GROUP_BY_DIMENSIONS)}, or leave groupBy out",),
         accepted=GROUP_BY_DIMENSIONS,
     )
+
+
+def _counts_tool_events(alert: Mapping[str, Any]) -> bool:
+    return alert.get("metricType") in TOOL_DIMENSION_METRICS
+
+
+def _filter_dimensions(alert: Mapping[str, Any]) -> List[str]:
+    return [str(row["dimension"]).upper() for row in _filter_rows(alert)]
+
+
+def _accepted_tool_metrics() -> List[str]:
+    return [metric for metric in TOOL_DIMENSION_METRICS if metric in platform_metric_types()]
+
+
+def tool_dimension_note() -> str:
+    if _accepted_tool_metrics():
+        return TOOL_SCOPE_RULE
+    return (
+        f"{TOOL_SCOPE_RULE} {_TOOL_METRICS_NOT_ACCEPTED}, so a TOOL rule can be neither "
+        "created nor updated through the MCP."
+    )
+
+
+def _tool_scope_remedy(on_a_tool_metric: str, without_tool: str) -> str:
+    usable = _accepted_tool_metrics()
+    if usable:
+        return f"{on_a_tool_metric} on a {' or '.join(usable)} rule, or {without_tool}"
+    return f"{_TOOL_METRICS_NOT_ACCEPTED}, so {without_tool}"
+
+
+def _check_tool_scope_on_ai_metric(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
+    if _counts_tool_events(alert):
+        return None
+    if alert.get("groupBy") == "TOOL":
+        return RuleBreach(
+            "groupBy",
+            "TOOL",
+            f"TOOL is supported as an alert groupBy only on a {_TOOL_METRICS} alert",
+            (_tool_scope_remedy("Group by TOOL", "leave groupBy out"),),
+        )
+    if "TOOL" in _filter_dimensions(alert):
+        return RuleBreach(
+            "filters",
+            "TOOL",
+            f"A TOOL filter is supported only on a {_TOOL_METRICS} alert",
+            (_tool_scope_remedy("Filter by TOOL", "send filters without it"),),
+        )
+    return None
 
 
 def _check_quality_rate(alert: Mapping[str, Any], stored: Any) -> Optional[RuleBreach]:
@@ -593,6 +707,7 @@ _SERVICE = "AIAnomalyService.kt"
 _REGISTRY = "AlertCapabilityRegistry.kt validate()"
 _FILTERS = "AIAnomalyFilterService.parseFilters / FilterValueValidation.kt"
 _FILTER_FIELDS = frozenset({"filters"})
+_TOOL_VALIDATOR = "ToolAlertValidator.validate"
 
 # Every rule platform-rules.md lists that the server can check without live data, in the
 # order the refusal is reported. `reads` names the fields each rule looks at.
@@ -616,6 +731,10 @@ PLATFORM_ALERT_RULES: Tuple[PlatformRule, ...] = (
     PlatformRule("filter operator is known", "Operator enum (Operator.kt)", _FILTER_FIELDS, _check_filter_operators),
     PlatformRule("IN filter values", f"{_FILTERS} requireInValues", _FILTER_FIELDS, _check_filter_list_values),
     PlatformRule("scalar filter value", f"{_FILTERS} requireScalarValue", _FILTER_FIELDS, _check_filter_scalar_value),
+    PlatformRule(
+        "model maker filter row", "MakerHostFilterRules requireOperator, requireListed",
+        _FILTER_FIELDS, _check_model_maker_rows,
+    ),
     PlatformRule(
         "period by alert type and data source",
         f"{_SERVICE} getTrackingPeriod, BudgetAccumulationWindowService.periodStart, {_REGISTRY} periodsFor",
@@ -643,6 +762,10 @@ PLATFORM_ALERT_RULES: Tuple[PlatformRule, ...] = (
     PlatformRule(
         "provider groupBy", f"{_REGISTRY} PROVIDER_DIMENSIONS",
         frozenset({"groupBy", "dataSource"}), _check_provider_group_by,
+    ),
+    PlatformRule(
+        "TOOL scope needs a tool metric", f"{_TOOL_VALIDATOR} refuseToolScopeOnAiMetric",
+        frozenset({"metricType", "groupBy", "filters"}), _check_tool_scope_on_ai_metric,
     ),
     PlatformRule(
         "QUALITY_RATE rule",

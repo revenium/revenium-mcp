@@ -64,11 +64,11 @@ from ..introspection.metadata import (
     ToolType,
     UsagePattern,
 )
+from ..common.subscription_dates import refuse_unreadable_dates, refuse_unsendable_create_dates
 from ..common.subscription_create_fields import (
     OPTIONAL_SUBSCRIPTION_CREATE_FIELDS,
     REQUIRED_SUBSCRIPTION_CREATE_FIELDS,
     SUBSCRIPTION_CREATE_RULES,
-    SUBSCRIPTION_CREATE_UNAPPLIED_DATES,
 )
 from ..schema_discovery import SUBSCRIPTION_EXAMPLE_TYPES
 from .unified_tool_base import ToolBase
@@ -353,31 +353,8 @@ def _create_subscription_fields(subscription_data: Any) -> Dict[str, Any]:
         outcome="nothing was created",
         example=_CREATE_EXAMPLE,
     )
-    _refuse_unapplied_start(subscription_data)
+    refuse_unsendable_create_dates(subscription_data)
     return with_team_reference_as_team_id(subscription_data, "subscription_data")
-
-
-def _refuse_unapplied_start(subscription_data: Any) -> None:
-    """Refuse a create that asks for a start or trial end the platform sets itself."""
-    if not isinstance(subscription_data, dict):
-        return
-    for field in SUBSCRIPTION_CREATE_UNAPPLIED_DATES:
-        requested = subscription_data.get(field)
-        if requested is not None:
-            raise_refusal(
-                "**Requested date not applied**\n\n"
-                f"**Field**: `{field}`\n"
-                f"**Value**: `{requested}`\n\n"
-                "The platform sets a new subscription's start and trial end itself and "
-                "ignores a requested one, so billing would begin when the subscription is "
-                f"created, not on {requested}. Nothing was created.\n\n"
-                f"**Solution**: remove `{field}` to create a subscription that starts now, "
-                "or create it on the day it should start. `expiration` ends a subscription "
-                "on a date.",
-                error_code=ErrorCodes.VALIDATION_ERROR,
-                field=field,
-                value=requested,
-            )
 
 
 async def _refuse_unresolved_product(client: Any, product_id: Any) -> None:
@@ -1215,6 +1192,8 @@ class SubscriptionManager:
                 suggestions=suggestions,
                 examples={"updatable_fields": list(_UPDATABLE_FIELDS_HINT)},
             )
+
+        refuse_unreadable_dates(subscription_data, outcome="changed")
 
         # A partial update can rewrite the billing identity, so it gets the same check the
         # create paths do. An update that does not touch the field is left alone.
@@ -2463,7 +2442,7 @@ class SubscriptionHierarchyManager:
         """Create a subscription and credentials together in a coordinated workflow."""
         # Extract and validate input data
         subscription_data, credentials_data = self._extract_credentials_data(arguments)
-        _refuse_unapplied_start(subscription_data)
+        refuse_unsendable_create_dates(subscription_data)
 
         # Validate hierarchy operation
         await self._validate_credentials_hierarchy(subscription_data, credentials_data)
@@ -3063,7 +3042,7 @@ class SubscriptionManagement(ToolBase):
             )
 
         _normalize_client_email_field(dict(subscription_data))
-        _refuse_unapplied_start(subscription_data)
+        refuse_unsendable_create_dates(subscription_data)
         dry_run = arguments.get("dry_run", True)
         result = await self.validator.validate_configuration(subscription_data, dry_run)
         return self._format_validation_response(result)

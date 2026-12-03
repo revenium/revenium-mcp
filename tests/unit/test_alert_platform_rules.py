@@ -81,6 +81,12 @@ BREACHES: Dict[str, Breach] = {
     "scalar filter value": Breach(
         {"filters": _row(operator="IS")}, "a1", {"filters": _row(operator="IS")}, "value",
     ),
+    "model maker filter row": Breach(
+        {"filters": _row("MODEL_MAKER", "CONTAINS", value="anthro")},
+        "a1",
+        {"filters": _row("MODEL_MAKER", "CONTAINS", value="anthro")},
+        "MODEL_MAKER accepts only IS, IS_NOT or IN",
+    ),
     "period by alert type and data source": Breach(
         {"periodDuration": "FIVE_MINUTES"}, "a1", {"periodDuration": "FIVE_MINUTES"}, "FIVE_MINUTES",
     ),
@@ -117,6 +123,10 @@ BREACHES: Dict[str, Breach] = {
     ),
     "QUALITY_RATE rule": Breach(
         {"metricType": "QUALITY_RATE"}, "a1", {"metricType": "QUALITY_RATE"}, "QUALITY_RATE",
+    ),
+    "TOOL scope needs a tool metric": Breach(
+        {"groupBy": "TOOL"}, "a1", {"groupBy": "TOOL"},
+        "TOOL is supported as an alert groupBy only on a TOOL_COST or TOOL_CALL_COUNT alert",
     ),
 }
 
@@ -163,6 +173,11 @@ PASSES: Dict[str, Pass] = {
     "scalar filter value": Pass(
         {"filters": _row(value="gpt-4o")}, "a1", {"filters": _row(value="gpt-4o")}
     ),
+    "model maker filter row": Pass(
+        {"filters": _row("MODEL_MAKER", "IS_NOT", value="openai")},
+        "a1",
+        {"filters": _row("MODEL_MAKER", "IS_NOT", value="openai")},
+    ),
     "period by alert type and data source": Pass(
         {"periodDuration": "THIRTY_DAYS"}, "a1", {"periodDuration": "THIRTY_DAYS"}
     ),
@@ -192,6 +207,9 @@ PASSES: Dict[str, Pass] = {
         {"metricType": "QUALITY_RATE", "filters": JOB_TYPE_ROW},
         "a1",
         {"metricType": "QUALITY_RATE", "filters": JOB_TYPE_ROW},
+    ),
+    "TOOL scope needs a tool metric": Pass(
+        {"filters": _row("AGENT", value="bot")}, "a1", {"filters": _row("AGENT", value="bot")}
     ),
 }
 

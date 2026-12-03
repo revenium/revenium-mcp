@@ -3538,6 +3538,7 @@ class TestMergedPrsRendering:
             "include_pull_requests": True,
             "pr_limit": 1,
             "pr_offset": 0,
+            "include_first_merged_on_by_vendor": None,
         }
 
     @pytest.mark.asyncio

@@ -407,19 +407,42 @@ def unread_narrowing_refusal(action: str, params: Dict[str, Any]) -> Optional["V
     )
 
 
-def top_models_refusal(action: str, params: Dict[str, Any]) -> Optional["ValidationError"]:
-    """The refusal for top_models_per_user on any action but get_user_costs, or None."""
-    if action == "get_user_costs" or params.get(TOP_MODELS_PER_USER) is None:
-        return None
-    return ValidationError(
-        f"{action} does not take {TOP_MODELS_PER_USER}, which only get_user_costs reads. "
-        "Nothing was read.",
-        field=TOP_MODELS_PER_USER,
-        suggestions=[
-            f"Call {action} again without {TOP_MODELS_PER_USER}",
-            f"get_user_costs with {TOP_MODELS_PER_USER} lists each person's top models by cost",
-        ],
-    )
+@dataclass(frozen=True)
+class OneReaderArgument:
+    """A top-level argument the tool declares for every action, which only ``reader`` reads."""
+
+    name: str
+    reader: str
+    what_the_reader_does: str
+
+    def refusal(self, action: str, params: Dict[str, Any]) -> Optional["ValidationError"]:
+        if action == self.reader or params.get(self.name) is None:
+            return None
+        return ValidationError(
+            f"{action} does not take {self.name}, which only {self.reader} reads. "
+            "Nothing was read.",
+            field=self.name,
+            suggestions=[
+                f"Call {action} again without {self.name}",
+                f"{self.reader} with {self.name} {self.what_the_reader_does}",
+            ],
+        )
+
+
+ONE_READER_ARGUMENTS = (
+    OneReaderArgument(TOP_MODELS_PER_USER, "get_user_costs", "lists each person's top models by cost"),
+    OneReaderArgument(
+        "currency",
+        "get_unpaid_invoice_totals_by_organization",
+        "totals each organization's unpaid invoices in that currency",
+    ),
+)
+
+
+def one_reader_refusal(action: str, params: Dict[str, Any]) -> Optional["ValidationError"]:
+    """The refusal for an argument only another action reads, or None."""
+    refusals = (argument.refusal(action, params) for argument in ONE_READER_ARGUMENTS)
+    return next((refusal for refusal in refusals if refusal is not None), None)
 
 
 class AnalyticsValidator:

@@ -55,7 +55,10 @@ async def read_change_history(
         # the id is read, so it says nothing about the id and passes through unchanged.
         if e.status_code != 404:
             raise
-        if not _platform_names_what_is_missing(e):
+        # Every deny on these routes is a NotFoundException (canReadHistory and
+        # canReadControlChangeLog in the platform's AuthenticationExpressionService), which
+        # names the id, so only a release without change history answers an unmapped route.
+        if e.answers_an_unmapped_route:
             raise ToolError(
                 message=CHANGE_HISTORY_NOT_OFFERED,
                 error_code=ErrorCodes.RESOURCE_UNAVAILABLE,
@@ -67,16 +70,6 @@ async def read_change_history(
         if not_found is None:
             raise
         raise not_found() from e
-
-
-def _platform_names_what_is_missing(error: ReveniumAPIError) -> bool:
-    # Every deny on these routes is a NotFoundException (canReadHistory and
-    # canReadControlChangeLog in the platform's AuthenticationExpressionService), which its v2
-    # ErrorHandler answers with an ApiError whose message names the id. A route the platform
-    # does not map is answered by the framework outside that handler, with no message.
-    body = error.response_data.get("error_data") if isinstance(error.response_data, dict) else None
-    message = body.get("message") if isinstance(body, Mapping) else None
-    return isinstance(message, str) and bool(message.strip())
 
 
 def render_change_page(title: str, response: Any, page: Any) -> str:
@@ -101,6 +94,23 @@ def render_change_page(title: str, response: Any, page: Any) -> str:
             "for the next page."
         )
     return "\n".join(lines)
+
+
+def render_team_change_page(title: str, response: Any, page: Any) -> str:
+    """The team log's page, then when the team's recorded history starts, when the platform says.
+
+    A platform released before the field sends none, and the page then ends as before.
+    """
+    rendered = render_change_page(title, response, page)
+    if "historyStartsAt" not in response:
+        return rendered
+    history_starts = _flattened(response["historyStartsAt"])
+    if not history_starts:
+        return f"{rendered}\nThe team has no recorded change of these item types."
+    return (
+        f"{rendered}\nThe team's earliest recorded change of these item types was saved at "
+        f"{history_starts}, whatever the window."
+    )
 
 
 def render_change_summary(title: str, summary: Any) -> str:

@@ -156,6 +156,35 @@ class TestCostControlListByCreator:
         client.get_cost_controls.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "filters",
+        [
+            {"created_by_id": "jR2kmLs", "createdById": "zzOther"},
+            {"createdById": "jR2kmLs", "created_by_id": None},
+        ],
+        ids=["two-ids", "id-and-null"],
+    )
+    async def test_two_different_creators_under_the_two_spellings_are_refused(self, filters):
+        client = _paged_client()
+
+        with pytest.raises(ToolError) as refused:
+            await CostControlsManager(client).list_cost_controls({"filters": filters})
+
+        assert refused.value.field == "filters.created_by_id"
+        assert "filters.created_by_id was sent twice" in refused.value.message
+        client.get_cost_controls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_same_creator_under_both_spellings_is_sent_once(self):
+        client = _paged_client()
+
+        await CostControlsManager(client).list_cost_controls(
+            {"filters": {"created_by_id": "jR2kmLs", "createdById": "jR2kmLs"}}
+        )
+
+        assert client.get_cost_controls.call_args.kwargs["createdById"] == "jR2kmLs"
+
+    @pytest.mark.asyncio
     async def test_a_null_beside_the_creator_still_means_unset_for_other_keys(self):
         client = _paged_client()
 

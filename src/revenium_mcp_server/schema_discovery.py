@@ -1552,9 +1552,7 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
         """Build comprehensive customer capabilities schema."""
         return {
             "resource_types": ["users", "subscribers", "organizations", "teams"],
-            "user_roles": [
-                role.value for role in UserRole
-            ],  # CONFIRMED: ROLE_TENANT_ADMIN, ROLE_API_CONSUMER exist
+            "user_roles": [role.value for role in UserRole],
             # REMOVED: user_statuses - NOT FOUND in actual API responses
             # REMOVED: subscriber_statuses - NOT VERIFIED in actual API
             # REMOVED: organization_statuses - NOT FOUND in actual API responses
@@ -1574,6 +1572,7 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
                         "roles",
                         "permissions",
                         "metadata",
+                        "canAuthorReports",
                     ],
                     "field_types": {
                         "email": "string (email format)",
@@ -1583,9 +1582,10 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
                         # REMOVED: "status": "enum (UserStatus)" - NOT FOUND in actual API
                         "organization_id": "string (UUID)",
                         "team_id": "string (UUID)",
-                        "roles": "array of strings (ROLE_API_CONSUMER only)",
+                        "roles": f"array of strings ({', '.join(role.value for role in UserRole)})",
                         "permissions": "array of strings",
                         "metadata": "object",
+                        "canAuthorReports": "boolean (whether a ROLE_READ_ONLY user may author saved reports)",
                     },
                 },
                 "subscribers": {

@@ -1078,14 +1078,15 @@ class TestAlertValuesKeepTheirUnits:
         assert manager._extract_threshold_condition(alert) == "> 1,023"
         assert manager._extract_triggered_value(alert) == "1,500,000"
 
-    def test_percentage_rule_has_no_currency(self, manager):
+    def test_a_percentage_threshold_still_measures_the_cost_in_dollars(self, manager):
         alert = _fired_alert(35.5, 20, "TOTAL_COST", isPercentage=True)
-        assert manager._extract_triggered_value(alert) == "35.5"
+        assert manager._extract_triggered_value(alert) == "$35.50"
         assert manager._extract_threshold_condition(alert) == "> 20%"
 
     def test_percent_increase_condition_reads_in_words(self, manager):
         alert = _fired_alert(35.5, 20, "TOTAL_COST", operatorType="PERCENT_INCREASE")
         assert manager._extract_threshold_condition(alert) == "increases by 20%"
+        assert manager._extract_triggered_value(alert) == "$35.50"
 
     def test_cost_below_a_millionth_keeps_its_significant_digits(self, manager):
         alert = _fired_alert(0.0000002, 0.0000001, "COST_PER_TRANSACTION")

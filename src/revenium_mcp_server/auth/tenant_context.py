@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ..constants import DEFAULT_BASE_URL
 from .api_key_scope import APIKeyScope
+from .caller_scope import CallerScope
 
 
 class TenantContext(BaseModel):
@@ -68,6 +69,13 @@ class TenantContext(BaseModel):
     email: Optional[str] = Field(
         None,
         description="The caller's own email address, the default for their notifications",
+    )
+    caller_scope: Optional[CallerScope] = Field(
+        None,
+        description=(
+            "What the signed-in caller may see in team_id, from their own /users/me; "
+            "None when it is unknown, as in api_key and env modes"
+        ),
     )
     scopes: Optional[List[str]] = Field(
         None,

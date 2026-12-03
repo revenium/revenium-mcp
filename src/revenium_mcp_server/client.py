@@ -24,7 +24,17 @@ from loguru import logger
 
 from .api_field_mapper import APIFieldMapper
 from .auth import AuthConfig, AuthenticationError, get_auth_config, get_bearer_auth_headers
+from .auth.caller_scope import ScopedLogin
 from .auth.credential_refusals import note_refused_key
+from .auth.scoped_caller_policy import refuses_request
+from .auth.scoped_login_refusal import (
+    OVERSIZED_REACH_CODE,
+    OVERSIZED_REACH_STATUS,
+    ScopedLoginRefused,
+    refusal_before_sending,
+    refusal_from_platform,
+    refusal_of_an_oversized_reach,
+)
 from .change_reason_contract import CHANGE_REASON_FIELD, normalized_change_reason
 from .config_store import get_config_store, get_config_value
 from .endpoint_registry import (
@@ -341,6 +351,28 @@ class ReveniumAPIError(Exception):
         )
 
     @property
+    def answers_an_unmapped_route(self) -> bool:
+        """A 404 for a path the platform maps no route to, as a release before the endpoint answers.
+
+        Valid only for routes served by the platform's v2 controllers whose every
+        own 404 is a NotFoundException or NotFoundAccessDeniedException carrying a
+        message: the change-history routes, unpaid totals by organization and the
+        people-directory search. The
+        v2 ``ErrorHandler`` renders those as an ApiError whose ``message`` names
+        what is missing. A path no controller maps falls outside that
+        package-scoped handler to Spring Boot's default error body, which has no
+        message. The platform answers problem+json only on its chat routes, so on
+        these routes a problem body is never its own not-found either.
+        """
+        return self.status_code == 404 and not self._api_error_names_what_is_missing
+
+    @property
+    def _api_error_names_what_is_missing(self) -> bool:
+        body = self.response_data.get("error_data") if isinstance(self.response_data, dict) else None
+        message = body.get("message") if isinstance(body, dict) else None
+        return isinstance(message, str) and bool(message.strip())
+
+    @property
     def blames_unpaired_analytics_host(self) -> bool:
         """The analytics read went to the production analytics host for a non-production
         platform, so the message carries the configuration fix, not a platform answer."""
@@ -362,6 +394,11 @@ class ReveniumAPIError(Exception):
             and self._body_code == PERMISSION_REFUSAL_CODE
             and not self.blames_unpaired_analytics_host
         )
+
+    @property
+    def platform_code(self) -> Any:
+        """The ``code`` the refusal body names, or None."""
+        return self._body_code
 
     @property
     def _body_code(self) -> Any:
@@ -1037,6 +1074,8 @@ class ReveniumClient:
                     # Don't retry, re-raise the error
                     raise
 
+            except ScopedLoginRefused:
+                raise
             except Exception as e:
                 # For non-API errors, don't retry
                 raise ReveniumAPIError(f"Unexpected error: {str(e)}")
@@ -1285,6 +1324,50 @@ class ReveniumClient:
             code=problem.get("code"),
         )
 
+    @property
+    def _scoped_login(self) -> Optional[ScopedLogin]:
+        scope = self.auth_config.caller_scope
+        return scope.scoped_login if scope is not None else None
+
+    def _refuse_a_request_closed_to_the_login(
+        self, method: str, endpoint: str, base_url: Optional[str]
+    ) -> None:
+        login = self._scoped_login
+        if login is None or not refuses_request(
+            login, method, endpoint, sent_to_platform=base_url is None
+        ):
+            return
+        raise refusal_before_sending(login, method, endpoint)
+
+    def _refuse_a_forbidden_scoped_login(
+        self, status_code: int, error_data: Any, platform_text: str
+    ) -> None:
+        """A 403 that names no cause of its own is the platform closing the request to a scoped login."""
+        login = self._scoped_login
+        if (
+            login is None
+            or status_code != PERMISSION_REFUSAL_STATUS
+            or not self._names_no_handler_cause(status_code, _code_named_by(error_data))
+        ):
+            return
+        raise refusal_from_platform(login, f"HTTP {PERMISSION_REFUSAL_STATUS}: {platform_text}")
+
+    def _refuse_an_oversized_reach(
+        self, status_code: int, error_data: Any, *, sent_to_platform: bool
+    ) -> None:
+        login = self._scoped_login
+        if (
+            login is None
+            or sent_to_platform
+            or status_code != OVERSIZED_REACH_STATUS
+            or _code_named_by(error_data) != OVERSIZED_REACH_CODE
+        ):
+            return
+        reason = _problem_details_message(error_data, status_code)
+        raise refusal_of_an_oversized_reach(
+            login, f"HTTP {status_code} {OVERSIZED_REACH_CODE}: {reason}"
+        )
+
     @staticmethod
     def _refuse_inside_a_platform_wait(
         credential: str, url: str, method: str, endpoint: str
@@ -1389,6 +1472,7 @@ class ReveniumClient:
         else:
             url = self._build_url(endpoint)
 
+        self._refuse_a_request_closed_to_the_login(method, endpoint, base_url)
         credential = self.auth_config.bearer_credential
         self._refuse_inside_a_platform_wait(credential, url, method, endpoint)
 
@@ -1445,14 +1529,6 @@ class ReveniumClient:
                     error_data, error_text, echoed_secrets = self._secret_free_error(
                         response, params, json_data
                     )
-                    if not blames_unpaired_host and _may_refuse_the_key(
-                        response.status_code, error_data
-                    ):
-                        note_refused_key(
-                            credential,
-                            ambiguous=response.status_code == PERMISSION_REFUSAL_STATUS,
-                        )
-
                     self._log_error_response(
                         response,
                         method=method,
@@ -1465,6 +1541,19 @@ class ReveniumClient:
                         echoed_secrets=echoed_secrets,
                         operation_id=operation_id,
                     )
+
+                    if not blames_unpaired_host:
+                        self._refuse_a_forbidden_scoped_login(
+                            response.status_code, error_data, error_text
+                        )
+                        self._refuse_an_oversized_reach(
+                            response.status_code, error_data, sent_to_platform=base_url is None
+                        )
+                        if _may_refuse_the_key(response.status_code, error_data):
+                            note_refused_key(
+                                credential,
+                                ambiguous=response.status_code == PERMISSION_REFUSAL_STATUS,
+                            )
 
                     lockout = self._platform_lockout_error(
                         response, error_data, error_text, credential, url
@@ -1576,8 +1665,7 @@ class ReveniumClient:
                     logger.debug("Empty response", operation_id=operation_id)
                     return {}
 
-            except ReveniumAPIError:
-                # Re-raise ReveniumAPIError as-is
+            except (ReveniumAPIError, ScopedLoginRefused):
                 raise
             except AlertToolsError as e:
                 # Re-raise custom AlertToolsError exceptions as-is to preserve detailed error information
@@ -2386,11 +2474,14 @@ class ReveniumClient:
 
         Args:
             **filters: since, until, ruleId, level, mode, query, groupBy,
-                groupValue, transactionId
+                groupValue, transactionId, or one of subscriber and departmentId
+                to count one person's or one department's events rule by rule
 
         Returns:
             ``{"blocked": int, "warned": int, "wouldBlock": int,
-            "distinctAffected": int, "resolvedSince": str, "resolvedUntil": str}``
+            "distinctAffected": int, "resolvedSince": str, "resolvedUntil": str}``;
+            with subscriber or departmentId, ``distinctAffected`` is null and
+            ``atLeast`` (and for a department ``perPersonScope``) is added
         """
         params = self._add_team_id_to_params(dict(filters))
         return cast(Dict[str, Any], await self.get(
@@ -2515,6 +2606,39 @@ class ReveniumClient:
             f"/profitstream/v2/api/ai/enforcement-rules/{self._quote_path_segment(self.team_id)}/roster", params=params
         ))
 
+    async def get_enforcement_coverage(
+        self,
+        subscriber: Optional[str] = None,
+        department_id: Optional[int] = None,
+        blocked_now_offset: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Read which rules apply to one person or one department and which block now.
+
+        The same read the Check limits page makes, with the caller's own credential, so the
+        platform decides what the caller may check. Exactly one of the two subjects is sent;
+        the platform answers both or neither with 400.
+
+        Args:
+            subscriber: An email address or an opaque subscriber id, sent as ``subscriber``
+            department_id: A numeric department id, sent as ``departmentId``
+            blocked_now_offset: Department mode: where ``blockedNow.first`` starts, sent as
+                ``blockedNowOffset``
+
+        Returns:
+            The coverage answer as the platform sent it (``subject``, ``verdict``,
+            ``stack``, ...), with ``verdict.blockingRules`` in enforcement order.
+        """
+        params: Dict[str, Any] = {}
+        if subscriber is not None:
+            params["subscriber"] = subscriber
+        if department_id is not None:
+            params["departmentId"] = department_id
+        if blocked_now_offset is not None:
+            params["blockedNowOffset"] = blocked_now_offset
+        return cast(Dict[str, Any], await self.get(
+            f"/profitstream/v2/api/ai/enforcement-rules/{self._quote_path_segment(self.team_id)}/coverage", params=params
+        ))
+
     # Invoices API methods
     async def get_unpaid_invoice_totals(self) -> Dict[str, Any]:
         """Get the count and total outstanding amount of unpaid invoices.
@@ -2528,6 +2652,39 @@ class ReveniumClient:
         params = self._add_team_id_to_params()
         return cast(Dict[str, Any], await self.get(
             "/profitstream/v2/api/invoices/unpaid-totals", params=params
+        ))
+
+    async def get_unpaid_invoice_totals_by_organization(
+        self,
+        query: Optional[str] = None,
+        currency: Optional[str] = None,
+        page: int = 0,
+        size: int = 20,
+    ) -> Dict[str, Any]:
+        """Get one page of what each consuming organization owes the team on unpaid invoices.
+
+        The platform orders the rows by balance, highest first, then by name,
+        and ignores ``sort``, so none is sent. An organization that owes
+        nothing is listed with a zero total.
+
+        Args:
+            query: Keeps the organizations whose name contains it, ignoring case
+            currency: Currency of the invoices to total; the platform defaults to USD
+            page: Page number (0-based)
+            size: Number of organizations per page
+
+        Returns:
+            Paginated HAL response; rows live under
+            ``_embedded.organizationUnpaidTotalResourceList``, each with
+            ``organization`` (id, label) and ``totalAmount``.
+        """
+        params: Dict[str, Any] = self._add_team_id_to_params({"page": page, "size": size})
+        if query is not None:
+            params["query"] = query
+        if currency is not None:
+            params["currency"] = currency
+        return cast(Dict[str, Any], await self.get(
+            "/profitstream/v2/api/invoices/unpaid-totals/organizations", params=params
         ))
 
     # Claude Enterprise seat census (BillingAnalyticsController)
@@ -3042,6 +3199,7 @@ class ReveniumClient:
         include_pull_requests: Optional[bool] = None,
         pr_limit: Optional[int] = None,
         pr_offset: Optional[int] = None,
+        include_first_merged_on_by_vendor: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Get the merged pull-request report, per login or per repository.
 
@@ -3050,12 +3208,16 @@ class ReveniumClient:
         credential apart from one with a quiet window. The platform silently
         ignores ``includeMembers``, ``email`` and ``includePullRequests`` unless
         ``groupBy=repository``; the tool layer rejects them instead.
+        ``includeFirstMergedOnByVendor`` adds ``firstMergedOnByVendor``, each
+        coding tool's first day in the window with a merged pull request marked
+        as made with it; a platform release without it ignores the parameter.
         """
         params = self._vcs_window_params(
             source, start_date, end_date,
             granularity=granularity, groupBy=group_by, includeMembers=include_members,
             email=email, includePullRequests=include_pull_requests,
             prLimit=pr_limit, prOffset=pr_offset,
+            includeFirstMergedOnByVendor=include_first_merged_on_by_vendor,
         )
         return cast(Dict[str, Any], await self.get(
             "/profitstream/v2/api/billing/users/vcs-prs", params=params
@@ -4343,6 +4505,26 @@ class ReveniumClient:
         """Scope a department call to ``team_id``, or to the ambient team when omitted."""
         return {"teamId": team_id} if team_id else self._add_team_id_to_params()
 
+    async def search_directory_people(
+        self, query: str, team_id: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Find active people in the team's directory by the start of their email or name.
+
+        The term travels in the body so it never sits in a URL, and the platform
+        refuses any address parameter but ``teamId`` with 400. A refused call still
+        writes the body, term included, to this server's error log. Answers a
+        bare array of at most eight ``{email, displayName, department}``; whether more
+        match rides the ``X-Has-More`` response header, which this client does not read.
+        """
+        return cast(
+            List[Dict[str, Any]],
+            await self.post(
+                "/profitstream/v2/api/directory/persons/search",
+                data={"query": query},
+                params=self._department_team_params(team_id),
+            ),
+        )
+
     async def delete_department_person(
         self, person_id: int, team_id: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -4644,11 +4826,16 @@ class ReveniumClient:
 
         Authorized per-anomaly (canReadAIAnomaly); no teamId param (see
         get_budget_portfolio). The server returns 404 for unknown/inaccessible
-        ids and 422 when the anomaly is not a CUMULATIVE_USAGE budget alert.
+        ids; 400 for an id it cannot decode, an anomaly that is not a
+        CUMULATIVE_USAGE budget with a tracking period, or a group parameter out
+        of range; and 422 for a ``now`` that is not ISO-8601 or a budget it
+        cannot calculate.
 
         Args:
             anomaly_id: The anomaly ID
-            **filters: Optional ``now`` / ``includeTrend`` query params
+            **filters: Optional ``now`` / ``includeTrend`` query params, and for a
+                per-group budget ``groupPage`` / ``groupSize`` / ``groupSearch``, any
+                of which also brings ``summary`` and ``groupPage`` into the answer
 
         Returns:
             A single budget-progress resource

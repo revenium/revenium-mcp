@@ -993,14 +993,14 @@ def _platform_stub(**overrides):
 
 
 async def _call_manage_alerts(arguments, client):
-    from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+    from tests.unit._helpers_registered_closures import call_through_the_boundary
 
     with patch.object(AlertManagement, "get_client", AsyncMock(return_value=client)), patch.object(
         AlertManagement,
         "_resolve_notification_config",
         return_value={"notificationAddresses": ["ops@example.com"], "slackConfigurations": []},
     ):
-        is_error, text, _ = await _call_through_the_boundary(
+        is_error, text, _ = await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", arguments, execute=True
         )
     return is_error, text

@@ -237,6 +237,85 @@ class TestReveniumAPIError:
         assert err.response_data is None
 
 
+def _platform_api_error_404(message: str, path: str) -> dict:
+    return {
+        "timestamp": "2026-12-01T12:00:00Z",
+        "status": 404,
+        "error": "Not Found",
+        "message": message,
+        "path": path,
+        "details": {"error": message},
+    }
+
+
+class TestAnswersAnUnmappedRoute:
+    """Only the platform's ApiError naming what is missing is its own 404 on the invoice and change-history routes.
+
+    The platform's v2 ErrorHandler renders NotFoundException and
+    NotFoundAccessDeniedException as an ApiError with a message. On a release
+    without the route (v2.28.0 for unpaid totals by organization) no handler
+    maps the path: the NoHandlerFoundException reaches no controller advice,
+    since every one that handles it is scoped to controller packages, and
+    Spring Boot's default error body answers with no message. A problem body
+    is what that 404 would become if problem details were switched on.
+    """
+
+    SPRING_BOOT_DEFAULT_404 = {
+        "timestamp": "2026-12-01T12:00:00.000+00:00",
+        "status": 404,
+        "error": "Not Found",
+        "path": "/profitstream/v2/api/invoices/unpaid-totals/organizations",
+    }
+
+    def test_spring_boots_default_404_for_a_path_no_controller_maps_is_an_unmapped_route(self):
+        err = ReveniumAPIError(
+            "HTTP 404", status_code=404, response_data={"error_data": self.SPRING_BOOT_DEFAULT_404}
+        )
+        assert err.answers_an_unmapped_route
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            _platform_api_error_404(
+                "No Organization found with id: jR2kmLs",
+                "/profitstream/v2/api/invoices/unpaid-totals/organizations",
+            ),
+            _platform_api_error_404(
+                "Cost control not found for id: cc_gone", "/profitstream/v2/api/ai/cost-controls/cc_gone/changes"
+            ),
+            _platform_api_error_404("Team not found for id: jR2kmLs", "/profitstream/v2/api/ai/control-changes"),
+        ],
+        ids=["invoice-team", "budget-history", "team-change-log"],
+    )
+    def test_the_platforms_api_error_naming_what_is_missing_is_its_own_not_found(self, body):
+        err = ReveniumAPIError("HTTP 404", status_code=404, response_data={"error_data": body})
+        assert not err.answers_an_unmapped_route
+
+    @pytest.mark.parametrize(
+        "problem",
+        [
+            {
+                "type": "about:blank",
+                "title": "Not Found",
+                "status": 404,
+                "detail": "No endpoint GET /profitstream/v2/api/invoices/unpaid-totals/organizations.",
+                "instance": "/profitstream/v2/api/invoices/unpaid-totals/organizations",
+            },
+            {"type": "about:blank", "title": "Not Found", "status": 404},
+        ],
+        ids=["with-detail", "title-only"],
+    )
+    def test_a_problem_details_404_is_never_the_platforms_own_not_found_on_these_routes(self, problem):
+        err = _client()._problem_details_error(404, problem, False)
+        assert err.answers_an_unmapped_route
+
+    def test_another_status_is_never_an_unmapped_route(self):
+        err = ReveniumAPIError(
+            "HTTP 400", status_code=400, response_data={"error_data": self.SPRING_BOOT_DEFAULT_404}
+        )
+        assert not err.answers_an_unmapped_route
+
+
 # ===========================================================================
 # ReveniumClient property access
 # ===========================================================================

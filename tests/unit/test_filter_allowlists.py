@@ -476,13 +476,17 @@ class TestAlertDiscoveryMatchesTheAllowlist:
         assert "filters={'severity'" not in src
         assert "dict (date ranges, severity)" not in src
 
-    def test_capabilities_name_the_real_alert_filter_keys(self):
-        import inspect
-        from src.revenium_mcp_server.tools_decomposed import alert_management as m
+    @pytest.mark.asyncio
+    async def test_the_published_alert_history_keys_are_the_keys_the_allowlist_enforces(self):
+        from src.revenium_mcp_server.alerts.alert_manager import ALERT_FILTER_MAP
+        from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 
-        src = inspect.getsource(m)
-        for key in ("anomaly_id", "owner_id", "resolved"):
-            assert key in src
+        capabilities = await AlertManagement()._get_tool_capabilities()
+        investigation = next(cap for cap in capabilities if cap.name == "Alert Investigation")
+        published = investigation.parameters["filters"]
+
+        listed = published.removeprefix("dict - accepted keys: ").split(" (", 1)[0]
+        assert listed.split(", ") == sorted(ALERT_FILTER_MAP)
 
 
 class TestNonPaginatedCallersRejectPageAndSize:

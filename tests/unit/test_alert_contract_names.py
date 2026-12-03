@@ -15,7 +15,7 @@ from src.revenium_mcp_server.tools_decomposed import alert_management
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from src.revenium_mcp_server.validators import InputValidator
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform
-from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+from tests.unit._helpers_registered_closures import call_through_the_boundary
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = REPO_ROOT / "specs" / "openapi" / "hypercurrent.json"
@@ -298,7 +298,7 @@ async def test_the_unknown_window_refusal_on_the_wire_names_the_accepted_windows
         arguments["dry_run"] = True
 
     with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)):
-        _, text, _ = await _call_through_the_boundary(
+        _, text, _ = await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", arguments, execute=True
         )
 
@@ -356,7 +356,7 @@ async def test_the_per_transaction_command_creates_a_cost_per_transaction_alert_
     assert len(blocks) == 1, "the command must give its arguments as one json block"
     command_arguments = json.loads(blocks[0])
 
-    is_error, text, captured = await _call_through_the_boundary(
+    is_error, text, captured = await call_through_the_boundary(
         "_register_manage_alerts", "manage_alerts", command_arguments
     )
     assert not is_error, text

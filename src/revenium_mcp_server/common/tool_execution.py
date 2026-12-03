@@ -22,6 +22,7 @@ from ..client import ReveniumAPIError
 from .called_tool import called_tool_of
 from .department_aliases import resolve_department_aliases
 from .dry_run_guard import normalise_dry_run, refuse_unsupported_dry_run
+from .scoped_login_answer import answer_within_caller_scope
 from .split_tool_guidance import HELP_ACTIONS, actions_by_tool_section, sibling_sentence
 from .tool_surface import domain_for
 from ..log_context import bind_tenant_context, clear_tenant_context, sanitize_error_message
@@ -54,16 +55,33 @@ async def standardized_tool_execution(
         ToolExecutionError: For tool execution failures
         IntrospectionError: For introspection layer failures
         UCMError: For UCM integration failures
+        ScopedLoginRefused: For an action the platform does not open to a scoped login
     """
-    from ..capability_manager.integration_service import ucm_integration_service
-    from ..common.error_handling import IntrospectionError, ToolError
-    from ..introspection.integration import introspection_integration
-
     action, arguments = resolve_department_aliases(tool_name, action, arguments)
     refuse_unsupported_dry_run(tool_name, action, arguments)
     arguments = normalise_dry_run(arguments)
     if ctx is None:
         ctx = current_tenant_context()
+    return await answer_within_caller_scope(
+        ctx,
+        tool_name,
+        action,
+        arguments,
+        lambda: _execute_tool(tool_name, action, arguments, tool_class, ctx),
+    )
+
+
+async def _execute_tool(
+    tool_name: str,
+    action: str,
+    arguments: Dict[str, Any],
+    tool_class: Any,
+    ctx: Optional[TenantContext],
+) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
+    from ..capability_manager.integration_service import ucm_integration_service
+    from ..common.error_handling import IntrospectionError, ToolError
+    from ..introspection.integration import introspection_integration
+
     tokens = bind_tenant_context(ctx)
     start_time = time.time()
 

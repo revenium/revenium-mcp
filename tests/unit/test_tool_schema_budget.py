@@ -334,9 +334,9 @@ class TestIgnoredArgumentsAreNotAdvertised:
     async def test_an_ignored_argument_is_still_accepted(
         self, register_method, tool, action, name, value
     ):
-        from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+        from tests.unit._helpers_registered_closures import call_through_the_boundary
 
-        is_error, text, captured = await _call_through_the_boundary(
+        is_error, text, captured = await call_through_the_boundary(
             register_method, tool, {"action": action, name: value}
         )
 

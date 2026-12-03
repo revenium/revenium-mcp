@@ -1064,6 +1064,15 @@ No log entries found for analysis. This may be expected for integration logs.
     # Indexed under `decision_exclusions` in
     # .claude/commands/mcp-api-exclusions.yaml. Revisit when the platform exposes
     # refresh progress to callers.
+    #
+    # Decision (BACK-6898): the login-admission setting, PATCH
+    # /v2/api/tenants/{id}/login-admission, is not adopted beside these account
+    # settings. It lets people in the department directory get a login at their
+    # first sign-in without anyone approving a join request, and sets the role
+    # they get, so one call would open the account to everyone in the directory.
+    # Who may sign in is decided in the Revenium app. Indexed under
+    # `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml. Revisit
+    # when administrators ask to change it from an assistant.
     async def _handle_set_usage_billing(
         self, arguments: Dict[str, Any], ctx: Optional["TenantContext"] = None
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:

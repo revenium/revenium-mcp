@@ -464,6 +464,169 @@ class TestToolManagerDelete:
             await tool_manager.delete_tool({})
 
 
+def _access_denied() -> ReveniumAPIError:
+    return ReveniumAPIError("HTTP 403: Access Denied", status_code=403)
+
+
+class TestDeleteOfAToolThatIsGone:
+    """BACK-6966: the Tool Registry answers a delete of a deleted or unknown id with 403.
+
+    A refused permission gets the same 403, so the delete reads the tool to tell
+    them apart. Only a read the registry answers for a missing tool (403, 404) is
+    not-found; get's legacy fold of a 500 (BACK-1098) is not applied to it.
+    """
+
+    @pytest.mark.parametrize(
+        "read_failure",
+        [
+            pytest.param(_access_denied(), id="read_403"),
+            pytest.param(ReveniumAPIError("missing", status_code=404), id="read_404"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_403_for_a_tool_get_cannot_find_answers_tool_not_found(
+        self, tool_manager, mock_client, read_failure
+    ):
+        mock_client.delete_tool.side_effect = _access_denied()
+        mock_client.get_tool.side_effect = read_failure
+
+        with pytest.raises(ToolError) as refusal:
+            await tool_manager.delete_tool({"tool_id": "l39oXB"})
+
+        assert refusal.value.error_code == ErrorCodes.RESOURCE_NOT_FOUND
+        assert refusal.value.message == "Tool not found for id: 'l39oXB'"
+        mock_client.get_tool.assert_awaited_once_with("l39oXB")
+
+    @pytest.mark.parametrize(
+        "read_failure",
+        [
+            pytest.param(ReveniumAPIError("HTTP 500: Internal Server Error", status_code=500), id="read_500"),
+            pytest.param(ReveniumAPIError("Request timed out"), id="transport_failure"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_403_whose_read_fails_leaves_the_tool_unconfirmed(
+        self, tool_manager, mock_client, read_failure
+    ):
+        mock_client.delete_tool.side_effect = _access_denied()
+        mock_client.get_tool.side_effect = read_failure
+
+        with pytest.raises(ToolError) as refusal:
+            await tool_manager.delete_tool({"tool_id": "l39oXB"})
+
+        assert refusal.value.error_code == ErrorCodes.API_ERROR
+        assert refusal.value.field == "tool_id"
+        assert "refused to delete tool 'l39oXB' (HTTP 403)" in refusal.value.message
+        assert "whether the tool still exists is not confirmed" in refusal.value.message
+        assert str(read_failure) in refusal.value.message
+        assert "not found" not in refusal.value.message.lower()
+
+    @pytest.mark.asyncio
+    async def test_get_still_answers_a_500_with_tool_not_found(self, tool_manager, mock_client):
+        mock_client.get_tool.side_effect = ReveniumAPIError("boom", status_code=500)
+
+        with pytest.raises(ToolError) as refusal:
+            await tool_manager.get_tool({"tool_id": "l39oXB"})
+
+        assert refusal.value.error_code == ErrorCodes.RESOURCE_NOT_FOUND
+
+    @pytest.mark.asyncio
+    async def test_a_404_answers_tool_not_found_without_a_read(self, tool_manager, mock_client):
+        mock_client.delete_tool.side_effect = ReveniumAPIError("missing", status_code=404)
+
+        with pytest.raises(ToolError) as refusal:
+            await tool_manager.delete_tool({"tool_id": "l39oXB"})
+
+        assert refusal.value.error_code == ErrorCodes.RESOURCE_NOT_FOUND
+        mock_client.get_tool.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_403_for_a_tool_that_still_exists_is_a_permission_refusal(
+        self, tool_manager, mock_client
+    ):
+        mock_client.delete_tool.side_effect = _access_denied()
+        mock_client.get_tool.return_value = dict(STORED_TOOL)
+
+        with pytest.raises(ToolError) as refusal:
+            await tool_manager.delete_tool({"tool_id": STORED_TOOL["id"]})
+
+        assert refusal.value.error_code == ErrorCodes.API_AUTHORIZATION
+        assert refusal.value.field == "tool_id"
+        assert "still exists" in refusal.value.message
+        assert "not allowed to delete it" in refusal.value.message
+        assert "not found" not in refusal.value.message.lower()
+
+    @pytest.mark.asyncio
+    async def test_a_successful_delete_reads_nothing(self, tool_manager, mock_client):
+        mock_client.delete_tool.return_value = {"status": "deleted"}
+
+        await tool_manager.delete_tool({"tool_id": "t1"})
+
+        mock_client.get_tool.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_another_failure_is_passed_on_without_a_read(self, tool_manager, mock_client):
+        failure = ReveniumAPIError("boom", status_code=500)
+        mock_client.delete_tool.side_effect = failure
+
+        with pytest.raises(ReveniumAPIError) as raised:
+            await tool_manager.delete_tool({"tool_id": "t1"})
+
+        assert raised.value is failure
+        mock_client.get_tool.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_registered_tool_answers_a_second_delete_with_tool_not_found(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(ReveniumClient, "delete_tool", AsyncMock(side_effect=_access_denied()))
+        monkeypatch.setattr(ReveniumClient, "get_tool", AsyncMock(side_effect=_access_denied()))
+
+        result, text = await call_domain_tool(
+            monkeypatch, tmp_path, "manage_tools", {"action": "delete", "tool_id": "l39oXB"}
+        )
+
+        assert result.is_error is True, text
+        assert "Tool not found for id: 'l39oXB'" in text
+        assert "403" not in text
+        assert "Access Denied" not in text
+
+    @pytest.mark.asyncio
+    async def test_the_registered_tool_leaves_a_tool_whose_read_failed_unconfirmed(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(ReveniumClient, "delete_tool", AsyncMock(side_effect=_access_denied()))
+        monkeypatch.setattr(
+            ReveniumClient,
+            "get_tool",
+            AsyncMock(side_effect=ReveniumAPIError("HTTP 500: Internal Server Error", status_code=500)),
+        )
+
+        result, text = await call_domain_tool(
+            monkeypatch, tmp_path, "manage_tools", {"action": "delete", "tool_id": "l39oXB"}
+        )
+
+        assert result.is_error is True, text
+        assert "whether the tool still exists is not confirmed" in text
+        assert "Tool not found for id" not in text
+
+    @pytest.mark.asyncio
+    async def test_the_registered_tool_reports_a_refused_delete_of_a_readable_tool(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setattr(ReveniumClient, "delete_tool", AsyncMock(side_effect=_access_denied()))
+        monkeypatch.setattr(ReveniumClient, "get_tool", AsyncMock(return_value=dict(STORED_TOOL)))
+
+        result, text = await call_domain_tool(
+            monkeypatch, tmp_path, "manage_tools", {"action": "delete", "tool_id": STORED_TOOL["id"]}
+        )
+
+        assert result.is_error is True, text
+        assert "the tool still exists" in text
+        assert "not allowed to delete it" in text
+        assert "Tool not found" not in text
+
+
 class TestRestoreIsRetired:
     """BACK-2935: restore never worked and is no longer advertised.
 
@@ -2642,3 +2805,34 @@ class TestToolDataKeysTheRegistryDoesNotStore:
 
         for action in ("create", "update"):
             assert set(examples[action]["tool_data"]) <= set(_STORED_TOOL_DATA)
+
+
+class TestDeleteAnswersAreDocumented:
+    """BACK-6966: the capability text says what a delete of a gone or protected tool answers."""
+
+    @pytest.mark.asyncio
+    async def test_the_crud_limitations_name_both_delete_answers(self, tool_mgmt):
+        capabilities = await tool_mgmt._get_tool_capabilities()
+        crud = next(c for c in capabilities if c.name == "Tool CRUD Operations")
+
+        assert any(
+            "already-deleted or unknown id answers Tool not found" in limit
+            and "missing permission" in limit
+            and "existence could not be confirmed" in limit
+            for limit in crud.limitations
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_delete_note_does_not_promise_gets_500_fold(self, tool_mgmt):
+        capabilities = await tool_mgmt._get_tool_capabilities()
+        crud = next(c for c in capabilities if c.name == "Tool CRUD Operations")
+        note = next(limit for limit in crud.limitations if "already-deleted or unknown id" in limit)
+
+        assert "as get does" not in note
+        assert "unlike get, a 500 on that read is not taken as not found" in note
+
+    @pytest.mark.asyncio
+    async def test_the_troubleshooting_tips_name_both_delete_answers(self, tool_mgmt):
+        tips = await tool_mgmt._get_troubleshooting_tips()
+
+        assert any("already-deleted or unknown id answers Tool not found" in tip for tip in tips)

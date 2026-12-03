@@ -30,3 +30,8 @@ def one_line(value: Any, max_length: int) -> str:
     if len(text) > max_length:
         text = text[: max_length - len(_ELLIPSIS)].rstrip() + _ELLIPSIS
     return text
+
+
+def quoted(text: str) -> str:
+    """``text`` in double quotes it cannot close, so none of it reads as the line's own structure."""
+    return '"' + text.replace('"', "'") + '"'

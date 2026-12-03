@@ -42,6 +42,7 @@ from ..models import (
     PlanType,
     RatingAggregationType,
     TrialPeriod,
+    UserRole,
 )
 from ..plan_contract import platform_plan_currencies
 from ..tool_configuration.profiles import PROFILE_DEFINITIONS, PROFILE_TOOL_COUNTS
@@ -49,6 +50,7 @@ from ..tool_configuration.profiles import PROFILE_DEFINITIONS, PROFILE_TOOL_COUN
 logger = logging.getLogger(__name__)
 
 FALLBACK_SUBSCRIPTION_TYPES = ("monthly", "yearly")
+_USER_ROLES = tuple(role.value for role in UserRole)
 METERING_REQUIRED_FIELDS = ("model", "provider", "input_tokens", "output_tokens", "duration_ms")
 METERING_OPTIONAL_FIELDS = (
     "organization_name",
@@ -295,7 +297,7 @@ class CapabilityDiscovery:
         # VALIDATED AGAINST ACTUAL REVENIUM API - 2025-06-15
         return {
             "resource_types": ["users", "subscribers", "organizations", "teams"],
-            "user_roles": ["ROLE_TENANT_ADMIN", "ROLE_API_CONSUMER"],  # VERIFIED: From actual API
+            "user_roles": list(_USER_ROLES),
             "organization_types": ["CONSUMER"],  # VERIFIED: Only type found in actual API
             "schemas": {
                 "users": {
@@ -310,7 +312,8 @@ class CapabilityDiscovery:
                         "roles",
                         "primaryUser",
                         "subscriberId",
-                    ],  # VERIFIED: From API
+                        "canAuthorReports",
+                    ],  # VERIFIED: From API; canAuthorReports from platform release v2.29.0
                 },
                 "organizations": {
                     "required": ["name"],  # VERIFIED: Only name is required by API
@@ -352,9 +355,7 @@ class CapabilityDiscovery:
                 "firstName": {"type": "string", "min_length": 1},
                 "lastName": {"type": "string", "min_length": 1},
                 "name": {"type": "string", "min_length": 1, "max_length": 255},
-                "roles": {
-                    "enum": ["ROLE_TENANT_ADMIN", "ROLE_API_CONSUMER"]
-                },  # VERIFIED: From actual API
+                "roles": {"enum": list(_USER_ROLES)},
                 "types": {"enum": ["CONSUMER"]},  # VERIFIED: Only valid organization type
                 "currency": {"enum": ["USD"]},  # VERIFIED: From actual API responses
             },
@@ -466,7 +467,7 @@ class CapabilityDiscovery:
             "business_rules": [
                 "Source name must be unique within team",
                 "Version must follow semantic versioning (x.y.z)",
-                "Type cannot be changed after creation",
+                "Version is fixed after creation: the platform keeps the stored version on every update, so an update that changes it is refused",
                 "Sources require team and owner assignment",
                 "Metering elements are automatically assigned based on source type",
             ],
@@ -491,7 +492,6 @@ class CapabilityDiscovery:
             },
             "api_notes": [
                 "Element names must be unique within organization",
-                "Type cannot be changed after creation",
                 "Description is optional but recommended for clarity",
                 "Elements must be assigned to sources before use in products",
             ],
