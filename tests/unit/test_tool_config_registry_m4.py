@@ -12,42 +12,26 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from src.revenium_mcp_server.common.tool_surface import (
     DOMAINS_BY_KEY,
     TOOL_DOMAINS,
-    public_tool_for,
 )
 from src.revenium_mcp_server.tool_configuration.registry import ToolConfigurationRegistry
 from src.revenium_mcp_server.tool_configuration.config import ToolConfig
+from tests.unit._helpers_argument_reads import argument_names_read_in
+# Aliased because this file calls them by these names ~290 times and open
+# branches add more calls here under the same names.
+from tests.unit._helpers_registered_closures import (
+    call_through_the_boundary as _call_through_the_boundary,
+    get_registered_closure as _get_registered_closure,
+    make_registry as _make_registry,
+)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_registry(
-    profile: str = "starter",
-    custom_overrides: dict | None = None,
-    tool_enabled: dict | None = None,
-) -> ToolConfigurationRegistry:
-    """Create a registry backed by a testing-safe ToolConfig."""
-    tc = ToolConfig.create_for_testing(
-        profile=profile,
-        custom_overrides=custom_overrides or {},
-        tool_enabled=tool_enabled or {},
-    )
-    return ToolConfigurationRegistry(tool_config=tc)
-
-
 def _make_mock_mcp() -> MagicMock:
     """Return a minimal FastMCP mock. mcp.tool() returns a MagicMock used as decorator."""
     return MagicMock()
-
-
-async def _get_registered_closure(registry, method_name: str) -> object:
-    """Call a _register_* method and return the closure both of its published tools run."""
-    mcp = _make_mock_mcp()
-    register_method = getattr(registry, method_name)
-    with patch.object(registry.tool_config, "is_tool_enabled", return_value=True):
-        await register_method(mcp)
-    return mcp.tool.call_args_list[0][0][0].__wrapped__
 
 
 # ---------------------------------------------------------------------------
@@ -2114,6 +2098,43 @@ class TestManageCostControlsFilterValuesForwarding:
         assert "list_filter_values" in schema["properties"]["action"]["enum"]
 
 
+class TestManageCostControlsCheckLimitsForwarding:
+    """BACK-5596: check_limits' two subjects must be closure kwargs or FastMCP drops them."""
+
+    @staticmethod
+    async def _forwarded(**kwargs) -> dict:
+        registry = _make_registry()
+        registered_fn = await _get_registered_closure(registry, "_register_manage_cost_controls")
+        captured: dict = {}
+
+        async def fake_execution(tool_name, action, arguments, tool_class):
+            captured.update(arguments, routed_action=action)
+            return [MagicMock()]
+
+        with patch(
+            "src.revenium_mcp_server.common.tool_execution.standardized_tool_execution",
+            new=fake_execution,
+        ):
+            await registered_fn(action="check_limits", **kwargs)
+        return captured
+
+    @pytest.mark.asyncio
+    async def test_subscriber_is_forwarded(self):
+        captured = await self._forwarded(subscriber="tomas@acme.com")
+
+        assert captured["routed_action"] == "check_limits"
+        assert captured["subscriber"] == "tomas@acme.com"
+        assert "department_id" not in captured
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("department_id", [173, "173"])
+    async def test_department_id_is_forwarded_as_sent(self, department_id):
+        captured = await self._forwarded(department_id=department_id)
+
+        assert captured["department_id"] == department_id
+        assert "subscriber" not in captured
+
+
 class TestManageCostControlsDepartmentPreviewForwarding:
     """parent_department_id must be declared on the closure or FastMCP rejects it
     before the tool ever sees it (the signature, not get_schema(), is the model)."""
@@ -2428,6 +2449,17 @@ class TestBusinessAnalyticsSeatUtilizationClosure:
             action="get_seat_utilization", from_date="2026-08-01", to_date="2026-08-22"
         )
         assert "team_id" not in captured
+
+    @pytest.mark.asyncio
+    async def test_first_merge_flag_reaches_get_merged_prs_as_a_boolean(self):
+        captured = await self._run(
+            action="get_merged_prs",
+            source="github",
+            start_date="2026-08-01",
+            end_date="2026-08-31",
+            include_first_merged_on_by_vendor="true",
+        )
+        assert captured["include_first_merged_on_by_vendor"] is True
 
 
 class TestManageSubscriptionsBillingReadClosure:
@@ -3277,66 +3309,6 @@ class TestManageJobsClosureParameters:
         assert "session_id" not in captured
 
 
-def _argument_names_read_by(node):
-    """The literal ``arguments`` keys one AST node reads, if any."""
-    import ast
-
-    def is_arguments(expr):
-        return isinstance(expr, ast.Name) and expr.id == "arguments"
-
-    def literal(expr):
-        if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            return {expr.value}
-        return set()
-
-    if (
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "get"
-        and is_arguments(node.func.value)
-        and node.args
-    ):
-        return literal(node.args[0])
-    if (
-        isinstance(node, ast.Subscript)
-        and isinstance(node.ctx, ast.Load)
-        and is_arguments(node.value)
-    ):
-        return literal(node.slice)
-    if (
-        isinstance(node, ast.Compare)
-        and len(node.ops) == 1
-        and isinstance(node.ops[0], ast.In)
-        and is_arguments(node.comparators[0])
-    ):
-        return literal(node.left)
-    if (
-        isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "param_fields"
-            for target in node.targets
-        )
-        and isinstance(node.value, ast.List)
-    ):
-        return {name for element in node.value.elts for name in literal(element)}
-    return set()
-
-
-def _argument_names_read_in(*module_names):
-    """Every literal ``arguments`` key the named tools_decomposed modules read."""
-    import ast
-    from pathlib import Path
-
-    import src.revenium_mcp_server.tools_decomposed as package
-
-    names = set()
-    for module_name in module_names:
-        tree = ast.parse((Path(package.__file__).parent / module_name).read_text())
-        for node in ast.walk(tree):
-            names |= _argument_names_read_by(node)
-    return names
-
-
 class TestSubscriberCredentialsClosureParameters:
     @pytest.mark.asyncio
     async def test_both_organization_id_spellings_are_registered(self):
@@ -3368,7 +3340,7 @@ class TestSubscriberCredentialsClosureParameters:
 
     @classmethod
     def _names_the_handlers_read(cls):
-        return _argument_names_read_in(*cls._HANDLER_MODULES)
+        return argument_names_read_in(*cls._HANDLER_MODULES)
 
     @pytest.mark.asyncio
     async def test_every_input_the_handlers_read_is_declared(self):
@@ -3423,7 +3395,7 @@ _SUBSCRIPTIONS_DELIBERATELY_UNDECLARED = {
 }
 
 _SUBSCRIPTION_INPUTS_TO_FORWARD = sorted(
-    _argument_names_read_in("subscription_management.py")
+    argument_names_read_in("subscription_management.py")
     - set(_SUBSCRIPTIONS_DELIBERATELY_UNDECLARED)
 )
 
@@ -3449,7 +3421,7 @@ class TestManageSubscriptionsClosureParameters:
         declared = set(inspect.signature(closure).parameters)
 
         undeclared = (
-            _argument_names_read_in("subscription_management.py")
+            argument_names_read_in("subscription_management.py")
             - declared
             - set(_SUBSCRIPTIONS_DELIBERATELY_UNDECLARED)
         )
@@ -3720,47 +3692,32 @@ class TestManageAlertsProviderAndGroupLimit:
         assert "provider" not in calls[2] and "group_limit" not in calls[2]
 
 
+class TestManageAlertsBudgetGroupPages:
+    """BACK-6891: get_budget_progress pages one per-group budget's groups."""
 
-async def _call_through_the_boundary(
-    register_method_name, tool_name, arguments, *, execute=False
-):
-    """Call a registered tool the way an MCP client does and capture what reaches it.
+    GROUP_PAGE_ARGUMENTS = {"group_page": 2, "group_size": 10, "group_search": "eng"}
 
-    The real FastMCP binding and FrameworkLeakGuardMiddleware run, so an
-    undeclared name comes back as the customer-facing refusal. With
-    ``execute`` the real handler answers instead of the capturing stand-in.
-    """
-    from fastmcp import Client, FastMCP
-    from mcp.types import TextContent
+    @pytest.mark.asyncio
+    async def test_group_page_arguments_reach_the_handler(self):
+        registered_fn = await _get_registered_closure(_make_registry(), "_register_manage_alerts")
+        calls: list = []
 
-    from src.revenium_mcp_server.middleware.framework_leak_guard import (
-        FrameworkLeakGuardMiddleware,
-    )
+        async def fake_execution(tool_name, action, arguments, tool_class):
+            calls.append(arguments)
+            return [MagicMock()]
 
-    tool_name = public_tool_for(tool_name, arguments.get("action", "get_capabilities"))
-    mcp = FastMCP(f"{tool_name}-boundary")
-    mcp.add_middleware(FrameworkLeakGuardMiddleware())
-    await getattr(_make_registry(profile="business"), register_method_name)(mcp)
-    captured: dict = {}
-
-    async def fake_execution(tool_name, action, arguments, tool_class):
-        captured.update(arguments)
-        return [TextContent(type="text", text="ok")]
-
-    if execute:
-        async with Client(mcp) as client:
-            result = await client.call_tool(tool_name, arguments, raise_on_error=False)
-    else:
         with patch(
             "src.revenium_mcp_server.common.tool_execution.standardized_tool_execution",
             new=fake_execution,
         ):
-            async with Client(mcp) as client:
-                result = await client.call_tool(
-                    tool_name, arguments, raise_on_error=False
-                )
-    text = "\n".join(getattr(part, "text", "") for part in result.content)
-    return result.is_error, text, captured
+            await registered_fn(
+                action="get_budget_progress", anomaly_id="5jgQQ7", **self.GROUP_PAGE_ARGUMENTS
+            )
+            await registered_fn(action="get_budget_progress", anomaly_id="5jgQQ7")
+
+        assert {name: calls[0][name] for name in self.GROUP_PAGE_ARGUMENTS} == self.GROUP_PAGE_ARGUMENTS
+        assert not set(self.GROUP_PAGE_ARGUMENTS) & calls[1].keys()
+
 
 
 class TestManageMeteringTopLevelFilters:
@@ -4143,16 +4100,7 @@ class TestManageProductsClosureParameters:
 
     @staticmethod
     def _names_the_handler_reads():
-        import ast
-        from pathlib import Path
-
-        import src.revenium_mcp_server.tools_decomposed as package
-
-        tree = ast.parse((Path(package.__file__).parent / "product_management.py").read_text())
-        names = set()
-        for node in ast.walk(tree):
-            names |= _argument_names_read_by(node)
-        return names
+        return argument_names_read_in("product_management.py")
 
     @staticmethod
     async def _closure():

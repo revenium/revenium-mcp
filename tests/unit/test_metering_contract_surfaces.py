@@ -81,6 +81,8 @@ def make_client():
 
 TOKEN_DETAIL_FIELDS = ["reasoning_tokens", "cache_creation_tokens", "cache_read_tokens"]
 
+ZERO_INPUT_REJECTION = "• input_tokens: Must be a positive integer (> 0), got 0"
+
 
 @pytest.fixture
 async def in_process_metering(monkeypatch):
@@ -552,6 +554,156 @@ class TestNumericBounds:
         errors = await self.manager._validate_numeric_fields(self._arguments(**{field: -1}))
         assert any(field in error and ">= 0" in error for error in errors), errors
 
+    # BACK-6573 - a call served wholly from the prompt cache reports input 0
+
+    @pytest.mark.asyncio
+    async def test_zero_input_with_cache_read_is_accepted(self):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=0, cache_read_tokens=4000, output_tokens=200)
+        )
+        assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_zero_input_with_cache_write_only_is_accepted(self):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=0, cache_creation_tokens=1000)
+        )
+        assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_zero_input_with_string_cache_read_is_accepted(self):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=0, cache_read_tokens="4000")
+        )
+        assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_zero_input_with_zero_cache_counts_is_rejected(self):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=0, cache_read_tokens=0, cache_creation_tokens=0)
+        )
+        assert errors == [ZERO_INPUT_REJECTION]
+
+    @pytest.mark.asyncio
+    async def test_zero_input_with_only_reasoning_is_rejected(self):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=0, reasoning_tokens=500)
+        )
+        assert errors == [ZERO_INPUT_REJECTION]
+
+    @pytest.mark.asyncio
+    async def test_zero_input_with_a_boolean_cache_read_is_rejected(self):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=0, cache_read_tokens=True)
+        )
+        assert ZERO_INPUT_REJECTION in errors, errors
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cache", [{}, {"cache_read_tokens": 4000}])
+    async def test_boolean_input_reports_only_the_type(self, cache):
+        errors = await self.manager._validate_numeric_fields(
+            self._arguments(input_tokens=False, **cache)
+        )
+        assert errors == ["• input_tokens: Expected integer, got bool"]
+
+
+class TestFullyCachedCallIsMetered:
+    """BACK-6573: submit, validate and a dry run accept input 0 with a cache count.
+
+    Every path runs the real validator, with only the response cache and the
+    platform client patched out, so the verdict is the one a caller would get.
+    """
+
+    ROWS = {
+        "cache_read": ({"input_tokens": 0, "cache_read_tokens": 4000}, True),
+        "cache_write": ({"input_tokens": 0, "cache_creation_tokens": 1000}, True),
+        "no_cache": ({"input_tokens": 0}, False),
+    }
+
+    @staticmethod
+    def _arguments(**overrides):
+        arguments = {
+            "model": "gpt-4o",
+            "provider": "openai",
+            "output_tokens": 200,
+            "duration_ms": 1000,
+        }
+        arguments.update(overrides)
+        return arguments
+
+    @staticmethod
+    async def _run(action, arguments):
+        """Return (accepted, response or refusal text, platform client) for one call."""
+        mm = MeteringManagement()
+        client = make_client()
+        with patch.object(mm, "get_client", new_callable=AsyncMock, return_value=client):
+            with patch.object(metering_management, "response_cache") as cache:
+                cache.get_cached_response = AsyncMock(return_value=None)
+                cache.set_cached_response = AsyncMock()
+                try:
+                    result = await mm.handle_action(action, arguments)
+                except ToolError as error:
+                    return False, error.message, client
+        text = result[0].text
+        return "Validation Failed" not in text, text, client
+
+    async def _verdict(self, path, arguments):
+        if path == "validate":
+            return await self._run("validate", arguments)
+        return await self._run(
+            "submit_ai_transaction", {**arguments, "dry_run": path == "dry_run"}
+        )
+
+    @pytest.mark.asyncio
+    async def test_fully_cached_submit_sends_the_counts_as_given(self):
+        accepted, text, client = await self._run(
+            "submit_ai_transaction", self._arguments(input_tokens=0, cache_read_tokens=4000)
+        )
+        assert accepted, text
+        payload = client.post.call_args.kwargs["data"]
+        assert payload["inputTokenCount"] == 0
+        assert payload["cacheReadTokenCount"] == 4000
+        assert payload["outputTokenCount"] == 200
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["submit", "validate", "dry_run"])
+    @pytest.mark.parametrize("row", list(ROWS))
+    async def test_every_path_gives_the_expected_verdict_on_zero_input(self, path, row):
+        overrides, expected = self.ROWS[row]
+        accepted, text, client = await self._verdict(path, self._arguments(**overrides))
+        assert accepted is expected, text
+        if not expected:
+            assert "input_tokens: Must be a positive integer (> 0), got 0" in text, text
+        assert client.post.called is (expected and path == "submit")
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_quick_fix_states_the_cache_exception(self):
+        accepted, text, _ = await self._verdict("validate", self._arguments(input_tokens=0))
+        assert not accepted
+        assert (
+            "• Numbers: input_tokens must be > 0, or 0 with cache_read_tokens or "
+            "cache_creation_tokens above 0; output_tokens and duration_ms must be >= 0"
+        ) in text, text
+
+    @pytest.mark.asyncio
+    async def test_the_submit_suggestion_states_the_cache_exception(self):
+        mm = MeteringManagement()
+        with patch.object(metering_management, "response_cache") as cache:
+            cache.get_cached_response = AsyncMock(return_value=None)
+            cache.set_cached_response = AsyncMock()
+            with pytest.raises(ToolError) as exc:
+                await mm.transaction_manager.submit_transaction(
+                    make_client(), self._arguments(input_tokens=0), LOCAL_TENANT_SCOPE
+                )
+        assert (
+            "Check that input_tokens is greater than zero, or zero with cache_read_tokens "
+            "or cache_creation_tokens above zero, and that output_tokens and duration_ms "
+            "are not negative"
+        ) in exc.value.suggestions
+
+
+CACHE_EXCEPTION = "or 0 when `cache_read_tokens` or `cache_creation_tokens` is above 0"
+
 
 class TestDocumentedNumericRule:
     """get_business_rules, get_field_documentation and get_capabilities must agree."""
@@ -563,6 +715,8 @@ class TestDocumentedNumericRule:
         assert "`output_tokens` (≥ 0" in text, text
         assert "**Duration**: Milliseconds (≥ 0" in text
         assert "Positive integer milliseconds (> 0" not in text
+        assert f"`input_tokens` must be a positive integer (> 0), {CACHE_EXCEPTION}" in text
+        assert f"**Token counts**: `input_tokens` > 0, {CACHE_EXCEPTION}" in text
 
     @pytest.mark.asyncio
     async def test_field_documentation_states_the_enforced_rule(self):
@@ -571,6 +725,9 @@ class TestDocumentedNumericRule:
         assert "Output tokens (≥ 0" in text, text
         assert "Duration in milliseconds (≥ 0" in text
         assert "Output tokens (> 0" not in text
+        assert f"Input tokens (> 0, ≤ 10,000,000), {CACHE_EXCEPTION}" in text
+        assert f"`input_tokens` > 0, {CACHE_EXCEPTION}; `output_tokens`" in text
+        assert "zero is rejected" not in text
 
     @pytest.mark.asyncio
     async def test_validation_capabilities_state_the_enforced_rule(self):
@@ -578,9 +735,30 @@ class TestDocumentedNumericRule:
         text = await mm._build_validation_capabilities_content(None)
         assert "`output_tokens`: Integer (≥ 0" in text, text
         assert "`duration_ms`: Integer (≥ 0" in text
-        assert "`input_tokens`: Integer (> 0" in text
+        assert (
+            "`input_tokens`: Integer (≤ 10,000,000), above 0. 0 is accepted only when "
+            "`cache_read_tokens` or `cache_creation_tokens` is above 0, as an Anthropic "
+            "call served wholly from the prompt cache reports it."
+        ) in text
+        assert f"**Token Counts**: `input_tokens` > 0, {CACHE_EXCEPTION}" in text
+        assert "zero is rejected" not in text
         for field in TOKEN_DETAIL_FIELDS:
             assert f"`{field}`: Integer (≥ 0" in text, field
+
+    @pytest.mark.asyncio
+    async def test_examples_state_the_enforced_rule(self):
+        mm = MeteringManagement.__new__(MeteringManagement)
+        text = (await mm._handle_get_examples({}))[0].text
+        assert f"**Token counts**: `input_tokens` > 0, {CACHE_EXCEPTION}" in text, text
+
+    @pytest.mark.asyncio
+    async def test_input_schema_states_the_enforced_rule(self):
+        mm = MeteringManagement.__new__(MeteringManagement)
+        schema = await mm._get_input_schema()
+        description = schema["properties"]["input_tokens"]["description"]
+        assert description.endswith(
+            "(> 0, <= 10M; 0 only with cache_read_tokens or cache_creation_tokens above 0)"
+        ), description
 
 
 # ===========================================================================

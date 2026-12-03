@@ -666,13 +666,13 @@ class TestCreateNextSteps:
         from pathlib import Path
 
         import src.revenium_mcp_server.tools_decomposed.product_management as module
-        from tests.unit.test_tool_config_registry_m4 import (
-            _get_registered_closure,
-            _make_registry,
+        from tests.unit._helpers_registered_closures import (
+            get_registered_closure,
+            make_registry,
         )
 
-        closure = await _get_registered_closure(
-            _make_registry(profile="business"), "_register_manage_customers"
+        closure = await get_registered_closure(
+            make_registry(profile="business"), "_register_manage_customers"
         )
         declared = set(inspect.signature(closure).parameters)
         keywords, call_text = _printed_subscriber_call()
@@ -687,13 +687,13 @@ class TestCreateNextSteps:
         from src.revenium_mcp_server.tools_decomposed.customer_management import (
             CustomerManagement,
         )
-        from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+        from tests.unit._helpers_registered_closures import call_through_the_boundary
 
         keywords, call_text = _printed_subscriber_call()
         with patch.object(
             CustomerManagement, "get_client", AsyncMock(return_value=_customers_client())
         ):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_customers",
                 "manage_customers",
                 _subscriber_arguments(keywords, dry_run=True),
@@ -708,12 +708,12 @@ class TestCreateNextSteps:
         from src.revenium_mcp_server.tools_decomposed.customer_management import (
             CustomerManagement,
         )
-        from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+        from tests.unit._helpers_registered_closures import call_through_the_boundary
 
         keywords, call_text = _printed_subscriber_call()
         client = _customers_client()
         with patch.object(CustomerManagement, "get_client", AsyncMock(return_value=client)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_customers",
                 "manage_customers",
                 _subscriber_arguments(keywords),

@@ -105,7 +105,7 @@ class TestSeveralPages:
         assert "- **Users on this page**: 2 of 5" in text
         assert "- **Total Cost (this page only)**: $8.00" in text
         assert "this is page 1 of 3" in text
-        assert "not the whole team" in text
+        assert "not the whole report" in text
         assert "Share of this page" in text
         assert "Page 1 of 3, 5 users in all." in text
         assert "Pass page=1 size=2 for the next page." in text

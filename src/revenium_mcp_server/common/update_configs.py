@@ -112,6 +112,35 @@ def refuse_unsendable_plan_change(
     refuse_tier_without_unit_amount_or_bound(current, caller, merged)
 
 
+def refuse_source_version_change(
+    current: Dict[str, Any], caller: Dict[str, Any], merged: Dict[str, Any]
+) -> None:
+    """Refuse a source update that changes the version, which the platform never stores.
+
+    A source PUT answers success and keeps the stored version (dev, 2026-12-02), so a
+    preview and a live update refuse the change instead of reporting it unapplied.
+    A record read without a version gives nothing to keep, so it is left to the platform.
+    """
+    if "version" not in caller:
+        return
+    sent, stored = caller["version"], current.get("version")
+    if stored is None or sent == stored:
+        return
+    raise create_structured_validation_error(
+        message=(
+            "`version` is fixed after a source is created: the platform keeps the stored "
+            f"version on every update, so nothing was changed (sent '{sent}', "
+            f"stored '{stored}')"
+        ),
+        field="source_data.version",
+        value=sent,
+        suggestions=[
+            "Leave version out of source_data to change the other fields",
+            "Create a new source to carry another version",
+        ],
+    )
+
+
 # BACK-5125: the platform reads a subscription's links back under the first name and
 # writes them only through the write-only second one; a PUT without it unlinks them all.
 SUBSCRIPTION_LINK_IDS: Mapping[str, str] = MappingProxyType(
@@ -261,6 +290,7 @@ class UpdateConfigs:
                 "owner": {"ownerId": FieldTransformers.extract_owner_id},
                 "team": {"teamId": FieldTransformers.reference_to_id},
             },
+            merged_data_check=refuse_source_version_change,
             accepts_metadata=True,
         )
 

@@ -20,13 +20,14 @@ control fires and the compiled rule set the enforcer evaluates.
 A guardrail can be scoped per department by setting
 ``groupBy`` to DEPARTMENT, which turns one control into one independent budget
 per department; ``preview_department_group`` reports that fan-out before the
-control is written. On alerts DEPARTMENT fits only two budget shapes (see
-``DEPARTMENT_DIMENSION_SCOPE_NOTE``) and is gated per tenant (see
+control is written. On alerts DEPARTMENT fits only the forms
+``DEPARTMENT_DIMENSION_SCOPE_NOTE`` names, and is gated per tenant (see
 ``DEPARTMENT_BUDGETS_FEATURE_NOTE``).
 """
 
 import json
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, TypeGuard, Union
 
 if TYPE_CHECKING:
     from ..auth.tenant_context import TenantContext
@@ -40,6 +41,7 @@ from ..common.change_history import (
     CHANGE_ENTRY_FIELDS_NOTE,
     read_change_history,
     render_change_page,
+    render_team_change_page,
     render_change_summary,
 )
 from ..alerts.update_fidelity import (
@@ -62,6 +64,7 @@ from ..common.creator_filter import (
     CREATOR_FILTER_KEY,
     CREATOR_FILTER_NOTE,
     CREATOR_QUERY_PARAMETER,
+    NAME_SEARCH_NARROWING,
     creator_checked_filters,
     no_rule_by_creator,
 )
@@ -77,6 +80,8 @@ from ..common.error_handling import (
     raise_unknown_action_error,
 )
 from ..common.formatting import format_page_count_heading
+from ..common.money import is_finite_number
+from ..common.one_line import one_line
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..common.sample_coverage import platform_total
 from ..common.validation import (
@@ -97,6 +102,38 @@ from .unified_tool_base import ToolBase
 # so those are deliberately NOT required here — only the fields a caller must
 # supply to define a guardrail are validated at the boundary.
 _CREATE_REQUIRED_FIELDS = ("name", "metricType", "hardLimit", "windowType", "action")
+
+# CostControlResource (hypercurrent release/v2.29.0) documents the tool metrics, the
+# JOB_TYPE and TOOL dimensions and warnOnlyUntil; the server validates every one of them.
+TOOL_METRICS_NOTE = (
+    "TOOL_CALL_COUNT and TOOL_COST count tool events (POST /v2/tool/events) and no AI call: "
+    "TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars, so hardLimit and "
+    "warnThreshold are dollars for TOOL_COST and whole counts for TOOL_CALL_COUNT. Every other "
+    "metric counts AI calls and no tool event. A tool metric counts from the rule's creation, or "
+    "from its last edit that changed its filters or window, not from the start of the window. A "
+    "rule cannot switch to or from a tool metric. The tool metrics are accepted only for "
+    "organizations where guardrails on tool calls are switched on; otherwise saving answers 422."
+)
+
+JOB_TYPE_AND_TOOL_FILTERS_NOTE = (
+    "JOB_TYPE matches the call's agenticJobType; a new JOB_TYPE filter is accepted only for "
+    "organizations where the job type scope is switched on, and otherwise saving answers 422. "
+    "TOOL matches a tool event's toolId. A rule on a tool metric (TOOL_CALL_COUNT, TOOL_COST) "
+    "filters only on TOOL, AGENT and PRODUCT, and TOOL is accepted only on such a rule."
+)
+
+# CostControlService.WARN_ONLY_UNTIL_MAX (hypercurrent release/v2.29.0); a later instant answers 400.
+WARN_ONLY_UNTIL_MAX_DAYS = 90
+
+WARN_ONLY_UNTIL_NOTE = (
+    "The instant (ISO 8601, UTC) a WARN_ONLY rule switches back to BLOCK by itself; null when it "
+    "has no end date, and sending null clears it. Blocking resumes within about two and a half "
+    "minutes after it. Accepted on update only, when the rule's action after the update is "
+    "WARN_ONLY, the instant is in the future and at most "
+    f"{WARN_ONLY_UNTIL_MAX_DAYS} days away, and the rule is a shape that may block. Changing "
+    "the action to anything else clears it, and the switch back is recorded in the change "
+    "history as a system change. On create, only null or an omitted field is accepted."
+)
 
 NOTIFICATION_EMAILS_MAX = 10
 
@@ -227,6 +264,30 @@ _ENFORCEMENT_EVENT_FILTER_MAP: Dict[str, str] = {
 # set for that read alone.
 _HISTORY_ONLY_FILTER_MAP: Dict[str, str] = {"bucket": "bucket", "zone": "zone"}
 _AFFECTED_ONLY_FILTER_MAP: Dict[str, str] = {"affected_search": "affectedSearch"}
+
+# Each key names whose events the summary counts, so at most one is sent, and
+# check_limits reads the same ones.
+_SUMMARY_SUBJECT_FILTER_MAP: Dict[str, str] = {"subscriber": "subscriber", "department_id": "departmentId"}
+SUMMARY_SUBJECT_ARGUMENTS = tuple(_SUMMARY_SUBJECT_FILTER_MAP)
+
+# EnforcementEventController.summary (hypercurrent release/v2.29.0) answers 422 when a
+# subject comes with any of these that is not blank.
+_FILTERS_A_SUMMARY_SUBJECT_EXCLUDES = ("query", "group_by", "group_value", "transaction_id")
+_SUMMARY_SUBJECT_EXCLUDED_TEXT = (
+    f"{', '.join(_FILTERS_A_SUMMARY_SUBJECT_EXCLUDES[:-1])} or {_FILTERS_A_SUMMARY_SUBJECT_EXCLUDES[-1]}"
+)
+
+ENFORCEMENT_SUMMARY_SUBJECT_NOTE = (
+    "get_enforcement_events_summary also takes subscriber (an email or a subscriber id) or "
+    "department_id (a raw numeric department id), not both, to count one person's or one "
+    "department's events rule by rule over every enabled rule that reaches them; neither "
+    f"combines with {_SUMMARY_SUBJECT_EXCLUDED_TEXT}. A person's count covers "
+    "every address and subscriber id of theirs, the team-wide caps and the caps of every "
+    "department they were in during the window. A department's count covers its own rules "
+    "and today's members' events on per-person rules and personal limits, each from their "
+    "membership start. distinctAffected is null then. The platform opens it to "
+    "administrators and Read Only users only, when check limits is switched on for the team."
+)
 
 ENFORCEMENT_GROUP_PAIR_NOTE = (
     "group_by and group_value travel together: group_value is the exact "
@@ -377,10 +438,17 @@ CONTROL_CHANGES_EXPORT_NOTE = (
     "in one file. Page through list_control_changes instead."
 )
 
+CONTROL_CHANGES_HISTORY_START_NOTE = (
+    "list_control_changes ends with when the team's earliest recorded change of the listed "
+    "item types was saved (historyStartsAt), whatever the window and the page, or says the "
+    "team has none, so an empty window can be told from a team with no recorded history."
+)
+
 CHANGE_HISTORY_NOTES = (
     CHANGE_ENTRY_FIELDS_NOTE,
     CHANGE_AUTHOR_NOTE,
     CONTROL_CHANGES_WINDOW_NOTE,
+    CONTROL_CHANGES_HISTORY_START_NOTE,
     LINKED_ALERT_CHANGES_NOTE,
     COST_CONTROLS_GATE_NOTE,
     CONTROL_CHANGES_EXPORT_NOTE,
@@ -497,14 +565,13 @@ DEPARTMENT_BUDGETS_FEATURE_NOTE = (
     "it is a tenant-configuration state, not a permissions problem with your key."
 )
 
-# The platform admits DEPARTMENT on an alert only in the two budget shapes
+# The platform admits DEPARTMENT on an alert only in the DEPARTMENT_ALERT_FORMS that
 # DepartmentAlertGate accepts (BACK-5706), so an agent that discovers the dimension
 # here must not carry a wider use over to manage_alerts.
 DEPARTMENT_DIMENSION_SCOPE_NOTE = (
     f"manage_alerts takes DEPARTMENT only on {DEPARTMENT_ALERT_BUDGET_SHAPE}, for a "
     f"company with {DEPARTMENT_ALERT_SWITCHES}: {DEPARTMENT_ALERT_FORMS}. The platform refuses "
-    "DEPARTMENT on any other alert, so combining it with other filters or another "
-    "grouping is cost-control-only."
+    "DEPARTMENT on any other alert, so combining it with other filters is cost-control-only."
 )
 
 # DEPARTMENT ids are raw numbers, not the hashids used for most Revenium
@@ -545,20 +612,71 @@ FILTER_VALUES_NOTE = (
     "PROVIDER is the only dimension the platform lists."
 )
 
+CHECK_LIMITS_ACTION = "check_limits"
+
+BLOCKED_NOW_OFFSET_ARGUMENT = "blocked_now_offset"
+
+CHECK_LIMITS_NOTE = (
+    "check_limits says whether one person (subscriber: an email or a subscriber id) or one "
+    "department (department_id) is blocked now and by which rules, in enforcement order, from "
+    "the read the Check limits page makes; send exactly one. The answer is the platform's, "
+    "unchanged, under a short header: name verdict.blockingRules in the order given and never "
+    "re-order them. It is read-only: clearOptions list what the page offers, not anything this "
+    "tool does. The platform decides who may be checked: a Member is answered about themselves "
+    "and a Department Admin only inside their departments; a refusal is an error, not a clear "
+    "answer. If it answers Feature not available, check limits is off for this team. A team "
+    "with cost controls switched off is answered, not refused: nothing can block there. Stack "
+    "rows in section SWITCHED_OFF (status OFF) are rules switched off, so not checked, and rows "
+    "in section ALERTS (status FIRING or QUIET) notify and never block; neither is a block. "
+    "enforcedBy COWORK_GATE means the Claude Cowork gate blocks that rule's calls. A department's "
+    "blockedNow lists up to limit people from offset; when nextOffset is a number, send it as "
+    "blocked_now_offset to read the next ones."
+)
+
+CHECK_LIMITS_ALTERNATIVE = "To ask who is blocked and by what, call check_limits"
+
+SUBJECT_ARGUMENTS_ALTERNATIVE = (
+    f"{CHECK_LIMITS_ALTERNATIVE}; to count one person's or one department's enforcement "
+    "events, call get_enforcement_events_summary"
+)
+
+# The verdict states in which verdict.blockingRules names the rules, per the coverage contract.
+_BLOCKING_VERDICT_STATES = ("BLOCKED", "BLOCKED_FOR_SOME_CALLS")
+
+# The coverage read's error texts, per the coverage contract: the feature gate's 403 and the
+# 404 for a department that is not one of the team's. Any other 404 (a platform that does not
+# serve the read yet) names no department.
+_FEATURE_OFF_MESSAGE = "feature not available"
+
+# The engine's block response names at most this many rules (coverage contract, section 5).
+_BLOCKING_RULES_LISTED_AT_MOST = 10
+
+_NOT_IN_DIRECTORY_NOTE = "NOT_IN_DIRECTORY"
+_KEY_NOT_INDEXED_NOTE = "KEY_NOT_INDEXED"
+_KEY_NOT_INDEXED_LINE = (
+    "One of the team's API keys may not be known to enforcement yet: calls made with it are not "
+    "checked, so this answer covers calls with the other keys only."
+)
+_DEPARTMENT_NOT_FOUND_MESSAGE = "department not found"
+
+# Department.name is a 256-character column upstream; rule names and queries get the same bound.
+_HEADER_TEXT_MAX_LENGTH = 256
+
+_DEPARTMENT_MODE = "DEPARTMENT"
+_PERSON_MODE = "PERSON"
+
+
+def _subject_mode(subject: Dict[str, Any]) -> str:
+    return _DEPARTMENT_MODE if subject.get("department") is not None else _PERSON_MODE
+
 FILTER_VALUES_NOT_OFFERED_NOTE = (
     "This platform does not offer the list of accepted filter values yet. "
     "create and update still refuse an unknown PROVIDER value with their own 400."
 )
 
 
-def _coerce_parent_department_id(raw: Any) -> int:
-    """Return ``raw`` as the whole number the preview endpoint expects.
-
-    Accepts an int or a numeric string because both reach the tool: the
-    department listing hands out ids as strings while a caller reading the raw
-    API sees JSON numbers. Anything else is rejected here rather than sent, so
-    the caller learns the id is wrong instead of reading an upstream 400.
-    """
+def _non_negative_whole_number(raw: Any) -> Optional[int]:
+    """``raw`` as a whole number of 0 or more, from an int or a digit string; None otherwise."""
     if isinstance(raw, bool):
         # bool is an int subclass; a boolean is never an id.
         candidate: Optional[int] = None
@@ -575,12 +693,23 @@ def _coerce_parent_department_id(raw: Any) -> int:
         candidate = int(raw.strip())
     else:
         candidate = None
+    return candidate if candidate is not None and candidate >= 0 else None
 
-    if candidate is None or candidate < 0:
+
+def _coerce_department_id(raw: Any, field: str = "parent_department_id") -> int:
+    """Return ``raw`` as the whole number a department endpoint expects.
+
+    Accepts an int or a numeric string because both reach the tool: the
+    department listing hands out ids as strings while a caller reading the raw
+    API sees JSON numbers. Anything else is rejected here rather than sent, so
+    the caller learns the id is wrong instead of reading an upstream 400.
+    """
+    candidate = _non_negative_whole_number(raw)
+    if candidate is None:
         raise ToolError(
-            message=f"parent_department_id must be a numeric department id, got {raw!r}",
+            message=f"{field} must be a numeric department id, got {raw!r}",
             error_code=ErrorCodes.INVALID_PARAMETER,
-            field="parent_department_id",
+            field=field,
             value=raw,
             suggestions=[
                 DEPARTMENT_ID_SOURCE_NOTE,
@@ -588,6 +717,75 @@ def _coerce_parent_department_id(raw: Any) -> int:
             ],
         )
     return candidate
+
+
+def _with_checked_summary_subject(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """``arguments`` with the summary's person or department in the form the platform takes.
+
+    Refused here, before the request, wherever the platform answers 422
+    (``ENFORCEMENT_SUMMARY_SUBJECT_NOTE``).
+    """
+    subjects = [name for name in SUMMARY_SUBJECT_ARGUMENTS if arguments.get(name) is not None]
+    if not subjects:
+        return arguments
+    if len(subjects) > 1:
+        _refuse_summary_subject("Send subscriber or department_id, not both", "subscriber")
+    subject = subjects[0]
+    narrowing = [name for name in _FILTERS_A_SUMMARY_SUBJECT_EXCLUDES if not is_blank(arguments.get(name))]
+    if narrowing:
+        _refuse_summary_subject(
+            f"{subject} counts one subject's events rule by rule, so it cannot be combined "
+            f"with {', '.join(narrowing)}",
+            subject,
+        )
+    return {**arguments, subject: _SUMMARY_SUBJECT_FORMS[subject](arguments)}
+
+
+def _summary_subscriber(arguments: Dict[str, Any]) -> str:
+    subscriber = _text_argument(arguments, "subscriber")
+    if not subscriber:
+        _refuse_summary_subject("subscriber is blank: send an email or a subscriber id", "subscriber")
+    return subscriber
+
+
+def _summary_department_id(arguments: Dict[str, Any]) -> Any:
+    return _coerce_department_id(arguments["department_id"], field="department_id")
+
+
+_SUMMARY_SUBJECT_FORMS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
+    "subscriber": _summary_subscriber,
+    "department_id": _summary_department_id,
+}
+
+
+def _refuse_summary_subject(message: str, field: str) -> NoReturn:
+    raise ToolError(
+        message=f"get_enforcement_events_summary: {message}",
+        error_code=ErrorCodes.INVALID_PARAMETER,
+        field=field,
+        suggestions=[
+            "get_enforcement_events_summary(subscriber='tom@acme.com') for one person",
+            "get_enforcement_events_summary(department_id=173) for one department",
+        ],
+    )
+
+
+def _unapplied_summary_subject_notes(arguments: Dict[str, Any], result: Any) -> List[str]:
+    """Say so when the summary answered the team's counts to a request for one subject's.
+
+    A subject's counts always carry distinctAffected null (EnforcementSubjectEventService,
+    hypercurrent release/v2.29.0). An earlier release drops subscriber and departmentId as
+    unknown query parameters and answers the team's counts, which carry a number there.
+    """
+    subject = next((name for name in SUMMARY_SUBJECT_ARGUMENTS if arguments.get(name) is not None), None)
+    if subject is None or not isinstance(result, dict) or not is_finite_number(result.get("distinctAffected")):
+        return []
+    return [
+        f"**Note:** the platform did not apply {subject}={arguments[subject]!r}: it answered the "
+        "team's counts, which carry distinctAffected, and a person's or a department's never do. "
+        "These counts are not one person's or one department's. The platform release this "
+        "server reaches most likely predates that filter."
+    ]
 
 
 _BLOCK_ACTION = "BLOCK"
@@ -678,6 +876,329 @@ def _unreadable_control_refusal(control_id: str) -> ToolError:
             "greater than 0",
         ],
     )
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _readable_rule_names(rules: Any) -> Tuple[List[str], int]:
+    """The ``ruleName`` of every entry, in the order received, and how many entries had none."""
+    entries = rules if isinstance(rules, list) else []
+    names = [
+        _header_text(entry["ruleName"])
+        for entry in entries
+        if isinstance(entry, dict) and isinstance(entry.get("ruleName"), str) and _header_text(entry["ruleName"])
+    ]
+    return names, len(entries) - len(names)
+
+
+def _header_text(value: Any) -> str:
+    return one_line(value, _HEADER_TEXT_MAX_LENGTH)
+
+
+_VERDICT_STATE_WORDS = {
+    "BLOCKED": "blocked now",
+    "BLOCKED_FOR_SOME_CALLS": "blocked for some calls",
+    "WARNED": "warning crossed",
+    "NOTHING_CAN_BLOCK": "nothing can block this team right now",
+    "ONLY_ALERTS_CAN_ACT": "nothing can block this traffic",
+}
+_NOTHING_CAN_BLOCK_STATE = "NOTHING_CAN_BLOCK"
+_NOTHING_CAN_BLOCK_REASON_WORDS = {
+    "COST_CONTROLS_OFF": "cost controls are switched off",
+    "RULES_NOT_COMPILED": "rules are not compiled",
+    "COMPILED_RULES_EXPIRED": "the compiled rules expired",
+    "KEY_NOT_INDEXED": "this team has an API key that is not yet known to enforcement",
+    "EVALUATION_FAILED": "the compiled rules could not be read, so evaluation fails open",
+}
+_NOTHING_BLOCKING_STATES = ("CLEAR", "NEAR_LIMIT")
+_PARTIAL_STATE = "PARTIAL"
+_NOT_COVERED_STATE = "NOT_COVERED"
+_WARNED_STATE = "WARNED"
+
+
+def _is_count(value: Any) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _thousands(count: Any) -> str:
+    return f"{count:,}" if _is_count(count) else str(count)
+
+
+def _rules_count(count: int, noun: str = "rule") -> str:
+    return f"1 {noun}" if count == 1 else f"{_thousands(count)} {noun}s"
+
+
+def _nothing_blocking_words(mode: Any) -> str:
+    return "no department-level rule is blocking" if mode == _DEPARTMENT_MODE else "nothing is blocking"
+
+
+def _nothing_can_block_words(reasons: Any) -> str:
+    said = [_header_text(_NOTHING_CAN_BLOCK_REASON_WORDS.get(str(reason), reason)) for reason in _as_list(reasons)]
+    because = "; ".join(reason for reason in said if reason)
+    return f"{_VERDICT_STATE_WORDS[_NOTHING_CAN_BLOCK_STATE]}, {because}" if because else _VERDICT_STATE_WORDS[_NOTHING_CAN_BLOCK_STATE]
+
+
+def _verdict_state_words(state: Any, mode: Any, verdict: Dict[str, Any]) -> str:
+    if state == _NOTHING_CAN_BLOCK_STATE:
+        return _nothing_can_block_words(verdict.get("nothingCanBlockReasons"))
+    if state in _NOTHING_BLOCKING_STATES:
+        return _nothing_blocking_words(mode)
+    if state == _NOT_COVERED_STATE:
+        return f"no enforced rule applies to this {'department' if mode == _DEPARTMENT_MODE else 'person'}"
+    return _VERDICT_STATE_WORDS.get(str(state), str(state))
+
+
+def _hidden_rules_words(unread: Any) -> str:
+    if not _is_count(unread) or unread < 1:
+        return "some rules could not be read or are hidden from you"
+    if unread == 1:
+        return "1 rule could not be read or is hidden from you"
+    return f"{_thousands(unread)} rules could not be read or are hidden from you"
+
+
+def _utc_time_of_day(instant: Any) -> str:
+    """``HH:MM:SS UTC`` as the page shows it; text that is not an instant is passed through."""
+    try:
+        parsed = datetime.fromisoformat(str(instant).replace("Z", "+00:00"))
+    except ValueError:
+        return str(instant)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%H:%M:%S UTC")
+
+
+def _check_limits_verdict_line(subject: str, mode: Any, verdict: Any, in_directory: bool = True) -> str:
+    """The verdict sentence; it never reads as clear while any rule could not be read, nor for an
+    address the directory does not know."""
+    prefix = f"Check limits for {_header_text(subject)} ({_header_text(mode).lower()})"
+    if not isinstance(verdict, dict):
+        return f"{prefix}: the verdict could not be read; this is not a clear answer."
+    state = verdict.get("state")
+    state_words = _verdict_state_words(state, mode, verdict)
+    as_of = f" Figures as of {_utc_time_of_day(verdict['asOf'])}." if verdict.get("asOf") else ""
+    names, unreadable = _readable_rule_names(verdict.get("blockingRules"))
+    if names:
+        listed = "; ".join(f"{position}. {name}" for position, name in enumerate(names, 1))
+        line = f"{prefix}: {state_words}. Blocking rules in enforcement order: {listed}.{as_of}"
+        if not unreadable:
+            return line
+        return f"{line} ({_rules_count(unreadable, 'blocking rule')} could not be read.)"
+    if state in _BLOCKING_VERDICT_STATES or unreadable:
+        return f"{prefix}: {state_words}, but the blocking rules could not be read."
+    unread = verdict.get("unreadRuleCount")
+    every_rule_read = _is_count(unread) and unread == 0
+    if state == _PARTIAL_STATE or (state in _NOTHING_BLOCKING_STATES and not every_rule_read):
+        partial = f"no rule shown here is blocking, but {_hidden_rules_words(unread)}"
+        return f"{prefix}: {partial}; this is not a clear answer.{as_of}"
+    if not _is_count(unread):
+        return f"{prefix}: {state_words}. Whether any rule went unread is not known; this is not a clear answer."
+    if unread > 0:
+        return f"{prefix}: {state_words}. {_rules_count(unread)} could not be read; this is not a clear answer.{as_of}"
+    if not in_directory and state != _NOTHING_CAN_BLOCK_STATE:
+        return (
+            f"{prefix}: not in the directory, so no department rule applies; check the address is "
+            f"spelled right. This address alone: {state_words}; this is not a clear answer about a "
+            f"person.{as_of}"
+        )
+    if state == _WARNED_STATE:
+        return f"{prefix}: {state_words}. {_nothing_blocking_words(mode).capitalize()}.{as_of}"
+    return f"{prefix}: {state_words}.{as_of}"
+
+
+_BLOCKED_NOW_NOT_COMPUTED_LINE = "People blocked right now: not computed."
+
+_BLOCKED_NOW_LINES = {
+    "COMPUTED": "People blocked right now: {count} of {members}.",
+    "PARTIAL": "People blocked right now: at least {count} of {members}.",
+    "NOT_COMPUTED": _BLOCKED_NOW_NOT_COMPUTED_LINE,
+}
+
+# Every field path _check_limits_header reads, pinned against the generated model by the
+# contract tests.
+CHECK_LIMITS_HEADER_FIELDS = (
+    ("subject", "query"),
+    ("subject", "department", "id"),
+    ("subject", "department", "name"),
+    ("subject", "department", "memberCount"),
+    ("subject", "notes"),
+    ("verdict", "state"),
+    ("verdict", "nothingCanBlockReasons"),
+    ("verdict", "asOf"),
+    ("verdict", "unreadRuleCount"),
+    ("verdict", "blockingRules", "ruleName"),
+    ("blockedNow", "status"),
+    ("blockedNow", "count"),
+    ("blockedNow", "first"),
+    ("blockedNow", "offset"),
+    ("blockedNow", "nextOffset"),
+    ("stack", "section"),
+    ("stack", "status"),
+)
+
+
+_BLOCKING_NOW_SECTION = "BLOCKING_NOW"
+_SWITCHED_OFF_SECTION = "SWITCHED_OFF"
+_ALERTS_SECTION = "ALERTS"
+_FIRING_STATUS = "FIRING"
+_QUIET_STATUS = "QUIET"
+
+
+def _stack_rows_in(result: Dict[str, Any], section: str) -> List[Dict[str, Any]]:
+    rows = (_as_dict(row) for row in _as_list(result.get("stack")))
+    return [row for row in rows if row.get("section") == section]
+
+
+def _switched_off_line(result: Dict[str, Any]) -> Optional[str]:
+    switched_off = len(_stack_rows_in(result, _SWITCHED_OFF_SECTION))
+    if switched_off == 0:
+        return None
+    if switched_off == 1:
+        return "1 rule is switched off, so it is not checked."
+    return f"{_thousands(switched_off)} rules are switched off, so they are not checked."
+
+
+def _alerts_line(result: Dict[str, Any], mode: Any) -> Optional[str]:
+    statuses = [row.get("status") for row in _stack_rows_in(result, _ALERTS_SECTION)]
+    if not statuses:
+        return None
+    subject = "department" if mode == _DEPARTMENT_MODE else "person"
+    firing = statuses.count(_FIRING_STATUS)
+    quiet = statuses.count(_QUIET_STATUS)
+    return (
+        f"Alerts on this {subject} notify and never block: {_thousands(firing)} firing, "
+        f"{_thousands(quiet)} quiet."
+    )
+
+
+def _blocked_now_page_line(blocked_now: Dict[str, Any], department: Dict[str, Any]) -> Optional[str]:
+    """Say which blocked people ``first`` holds when they are one page of several."""
+    offset = blocked_now.get("offset")
+    next_offset = blocked_now.get("nextOffset")
+    start = offset if _is_count(offset) else 0
+    if start == 0 and not _is_count(next_offset):
+        return None
+    listed = f"Listed here: blocked people {start + 1} to {start + len(_as_list(blocked_now.get('first')))}"
+    if not _is_count(next_offset):
+        return f"{listed}, the last of them."
+    call = f"check_limits(department_id={department.get('id')}, {BLOCKED_NOW_OFFSET_ARGUMENT}={next_offset})"
+    return f"{listed}. More are blocked: {call} lists the next ones."
+
+
+def _blocked_members_line(result: Dict[str, Any], department: Dict[str, Any]) -> str:
+    blocked_now = _as_dict(result.get("blockedNow"))
+    line = _BLOCKED_NOW_LINES.get(str(blocked_now.get("status")), _BLOCKED_NOW_NOT_COMPUTED_LINE)
+    return line.format(
+        count=_thousands(blocked_now.get("count")), members=_thousands(department.get("memberCount"))
+    )
+
+
+def _blocking_rows_not_listed_line(result: Dict[str, Any]) -> Optional[str]:
+    """Say how many rules blocking now the capped ``verdict.blockingRules`` left out."""
+    listed = len(_as_list(_as_dict(result.get("verdict")).get("blockingRules")))
+    if listed < _BLOCKING_RULES_LISTED_AT_MOST:
+        return None
+    blocking_rows = sum(
+        1 for row in _as_list(result.get("stack")) if _as_dict(row).get("section") == _BLOCKING_NOW_SECTION
+    )
+    more = blocking_rows - listed
+    if more < 1:
+        return None
+    rows = "1 more row is" if more == 1 else f"{_thousands(more)} more rows are"
+    return (
+        f"The platform lists at most {_BLOCKING_RULES_LISTED_AT_MOST} blocking rules: {rows} "
+        "blocking now in the stack."
+    )
+
+
+def _blocked_now_offset(arguments: Dict[str, Any], department_id: Optional[int]) -> Optional[int]:
+    raw = arguments.get(BLOCKED_NOW_OFFSET_ARGUMENT)
+    if is_blank(raw):
+        return None
+    if department_id is None:
+        raise ToolError(
+            message=f"{BLOCKED_NOW_OFFSET_ARGUMENT} pages a department's blocked people; send it with department_id",
+            error_code=ErrorCodes.INVALID_PARAMETER,
+            field=BLOCKED_NOW_OFFSET_ARGUMENT,
+            value=raw,
+            suggestions=["check_limits(department_id=173, blocked_now_offset=25)"],
+        )
+    offset = _non_negative_whole_number(raw)
+    if offset is None:
+        raise ToolError(
+            message=f"{BLOCKED_NOW_OFFSET_ARGUMENT} must be a whole number of people, 0 or more, got {raw!r}",
+            error_code=ErrorCodes.INVALID_PARAMETER,
+            field=BLOCKED_NOW_OFFSET_ARGUMENT,
+            value=raw,
+            suggestions=["Send blockedNow.nextOffset from the previous answer."],
+        )
+    return offset
+
+
+def _not_in_directory_line(query: Any) -> str:
+    return (
+        f"{_header_text(query)} is not in the directory, so no department rule applies to it; "
+        "check the address is spelled right."
+    )
+
+
+def _requested_subject(arguments: Dict[str, Any]) -> Tuple[str, str]:
+    """What the caller asked about, as the header names it, and the key the answer must match."""
+    subscriber = _text_argument(arguments, "subscriber")
+    if subscriber:
+        return subscriber, subscriber.casefold()
+    department_id = str(_coerce_department_id(arguments.get("department_id"), field="department_id"))
+    return f"department {department_id}", department_id
+
+
+def _answered_subject_key(mode: Any, subject: Dict[str, Any], department: Dict[str, Any]) -> str:
+    if mode == _DEPARTMENT_MODE:
+        return str(department.get("id"))
+    return str(subject.get("query")).strip().casefold()
+
+
+def _check_limits_header(result: Any, arguments: Dict[str, Any]) -> str:
+    """Name the blocking rules in the order the platform gave, with no blank line inside.
+
+    Only names and counts are read; the verdict, its order and every other field reach the
+    caller as the platform sent them, so the header can never re-rank what the page shows.
+    """
+    payload = _as_dict(result)
+    subject = _as_dict(payload.get("subject"))
+    mode = _subject_mode(subject)
+    department = _as_dict(subject.get("department"))
+    query = subject.get("query")
+    label = str(department.get("name") or query if mode == _DEPARTMENT_MODE else query)
+    verdict = payload.get("verdict")
+    notes = _as_list(subject.get("notes"))
+    in_directory = _NOT_IN_DIRECTORY_NOTE not in notes
+    lines = [_check_limits_verdict_line(label, mode, verdict, in_directory)]
+    if not in_directory and _as_dict(verdict).get("state") in _BLOCKING_VERDICT_STATES:
+        lines.append(_not_in_directory_line(query))
+    if _KEY_NOT_INDEXED_NOTE in notes:
+        lines.append(_KEY_NOT_INDEXED_LINE)
+    for extra in (
+        _blocking_rows_not_listed_line(payload),
+        _switched_off_line(payload),
+        _alerts_line(payload, mode),
+    ):
+        if extra:
+            lines.append(extra)
+    if mode == _DEPARTMENT_MODE:
+        lines.append(_blocked_members_line(payload, department))
+        page_line = _blocked_now_page_line(_as_dict(payload.get("blockedNow")), department)
+        if page_line:
+            lines.append(page_line)
+    requested, requested_key = _requested_subject(arguments)
+    if _answered_subject_key(mode, subject, department) != requested_key:
+        lines.append(f"Answered for {_header_text(label)}, not for the requested {_header_text(requested)}.")
+    lines.append("Read-only: this action changes nothing.")
+    return "\n".join(lines)
 
 
 def _rule_names_by_id(result: Any) -> Dict[str, Any]:
@@ -914,6 +1435,24 @@ def _summarize_advisory_rows(result: Any, requested: bool) -> Optional[str]:
     return "\n".join([header] + lines)
 
 
+_PERSONAL_LIMIT_STILL_LEFT_OUT = "PERSONAL_LIMIT_STILL_LEFT_OUT"
+
+
+def _raise_if_personal_limit_still_left_out(error: ReveniumAPIError) -> None:
+    """A personal limit cannot stop blocking while another rule leaves its person out."""
+    if error.status_code != 422 or error.platform_code != _PERSONAL_LIMIT_STILL_LEFT_OUT:
+        return
+    raise ToolError(
+        message=error.platform_message,
+        error_code=ErrorCodes.INVALID_PARAMETER,
+        suggestions=[
+            "Another enabled cost control of the team leaves this person out with a SUBSCRIBER "
+            "IS_NOT filter, so this personal limit is what still caps them. Remove that exclusion "
+            "first, or keep this limit blocking.",
+        ],
+    ) from error
+
+
 def _cost_control_list_filters(arguments: Dict[str, Any]) -> Dict[str, Any]:
     """The query parameters the cost-control list sends for the caller's filters."""
     if arguments.get("query") is not None:
@@ -954,7 +1493,7 @@ class CostControlsManager:
             "page": page,
         }
         if not controls and platform_total(page_info) in (0, None):
-            note = no_rule_by_creator(filters, "cost control")
+            note = no_rule_by_creator(filters, "cost control", narrowing=NAME_SEARCH_NARROWING)
             if note:
                 result["note"] = note
         return result
@@ -1105,6 +1644,7 @@ class CostControlsManager:
             # 403/404 mean the id does not resolve to an accessible control.
             # 400 is deliberately NOT folded on PATCH: it can describe a body
             # validation problem, which must reach the caller as the API error.
+            _raise_if_personal_limit_still_left_out(e)
             if e.status_code in (403, 404):
                 self._raise_control_not_found(control_id)
             raise
@@ -1122,6 +1662,7 @@ class CostControlsManager:
         try:
             return await self.client.delete_cost_control(control_id, change_reason=change_reason)
         except ReveniumAPIError as e:
+            _raise_if_personal_limit_still_left_out(e)
             if delete_refusal_is_id_or_change_reason(e, change_reason):
                 raise id_or_change_reason_refused(
                     "cost control", "control_id", control_id, list_call="list(action='list')"
@@ -1224,7 +1765,7 @@ class CostControlsManager:
             f"Changes to the team's budgets and alerts from {window['since']} "
             f"until {window['until']}"
         )
-        return render_change_page(title, response, page)
+        return render_team_change_page(title, response, page)
 
     async def get_enforcement_events_summary(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Count the matching enforcement events by outcome, over one window.
@@ -1233,7 +1774,9 @@ class CostControlsManager:
         ``level``/``mode`` are accepted but not applied to the counts upstream
         (``ENFORCEMENT_LEVEL_MODE_NOTE``). The response is returned unmodified.
         """
-        filters = _build_enforcement_event_filters(arguments)
+        filters = _build_enforcement_event_filters(
+            _with_checked_summary_subject(arguments), extra=_SUMMARY_SUBJECT_FILTER_MAP
+        )
         return await self.client.get_enforcement_events_summary(**filters)
 
     async def get_enforcement_events_history(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -1354,6 +1897,74 @@ class CostControlsManager:
             rule_id=rule_id, include_advisory=include_advisory
         )
 
+    async def check_limits(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Read who is blocked and by which rules (``CHECK_LIMITS_NOTE``), unchanged.
+
+        The caller's own credential makes the request, so the platform's gate decides
+        who may be checked; this method adds no gate of its own and never softens the
+        platform's refusal into an answer.
+        """
+        subscriber = _text_argument(arguments, "subscriber")
+        raw_department_id = arguments.get("department_id")
+        if bool(subscriber) == (not is_blank(raw_department_id)):
+            raise ToolError(
+                message="check_limits needs exactly one of subscriber and department_id",
+                error_code=ErrorCodes.INVALID_PARAMETER,
+                field="subscriber",
+                suggestions=[
+                    "check_limits(subscriber='tomas@acme.com') for one person",
+                    "check_limits(department_id=173) for one department",
+                ],
+            )
+        department_id = (
+            None if subscriber else _coerce_department_id(raw_department_id, field="department_id")
+        )
+        blocked_now_offset = _blocked_now_offset(arguments, department_id)
+        try:
+            result = await self.client.get_enforcement_coverage(
+                subscriber=subscriber or None, department_id=department_id, blocked_now_offset=blocked_now_offset
+            )
+        except ReveniumAPIError as e:
+            platform_message = e.platform_message
+            if e.status_code == 403 and _FEATURE_OFF_MESSAGE in platform_message.lower():
+                raise ToolError(
+                    message="Check limits is off for this team",
+                    error_code=ErrorCodes.API_AUTHORIZATION,
+                    suggestions=[
+                        "This is the team's configuration, not a permission problem with the "
+                        "caller; nothing about the subject was read.",
+                        platform_message,
+                    ],
+                ) from e
+            if e.status_code == 403:
+                raise ToolError(
+                    message=platform_message,
+                    error_code=ErrorCodes.API_AUTHORIZATION,
+                    suggestions=[
+                        "The platform refused this check for the signed-in caller; nothing "
+                        "about the subject was read.",
+                    ],
+                ) from e
+            if (
+                e.status_code == 404
+                and department_id is not None
+                and _DEPARTMENT_NOT_FOUND_MESSAGE in platform_message.lower()
+            ):
+                raise ToolError(
+                    message=f"No department {department_id} on this team",
+                    error_code=ErrorCodes.RESOURCE_NOT_FOUND,
+                    field="department_id",
+                    value=department_id,
+                    suggestions=[DEPARTMENT_ID_SOURCE_NOTE],
+                ) from e
+            raise
+        if not result:
+            raise ToolError(
+                message="Check limits returned no answer, so nothing can be said about blocks. Try again.",
+                error_code=ErrorCodes.API_ERROR,
+            )
+        return result
+
     async def list_filter_values(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """List the values a cost-control filter accepts (``FILTER_VALUES_NOTE``)."""
         dimension = str(arguments.get("dimension") or FILTER_VALUES_DIMENSION).strip().upper()
@@ -1410,7 +2021,7 @@ class CostControlsManager:
                     "valid_format": DEPARTMENT_ID_SOURCE_NOTE,
                 },
             )
-        parent_department_id = _coerce_parent_department_id(raw_parent_id)
+        parent_department_id = _coerce_department_id(raw_parent_id)
 
         # Typed as Any on purpose: the client's return annotation promises a dict,
         # but that promise is a cast over an untyped JSON body, so the shape check
@@ -1479,12 +2090,12 @@ class CostControlsManager:
 class CostControlsManagement(ToolBase):
     """Consolidated AI cost-controls management MCP tool.
 
-    Exposes the Revenium AI Cost Controls API with 19 actions:
+    Exposes the Revenium AI Cost Controls API with 20 actions:
     - 5 CRUD: list, get, create, update, delete
-    - 6 enforcement visibility: list_enforcement_events,
+    - 7 enforcement visibility: list_enforcement_events,
       get_enforcement_events_summary, get_enforcement_events_history,
       get_enforcement_events_affected, get_enforcement_rules,
-      get_enforcement_rule_roster
+      get_enforcement_rule_roster, check_limits
     - 3 change history: list_changes, get_changes_summary,
       list_control_changes
     - 1 department scoping: preview_department_group
@@ -1504,10 +2115,13 @@ class CostControlsManagement(ToolBase):
         "organization-wide, capping every attributed department, so the preview "
         "can understate the rule's real fan-out. "
         "Enforcement events can be narrowed by window, tier, mode, group, "
-        "transaction and free text, counted with get_enforcement_events_summary, "
+        "transaction and free text, counted with get_enforcement_events_summary "
+        "(also for one person or one department), "
         "bucketed over time with get_enforcement_events_history and reduced to who "
         "they name with get_enforcement_events_affected; get_enforcement_rule_roster "
         "pages one grouped rule's people or departments against its cap. "
+        "check_limits says whether one person or department is blocked now and by which "
+        "rules, in enforcement order, as the Check limits page does. "
         "list_filter_values lists the PROVIDER values a provider filter accepts. "
         "list_changes and get_changes_summary read who changed a budget, when and why; "
         "list_control_changes reads every budget and alert change of the team within a "
@@ -1515,7 +2129,7 @@ class CostControlsManagement(ToolBase):
         "Key actions: list, get, create, update, delete, list_enforcement_events, "
         "get_enforcement_events_summary, get_enforcement_events_history, "
         "get_enforcement_events_affected, get_enforcement_rules, "
-        "get_enforcement_rule_roster, list_changes, get_changes_summary, "
+        "get_enforcement_rule_roster, check_limits, list_changes, get_changes_summary, "
         "list_control_changes, preview_department_group, list_filter_values. "
         "Use get_capabilities for full action list."
     )
@@ -1568,7 +2182,8 @@ class CostControlsManagement(ToolBase):
                             "type": "string",
                             "description": (
                                 "The spend metric the control tracks (free string; the server "
-                                "validates the accepted set, e.g. TOTAL_COST). Required for create."
+                                "validates the accepted set, e.g. TOTAL_COST). Required for create. "
+                                + TOOL_METRICS_NOTE
                             ),
                         },
                         "warnThreshold": {
@@ -1617,6 +2232,8 @@ class CostControlsManagement(ToolBase):
                                 "independent budget per group value instead of a single pooled one. "
                                 "SUBSCRIBER caps each person; DEPARTMENT caps each department. "
                                 "Free string — the server validates the accepted set. "
+                                "JOB_TYPE and TOOL are not accepted, and a rule on a tool metric "
+                                "(TOOL_CALL_COUNT, TOOL_COST) takes no groupBy. "
                                 "Use preview_department_group to see the direct children of a parent department "
                                 "before creating a DEPARTMENT rule; note the created rule caps every "
                                 "attributed department organization-wide, not only the departments under that parent. "
@@ -1641,6 +2258,8 @@ class CostControlsManagement(ToolBase):
                                         "description": (
                                             "Spend dimension the filter matches on, e.g. DEPARTMENT for a "
                                             "department. Free string — the server validates. "
+                                            + JOB_TYPE_AND_TOOL_FILTERS_NOTE
+                                            + " "
                                             + FILTER_VALUES_NOTE
                                             + " "
                                             + DEPARTMENT_DIMENSION_SCOPE_NOTE
@@ -1688,6 +2307,11 @@ class CostControlsManagement(ToolBase):
                                 },
                             },
                         },
+                        "warnOnlyUntil": {
+                            "type": ["string", "null"],
+                            "format": "date-time",
+                            "description": WARN_ONLY_UNTIL_NOTE,
+                        },
                         "notificationChannelIds": {
                             "type": "array",
                             "description": "Optional notification channel IDs alerted when the control fires",
@@ -1726,6 +2350,32 @@ class CostControlsManagement(ToolBase):
                         "Cost-control (rule) ID. Optional on the enforcement-event "
                         "actions and on get_enforcement_rules (which narrows to that "
                         "one compiled rule); REQUIRED for get_enforcement_rule_roster."
+                    ),
+                },
+                "subscriber": {
+                    "type": "string",
+                    "description": (
+                        "check_limits and get_enforcement_events_summary only: the person to "
+                        "check or count events for, an email address or a subscriber id. Send "
+                        "it or department_id, not both. On the summary it does not combine "
+                        f"with {_SUMMARY_SUBJECT_EXCLUDED_TEXT}."
+                    ),
+                },
+                "department_id": {
+                    "type": ["string", "integer"],
+                    "description": (
+                        "check_limits and get_enforcement_events_summary only: the department "
+                        "to check or count events for, a raw numeric id. Send it or subscriber, "
+                        f"not both. On the summary it does not combine with {_SUMMARY_SUBJECT_EXCLUDED_TEXT}. "
+                        + DEPARTMENT_ID_SOURCE_NOTE
+                    ),
+                },
+                BLOCKED_NOW_OFFSET_ARGUMENT: {
+                    "type": ["string", "integer"],
+                    "description": (
+                        "check_limits with department_id only: where the list of blocked people "
+                        "starts, as blockedNow.nextOffset of the previous answer gives it. "
+                        "Defaults to 0."
                     ),
                 },
                 "include_advisory": {
@@ -1933,6 +2583,7 @@ class CostControlsManagement(ToolBase):
             "get_enforcement_events_affected",
             "get_enforcement_rules",
             "get_enforcement_rule_roster",
+            CHECK_LIMITS_ACTION,
             # Change history
             "list_changes",
             "get_changes_summary",
@@ -1991,6 +2642,8 @@ class CostControlsManagement(ToolBase):
                     "create(control_data={'name': 'Frontier models cap', 'metricType': 'TOTAL_COST', 'hardLimit': 1000, 'windowType': 'MONTHLY', 'action': 'BLOCK', 'filters': [{'dimension': 'MODEL', 'operator': 'IN', 'values': ['gpt-4', 'claude-sonnet-4-5']}]})",
                     "update(control_id='cc_123', control_data={'hardLimit': 2000})",
                     "update(control_id='cc_123', control_data={'hardLimit': 2000, 'changeReason': 'Raised for the Q4 launch'})",
+                    "update(control_id='cc_123', control_data={'action': 'WARN_ONLY', 'warnOnlyUntil': '2027-01-15T00:00:00Z'})",
+                    "create(control_data={'name': 'Search tool cap', 'metricType': 'TOOL_COST', 'hardLimit': 50, 'windowType': 'MONTHLY', 'action': 'BLOCK', 'filters': [{'dimension': 'TOOL', 'operator': 'IS', 'value': 'web-search'}]})",
                     "delete(control_id='cc_123')",
                     "delete(control_id='cc_123', change_reason='Replaced by the department budget')",
                 ],
@@ -1998,6 +2651,9 @@ class CostControlsManagement(ToolBase):
                     "Requires valid API authentication",
                     "action/metricType/windowType are validated server-side, not client-side",
                     "shadowMode evaluates and logs a control without applying its enforcement action",
+                    TOOL_METRICS_NOTE,
+                    JOB_TYPE_AND_TOOL_FILTERS_NOTE,
+                    "warnOnlyUntil: " + WARN_ONLY_UNTIL_NOTE,
                     "A filter row carries either value or values, never both: "
                     + FILTER_IN_OPERATOR_NOTE,
                     FILTER_VALUES_NOTE,
@@ -2037,6 +2693,9 @@ class CostControlsManagement(ToolBase):
                     "get_enforcement_rules summarizes into who is blocked and by which rule. "
                     "That output therefore contains subscriber email addresses. "
                     + DEPARTMENT_ENFORCEMENT_MAPS_NOTE
+                    + " To say whether one person or department is blocked and by which rules, "
+                    "in the order the Check limits page shows, use check_limits. "
+                    + CHECK_LIMITS_NOTE
                     + " "
                     + ENFORCEMENT_EVENT_ROW_FIELDS_NOTE
                 ),
@@ -2056,6 +2715,8 @@ class CostControlsManagement(ToolBase):
                     },
                     "get_enforcement_events_summary": {
                         "same filters as list_enforcement_events": "unpaged; level and mode are not applied to the counts",
+                        "subscriber": f"str (optional, one person's events rule by rule; not with department_id, {_SUMMARY_SUBJECT_EXCLUDED_TEXT})",
+                        "department_id": f"str|int (optional, one department's events rule by rule; not with subscriber, {_SUMMARY_SUBJECT_EXCLUDED_TEXT})",
                     },
                     "get_enforcement_events_history": {
                         "same filters as list_enforcement_events": "unpaged",
@@ -2082,6 +2743,10 @@ class CostControlsManagement(ToolBase):
                         "sort": "str (optional, PERCENT|SPEND|NAME|LAST_EVENT)",
                         "dimension": "str (optional guard, SUBSCRIBER|DEPARTMENT)",
                     },
+                    CHECK_LIMITS_ACTION: {
+                        "subscriber": "str (one of the two: an email or a subscriber id)",
+                        "department_id": "str|int (one of the two: a raw numeric department id)",
+                    },
                 },
                 examples=[
                     "list_enforcement_events(page=0, size=20)",
@@ -2090,19 +2755,24 @@ class CostControlsManagement(ToolBase):
                     "list_enforcement_events(group_by='SUBSCRIBER', group_value='alex@example.com')",
                     "list_enforcement_events(transaction_id='txn_abc')",
                     "get_enforcement_events_summary(since='2026-09-01T00:00:00Z', rule_id='cc_123')",
+                    "get_enforcement_events_summary(since='2026-09-01T00:00:00Z', subscriber='tomas@acme.com')",
                     "get_enforcement_events_history(since='2026-09-22T00:00:00Z', bucket='HOUR', zone='America/Denver')",
                     "get_enforcement_events_affected(rule_id='cc_123', affected_search='data')",
                     "get_enforcement_rules()",
                     "get_enforcement_rules(rule_id='cc_123')",
                     "get_enforcement_rules(include_advisory=true)",
                     "get_enforcement_rule_roster(rule_id='cc_123', band='BLOCKED', sort='PERCENT')",
+                    "check_limits(subscriber='tomas@acme.com')",
+                    "check_limits(department_id=173)",
                 ],
                 limitations=[
                     "Every action here is read-only",
                     ENFORCEMENT_SUBREADS_UNPAGED_NOTE,
                     ENFORCEMENT_GROUP_PAIR_NOTE,
                     ENFORCEMENT_LEVEL_MODE_NOTE,
+                    ENFORCEMENT_SUMMARY_SUBJECT_NOTE,
                     ENFORCEMENT_ROSTER_NOTE,
+                    CHECK_LIMITS_NOTE,
                     "get_enforcement_rules returns the compiled ruleset for the configured team only",
                     "get_enforcement_rules(rule_id=...) answers an id no rule carries with an "
                     "empty rules list rather than a 404, so an empty narrowed read means "
@@ -2214,8 +2884,23 @@ class CostControlsManagement(ToolBase):
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle cost controls management actions."""
         try:
-            refuse_history_arguments_the_action_ignores(
-                action, arguments, await self._get_supported_actions()
+            supported_actions = await self._get_supported_actions()
+            refuse_history_arguments_the_action_ignores(action, arguments, supported_actions)
+            refuse_arguments_the_action_ignores(
+                action,
+                arguments,
+                SUMMARY_SUBJECT_ARGUMENTS,
+                honoured_by=(CHECK_LIMITS_ACTION, "get_enforcement_events_summary"),
+                known_actions=supported_actions,
+                alternative=SUBJECT_ARGUMENTS_ALTERNATIVE,
+            )
+            refuse_arguments_the_action_ignores(
+                action,
+                arguments,
+                (BLOCKED_NOW_OFFSET_ARGUMENT,),
+                honoured_by=(CHECK_LIMITS_ACTION,),
+                known_actions=supported_actions,
+                alternative=CHECK_LIMITS_ALTERNATIVE,
             )
             if action == "get_tool_metadata":
                 metadata = await self.get_tool_metadata()
@@ -2247,6 +2932,27 @@ class CostControlsManagement(ToolBase):
                             "control_id": "cc_123",
                             "control_data": {"hardLimit": 2000},
                         },
+                        "warn_only_until_a_date": {
+                            "action": "update",
+                            "control_id": "cc_123",
+                            "control_data": {
+                                "action": "WARN_ONLY",
+                                "warnOnlyUntil": "2027-01-15T00:00:00Z",
+                            },
+                        },
+                        "tool_cost_guardrail": {
+                            "action": "create",
+                            "control_data": {
+                                "name": "Search tool cap",
+                                "metricType": "TOOL_COST",
+                                "hardLimit": 50,
+                                "windowType": "MONTHLY",
+                                "action": "BLOCK",
+                                "filters": [
+                                    {"dimension": "TOOL", "operator": "IS", "value": "web-search"}
+                                ],
+                            },
+                        },
                         "delete": {"action": "delete", "control_id": "cc_123"},
                         "delete_with_reason": {
                             "action": "delete",
@@ -2275,6 +2981,11 @@ class CostControlsManagement(ToolBase):
                             "since": "2026-09-01T00:00:00Z",
                             "rule_id": "cc_123",
                         },
+                        "one_persons_enforcement_counts": {
+                            "action": "get_enforcement_events_summary",
+                            "since": "2026-09-01T00:00:00Z",
+                            "subscriber": "tomas@acme.com",
+                        },
                         "get_enforcement_events_history": {
                             "action": "get_enforcement_events_history",
                             "since": "2026-09-22T00:00:00Z",
@@ -2300,6 +3011,14 @@ class CostControlsManagement(ToolBase):
                             "rule_id": "cc_123",
                             "band": "BLOCKED",
                             "sort": "PERCENT",
+                        },
+                        "check_limits_for_a_person": {
+                            "action": CHECK_LIMITS_ACTION,
+                            "subscriber": "tomas@acme.com",
+                        },
+                        "check_limits_for_a_department": {
+                            "action": CHECK_LIMITS_ACTION,
+                            "department_id": 173,
                         },
                         "list_changes": {"action": "list_changes", "control_id": "cc_123"},
                         "get_changes_summary": {
@@ -2389,7 +3108,9 @@ class CostControlsManagement(ToolBase):
                         ENFORCEMENT_GROUP_PAIR_NOTE,
                         ENFORCEMENT_LEVEL_MODE_NOTE,
                         ENFORCEMENT_SUBREADS_UNPAGED_NOTE,
+                        ENFORCEMENT_SUMMARY_SUBJECT_NOTE,
                         ENFORCEMENT_ROSTER_NOTE,
+                        CHECK_LIMITS_NOTE,
                     ],
                     "change_history_notes": list(CHANGE_HISTORY_NOTES),
                     "department_notes": [
@@ -2459,16 +3180,13 @@ class CostControlsManagement(ToolBase):
 
             elif action == "get_enforcement_events_summary":
                 result = await manager.get_enforcement_events_summary(arguments)
-                return [
-                    TextContent(
-                        type="text",
-                        text=(
-                            self._summarize_enforcement_counts(result)
-                            + "\n\n"
-                            + json.dumps(result, indent=2)
-                        ),
-                    )
-                ]
+                header = "\n".join(
+                    [
+                        *_unapplied_summary_subject_notes(arguments, result),
+                        self._summarize_enforcement_counts(result),
+                    ]
+                )
+                return [TextContent(type="text", text=f"{header}\n\n{json.dumps(result, indent=2)}")]
 
             elif action == "get_enforcement_events_history":
                 result = await manager.get_enforcement_events_history(arguments)
@@ -2559,6 +3277,11 @@ class CostControlsManagement(ToolBase):
                     )
                 ]
 
+            elif action == CHECK_LIMITS_ACTION:
+                result = await manager.check_limits(arguments)
+                header = _check_limits_header(result, arguments)
+                return [TextContent(type="text", text=header + "\n\n" + json.dumps(result, indent=2))]
+
             elif action == "list_changes":
                 return [TextContent(type="text", text=await manager.list_changes(arguments))]
 
@@ -2634,9 +3357,26 @@ class CostControlsManagement(ToolBase):
         return (
             f"Enforcement events {result.get('resolvedSince')} to {result.get('resolvedUntil')}: "
             f"{', '.join(counts) if counts else 'the response carried no counts'}. "
-            "These counts ignore level and mode by design, so a tier or mode filter "
+            + "".join(f"{caveat} " for caveat in CostControlsManagement._subject_count_caveats(result))
+            + "These counts ignore level and mode by design, so a tier or mode filter "
             "does not move them:"
         )
+
+    @staticmethod
+    def _subject_count_caveats(result: Dict[str, Any]) -> List[str]:
+        """What limits a person's or a department's counts; the platform sends neither field otherwise."""
+        caveats = []
+        if result.get("atLeast") is True:
+            caveats.append(
+                "At least: a rule had more events than the platform counts in one read, "
+                "so these counts are lower bounds."
+            )
+        if result.get("perPersonScope") == "NOT_COMPUTED":
+            caveats.append(
+                "The department is too large for its members' events to be counted, so only "
+                "the department's own rules are counted."
+            )
+        return caveats
 
     @staticmethod
     def _present_count_clauses(result: Dict[str, Any]) -> List[str]:

@@ -21,10 +21,10 @@ from src.revenium_mcp_server.tools_decomposed import cost_controls_management
 from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
     CostControlsManagement,
 )
-from tests.unit.test_tool_config_registry_m4 import (
-    _call_through_the_boundary,
-    _get_registered_closure,
-    _make_registry,
+from tests.unit._helpers_registered_closures import (
+    call_through_the_boundary,
+    get_registered_closure,
+    make_registry,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -319,6 +319,24 @@ class TestOneBudgetsHistory:
         assert "not found" not in refusal.value.message.lower()
 
     @pytest.mark.parametrize("action", ["list_changes", "get_changes_summary"])
+    async def test_a_problem_details_404_is_not_a_missing_budget(self, action):
+        problem = {
+            "type": "about:blank",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "No endpoint GET /profitstream/v2/api/ai/cost-controls/cc_1/changes.",
+        }
+        platform = _platform()
+        for read in (platform.get_cost_control_changes, platform.get_cost_control_change_summary):
+            read.side_effect = _client()._problem_details_error(404, problem, False)
+
+        with pytest.raises(ToolError) as refusal:
+            await _act(action, {"control_id": "cc_1"}, platform)
+
+        assert refusal.value.error_code == ErrorCodes.RESOURCE_UNAVAILABLE
+        assert "does not offer change history" in refusal.value.message
+
+    @pytest.mark.parametrize("action", ["list_changes", "get_changes_summary"])
     @pytest.mark.parametrize("status", [400, 403, 500, 503])
     async def test_any_other_failure_keeps_the_platforms_answer(self, action, status):
         platform = _platform()
@@ -434,6 +452,51 @@ class TestTheTeamLog:
         text = await _act("list_control_changes", dict(WINDOW), platform)
 
         assert text.endswith("Found 0 changes; the platform reports none.")
+
+    async def test_an_empty_window_says_when_the_teams_history_starts(self):
+        """BACK-6892: historyStartsAt tells an empty window from a team with no history."""
+        platform = _platform()
+        platform.get_control_changes.return_value = {
+            **EMPTY_PAGE, "historyStartsAt": "2026-10-22T21:03:55.120Z"
+        }
+
+        text = await _act("list_control_changes", dict(WINDOW), platform)
+
+        assert text.endswith(
+            "Found 0 changes; the platform reports none.\n"
+            "The team's earliest recorded change of these item types was saved at "
+            "2026-10-22T21:03:55.120Z, whatever the window."
+        )
+
+    async def test_a_team_with_no_recorded_change_is_told_so(self):
+        platform = _platform()
+        platform.get_control_changes.return_value = {**EMPTY_PAGE, "historyStartsAt": None}
+
+        text = await _act("list_control_changes", dict(WINDOW), platform)
+
+        assert text.endswith("The team has no recorded change of these item types.")
+
+    async def test_the_history_start_follows_the_next_page_line(self):
+        platform = _platform()
+        platform.get_control_changes.return_value = {
+            "_embedded": {"changes": [ENTRY]},
+            "page": {"number": 0, "size": 1, "totalElements": 2, "totalPages": 2},
+            "historyStartsAt": "2026-10-22T21:03:55.120Z",
+        }
+
+        lines = (await _act("list_control_changes", dict(WINDOW), platform)).splitlines()
+
+        assert lines[-2].startswith("More changes exist: pass page=1")
+        assert lines[-1].endswith("2026-10-22T21:03:55.120Z, whatever the window.")
+
+    async def test_a_platform_without_the_field_shows_no_history_start(self):
+        platform = _platform()
+
+        text = await _act("list_control_changes", dict(WINDOW), platform)
+
+        assert "earliest recorded change" not in text
+        assert "no recorded change" not in text
+        assert "None" not in text
 
     @pytest.mark.parametrize("status", [400, 403, 422, 500])
     async def test_the_platforms_refusal_reaches_the_caller(self, status):
@@ -589,8 +652,8 @@ class TestTheTeamLog:
 
 
 async def _declared_arguments():
-    closure = await _get_registered_closure(
-        _make_registry(profile="business"), "_register_manage_cost_controls"
+    closure = await get_registered_closure(
+        make_registry(profile="business"), "_register_manage_cost_controls"
     )
     return set(inspect.signature(closure).parameters)
 
@@ -696,7 +759,7 @@ class TestNoActionDropsAHistoryArgument:
     @pytest.mark.parametrize("action", HISTORY_ACTIONS)
     async def test_the_registry_adds_nothing_a_history_read_would_refuse(self, action):
         caller = {"action": action, **HISTORY_BASE[action]}
-        _, _, reached = await _call_through_the_boundary(
+        _, _, reached = await call_through_the_boundary(
             "_register_manage_cost_controls", "manage_cost_controls", caller
         )
         added = set(reached) - set(caller)
@@ -708,7 +771,7 @@ class TestNoActionDropsAHistoryArgument:
     async def test_a_blank_window_on_one_budgets_history_through_the_read_tool_is_answered(self):
         platform = _platform()
         with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_cost_controls",
                 "manage_cost_controls",
                 {"action": "list_changes", "control_id": "cc_1", "since": "", "changed_by": " "},
@@ -728,7 +791,7 @@ class TestNoActionDropsAHistoryArgument:
     async def test_the_read_tool_refuses_search_on_the_team_log(self):
         platform = _platform()
         with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_cost_controls",
                 "manage_cost_controls",
                 {"action": "list_control_changes", **WINDOW, "search": "jane@acme.com"},
@@ -751,7 +814,7 @@ class TestNoActionDropsAHistoryArgument:
     async def test_the_read_tool_refuses_a_team_log_filter_on_enforcement_events(self):
         platform = _platform()
         with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_cost_controls",
                 "manage_cost_controls",
                 {"action": "list_enforcement_events", "changed_by": "jane@acme.com"},
@@ -764,7 +827,7 @@ class TestNoActionDropsAHistoryArgument:
     async def test_the_read_tool_refuses_filters_on_the_team_log(self):
         platform = _platform()
         with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_cost_controls",
                 "manage_cost_controls",
                 {"action": "list_control_changes", **WINDOW, "filters": {"subject_type": "ALERT"}},
@@ -788,7 +851,7 @@ class TestTheSplitSurface:
     async def test_the_read_tool_runs_list_changes(self):
         platform = _platform()
         with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_cost_controls",
                 "manage_cost_controls",
                 {"action": "list_changes", "control_id": "cc_1"},
@@ -801,7 +864,7 @@ class TestTheSplitSurface:
     async def test_the_read_tool_takes_the_team_log_filters(self):
         platform = _platform()
         with patch.object(CostControlsManagement, "get_client", AsyncMock(return_value=platform)):
-            is_error, text, _ = await _call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_cost_controls",
                 "manage_cost_controls",
                 {
@@ -822,7 +885,7 @@ class TestTheSplitSurface:
     async def test_the_write_tool_refuses_a_history_read_and_names_its_sibling(self):
         mcp = FastMCP("change-history-write-side")
         mcp.add_middleware(FrameworkLeakGuardMiddleware())
-        await _make_registry(profile="business")._register_manage_cost_controls(mcp)
+        await make_registry(profile="business")._register_manage_cost_controls(mcp)
 
         async with Client(mcp) as client:
             result = await client.call_tool(

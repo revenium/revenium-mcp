@@ -17,7 +17,7 @@ from ..common.error_handling import (
     create_structured_missing_parameter_error,
     create_structured_validation_error,
 )
-from ..common.one_line import one_line
+from ..common.one_line import one_line, quoted
 
 LIST_ACTION = "list_cowork_org_links"
 LINK_ACTION = "link_cowork_org"
@@ -130,10 +130,6 @@ def _display_name(value: Any) -> Optional[str]:
     return one_line(value, _TOOL_NAME_MAX_LENGTH) or None
 
 
-def _quoted(text: str) -> str:
-    return '"' + text.replace('"', "'") + '"'
-
-
 def build_link_request(arguments: Dict[str, Any]) -> Dict[str, str]:
     """The link body: exactly one of credentialId or claudeOrgUuid."""
     credential_id = arguments.get("credential_id")
@@ -228,7 +224,7 @@ def _format_link_line(link: Dict[str, Any]) -> str:
         details.append(f"source {link['source']}")
     tool_name = link.get("toolName")
     if tool_name:
-        details.append(f"shown in Cowork as {_quoted(tool_name)}")
+        details.append(f"shown in Cowork as {quoted(tool_name)}")
     return f"- `{link['claudeOrgUuid']}` - " + ", ".join(details)
 
 
@@ -298,7 +294,7 @@ def _unlink_target(link: Optional[Dict[str, Any]], link_id: str) -> str:
         return f"link id `{link_id}`"
     target = f"organization `{link['claudeOrgUuid']}` (link id `{link_id}`"
     if link.get("toolName"):
-        target += f", shown in Cowork as {_quoted(link['toolName'])}"
+        target += f", shown in Cowork as {quoted(link['toolName'])}"
     return target + ")"
 
 

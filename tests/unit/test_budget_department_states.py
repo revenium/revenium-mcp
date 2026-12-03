@@ -10,6 +10,10 @@ from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManag
 
 DELETED_REASON = "This department was deleted. Edit the budget to pick another department, or delete the budget."
 UNSYNCED_REASON = "Department assignments are still syncing. Try again in a few minutes."
+NO_BILLING_REASON = (
+    "No billing data is available from this provider yet. Spend and pace show once billing data arrives. "
+    "Check the billing connection if this persists."
+)
 NO_MEMBERS = {"code": "NO_MEMBERS", "text": "No one is assigned to this department."}
 
 
@@ -226,7 +230,8 @@ async def test_fields_absent_renders_exactly_as_before(tools, client):
     assert healthy == "- Engineering Q4 (`d1`) · metric TOTAL_COST · 250/1000 · 25% used"
     blank = _budget(currentValue=None, percentUsed=None)
     assert _line(await _portfolio(tools, client, [blank])) == (
-        "- Engineering Q4 (`d1`) — TOTAL_COST: state unavailable"
+        "- Engineering Q4 (`d1`) — TOTAL_COST: state unavailable. "
+        "The platform's answer carries no spend and threshold figures for this budget."
     )
 
 
@@ -259,6 +264,14 @@ async def test_bulk_error_item_for_unavailable_spend_says_to_retry(tools, client
 
 
 @pytest.mark.asyncio
+async def test_bulk_error_item_for_a_budget_with_no_billing_data_gives_the_reason(tools, client):
+    item = _bulk_error("NO_BILLING_DATA", NO_BILLING_REASON)
+    client.get_budget_progress_bulk = AsyncMock(return_value={"items": [item]})
+    result = await tools._handle_get_budget_progress(client, {"anomaly_ids": ["d1"]})
+    assert _line(result[0].text) == f"- `d1`: state unavailable (NO_BILLING_DATA). {NO_BILLING_REASON} Retry later."
+
+
+@pytest.mark.asyncio
 async def test_single_progress_for_an_empty_department_carries_the_notice(tools, client):
     detail = _budget(anomalyId=178302, currentValue=0, percentUsed=0.0, notice=NO_MEMBERS)
     detail.pop("alertId")
@@ -281,6 +294,7 @@ def _refusal(code, message):
     [
         ("DEPARTMENT_DELETED", "This department was deleted.", "edit the budget"),
         ("SPEND_UNAVAILABLE", UNSYNCED_REASON, "Retry later"),
+        ("NO_BILLING_DATA", NO_BILLING_REASON, "Retry later"),
     ],
 )
 async def test_single_progress_422_passes_the_message_and_code_through(tools, client, code, message, hint):
@@ -303,6 +317,15 @@ async def test_a_422_whose_message_already_gives_the_fix_states_it_once(tools, c
 
 
 @pytest.mark.asyncio
+async def test_a_422_for_a_budget_with_no_billing_data_suggests_retry_later_once(tools, client):
+    client.get_anomaly_budget_progress = AsyncMock(side_effect=_refusal("NO_BILLING_DATA", NO_BILLING_REASON))
+    with pytest.raises(ToolError) as refused:
+        await tools._handle_get_budget_progress(client, {"anomaly_id": "d1"})
+    assert NO_BILLING_REASON in refused.value.message
+    assert refused.value.suggestions == ["Retry later."]
+
+
+@pytest.mark.asyncio
 async def test_reset_422_passes_the_message_and_code_through(tools, client):
     client.reset_anomaly_budget = AsyncMock(side_effect=_refusal("DEPARTMENT_DELETED", DELETED_REASON))
     with pytest.raises(ToolError) as refused:
@@ -313,19 +336,42 @@ async def test_reset_422_passes_the_message_and_code_through(tools, client):
 
 
 @pytest.mark.asyncio
-async def test_a_422_without_a_code_keeps_the_cumulative_usage_explanation(tools, client):
-    client.get_anomaly_budget_progress = AsyncMock(side_effect=ReveniumAPIError("not cumulative", status_code=422))
+async def test_a_422_without_a_code_quotes_the_reason_and_does_not_blame_the_alert_type(tools, client):
+    reason = "Budgets split by Department need a Total cost budget over a calendar period with no filters."
+    client.get_anomaly_budget_progress = AsyncMock(
+        side_effect=ReveniumAPIError(f"HTTP 422: {reason}", status_code=422, response_data={"error_data": {"message": reason}})
+    )
     with pytest.raises(ToolError) as refused:
         await tools._handle_get_budget_progress(client, {"anomaly_id": "d1"})
-    assert "CUMULATIVE_USAGE" in refused.value.message
+    assert f"({reason})" in refused.value.message
+    assert "CUMULATIVE_USAGE" not in refused.value.message
 
 
 @pytest.mark.asyncio
-async def test_a_bulk_error_item_with_another_code_keeps_its_earlier_rendering(tools, client):
+async def test_a_bulk_error_item_with_another_code_says_its_code_and_reason(tools, client):
     item = _bulk_error("NOT_CALCULABLE", "x")
     client.get_budget_progress_bulk = AsyncMock(return_value={"items": [item]})
     result = await tools._handle_get_budget_progress(client, {"anomaly_ids": ["d1"]})
-    assert _line(result[0].text) == "- `d1`: state unavailable"
+    assert _line(result[0].text) == "- `d1`: state unavailable (NOT_CALCULABLE). x"
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_error_item_with_only_a_message_says_that_message(tools, client):
+    item = {"ok": False, "id": "d1", "error": {"message": "Budget settings cannot be calculated."}}
+    client.get_budget_progress_bulk = AsyncMock(return_value={"items": [item]})
+    result = await tools._handle_get_budget_progress(client, {"anomaly_ids": ["d1"]})
+    assert _line(result[0].text) == "- `d1`: state unavailable. Budget settings cannot be calculated."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", [" ", "\n\t ", "\u200b"])
+async def test_a_bulk_error_item_whose_message_shows_nothing_says_why_it_is_unavailable(tools, client, message):
+    item = {"ok": False, "id": "d1", "error": {"code": "  ", "type": None, "message": message}}
+    client.get_budget_progress_bulk = AsyncMock(return_value={"items": [item]})
+    result = await tools._handle_get_budget_progress(client, {"anomaly_ids": ["d1"]})
+    assert _line(result[0].text) == (
+        "- `d1`: state unavailable. The platform's answer carries no spend and threshold figures for this budget."
+    )
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,7 @@ from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from src.revenium_mcp_server.validators import InputValidator, _is_dimension_format_row
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, threshold_alert
-from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+from tests.unit._helpers_registered_closures import call_through_the_boundary
 
 
 def _rules_payload(filters):
@@ -139,7 +139,7 @@ DIRECT_ALERT = {
 
 async def _manage_alerts(platform, arguments):
     with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)):
-        is_error, text, _ = await _call_through_the_boundary(
+        is_error, text, _ = await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", arguments, execute=True
         )
     return is_error, text

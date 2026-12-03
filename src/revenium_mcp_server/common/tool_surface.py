@@ -477,8 +477,9 @@ TOOL_DOMAINS: Tuple[ToolDomain, ...] = (
         title="Guardrails: Cost Controls",
         read_name="get_cost_controls",
         read_description=(
-            "Lists and reads spend limits, their change history, and the enforcement events and "
-            "rules they produce. "
+            "Lists and reads spend limits, their change history, the enforcement events and "
+            "rules they produce, and who is blocked now and by which rules, in enforcement order "
+            "(action check_limits). "
             "Not for changing limits; manage_cost_controls does that."
         ),
         write_name="manage_cost_controls",

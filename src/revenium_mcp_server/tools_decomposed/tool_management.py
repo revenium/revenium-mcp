@@ -375,6 +375,18 @@ _NOT_A_REGISTRY_ID: FrozenSet[int] = _NO_SUCH_TOOL | {400}
 # BACK-1098: get and get_by_tool_id keep folding a 500 into "Tool not found",
 # the answer the registry gave for a missing id when they were written.
 _TOOL_READ_NOT_FOUND: FrozenSet[int] = _NO_SUCH_TOOL | {500}
+# Observed on dev 2026-12-02 (BACK-6966): DELETE of an already-deleted id answers
+# 403 "Access Denied", the status a refused permission gets too, so a 403 on delete
+# is settled by reading the tool.
+_DELETE_GONE_OR_REFUSED = 403
+_DELETE_NOT_FOUND = 404
+_DELETE_ANSWERS_NOTE = (
+    "delete of an already-deleted or unknown id answers Tool not found when the registry "
+    "answers the delete with 404, or a 403 on it and then 403 or 404 on the read that follows; "
+    "unlike get, a 500 on that read is not taken as not found. A refused delete of a tool get still reads is "
+    "reported as a missing permission, and one whose read fails says the tool's existence "
+    "could not be confirmed"
+)
 
 
 async def _tool_or_none(
@@ -533,7 +545,7 @@ class ToolManager:
         }
 
     @staticmethod
-    def _raise_tool_not_found(tool_id: str, lookup: str) -> None:
+    def _raise_tool_not_found(tool_id: str, lookup: str) -> NoReturn:
         """Raise a structured RESOURCE_NOT_FOUND ToolError for a missing tool.
 
         Mirrors the pattern manage_customers uses for team/user lookups so the
@@ -564,14 +576,12 @@ class ToolManager:
                     "valid_format": "Tool ID should be a string identifier",
                 },
             )
-        try:
-            return await self.client.get_tool(tool_id)
-        except ReveniumAPIError as e:
-            # See _TOOL_READ_NOT_FOUND. Folding these into "Tool not found"
-            # also keeps cross-tenant existence from being inferred.
-            if e.status_code in _TOOL_READ_NOT_FOUND:
-                self._raise_tool_not_found(tool_id, lookup="id")
-            raise
+        # Folding these statuses into "Tool not found" also keeps cross-tenant
+        # existence from being inferred.
+        tool = await _tool_or_none(self.client.get_tool, tool_id, _TOOL_READ_NOT_FOUND)
+        if tool is None:
+            self._raise_tool_not_found(tool_id, lookup="id")
+        return tool
 
     async def get_by_tool_id(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Get specific tool by team-scoped toolId."""
@@ -585,12 +595,10 @@ class ToolManager:
                     "valid_format": "Team-scoped tool identifier",
                 },
             )
-        try:
-            return await self.client.get_tool_by_tool_id(tool_id)
-        except ReveniumAPIError as e:
-            if e.status_code in _TOOL_READ_NOT_FOUND:
-                self._raise_tool_not_found(tool_id, lookup="toolId")
-            raise
+        tool = await _tool_or_none(self.client.get_tool_by_tool_id, tool_id, _TOOL_READ_NOT_FOUND)
+        if tool is None:
+            self._raise_tool_not_found(tool_id, lookup="toolId")
+        return tool
 
     async def create_tool(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Create a new tool."""
@@ -667,7 +675,60 @@ class ToolManager:
                 action="delete tool",
                 examples={"usage": "delete(tool_id='X5oon5')"},
             )
-        return await self.client.delete_tool(tool_id)
+        try:
+            return await self.client.delete_tool(tool_id)
+        except ReveniumAPIError as error:
+            if error.status_code == _DELETE_NOT_FOUND:
+                self._raise_tool_not_found(tool_id, lookup="id")
+            if error.status_code != _DELETE_GONE_OR_REFUSED:
+                raise
+        await self._settle_refused_delete(tool_id)
+
+    async def _settle_refused_delete(self, tool_id: str) -> NoReturn:
+        """Tell a tool that is gone from one this key may not delete, by reading it."""
+        try:
+            stored = await _tool_or_none(self.client.get_tool, tool_id, _NO_SUCH_TOOL)
+        except ReveniumAPIError as read_failure:
+            raise self._delete_unconfirmed(tool_id, read_failure) from read_failure
+        if stored is None:
+            self._raise_tool_not_found(tool_id, lookup="id")
+        raise self._delete_refused(tool_id)
+
+    @staticmethod
+    def _delete_unconfirmed(tool_id: str, read_failure: ReveniumAPIError) -> ToolError:
+        return ToolError(
+            message=(
+                f"The Tool Registry refused to delete tool {tool_id!r} (HTTP 403), the answer it "
+                "gives both for a tool that is already gone and for an API key not allowed to "
+                f"delete it. Reading the tool to tell the two apart failed ({read_failure}), so "
+                "whether the tool still exists is not confirmed."
+            ),
+            error_code=ErrorCodes.API_ERROR,
+            field="tool_id",
+            value=tool_id,
+            suggestions=[
+                "Retry the delete: once the registry answers the read, a tool that is gone "
+                "answers Tool not found and one this key may not delete answers a refused permission",
+                f"Look for the tool with {tool_call('manage_tools', 'list')}",
+            ],
+        )
+
+    @staticmethod
+    def _delete_refused(tool_id: str) -> ToolError:
+        return ToolError(
+            message=(
+                f"The Tool Registry refused to delete tool {tool_id!r} (HTTP 403), and the tool "
+                "still exists: get reads it. This API key can read the tool but is not allowed "
+                "to delete it."
+            ),
+            error_code=ErrorCodes.API_AUTHORIZATION,
+            field="tool_id",
+            value=tool_id,
+            suggestions=[
+                "Delete it with an API key or login allowed to change the Tool Registry",
+                f"Confirm the tool with {tool_call('manage_tools', 'get', tool_id=tool_id)}",
+            ],
+        )
 
     async def search_tools(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Search tools by query.
@@ -1477,6 +1538,7 @@ class ToolManagement(ToolBase):
                     _PARTIAL_UPDATE_NOTE,
                     "delete is permanent — the Tool Registry API has no restore endpoint, so a "
                     "deleted tool has to be created again from scratch",
+                    _DELETE_ANSWERS_NOTE,
                 ],
             ),
             ToolCapability(
@@ -1671,6 +1733,7 @@ class ToolManagement(ToolBase):
             "create requires a pricing.elements array; use create_simple for a shortcut",
             "delete is permanent and there is no restore action: confirm the tool_id before deleting, "
             "and re-create the entry with create or create_simple if it was removed by mistake",
+            _DELETE_ANSWERS_NOTE,
             "Analytics return empty results when no events have been metered for the tool",
             "Tool cost that does not attribute to an agentic job was metered without "
             "agenticJobId in event_data; pass the same identifier the job reports on its "

@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock
 from src.revenium_mcp_server.alerts.update_fidelity import (
     ALERT_FILTER_DIMENSIONS,
     DEPARTMENT_ALERT_BUDGET_SHAPE,
-    DEPARTMENT_ALERT_FORMS,
     DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT,
     platform_rule_breach,
 )
@@ -158,7 +157,15 @@ async def test_the_capabilities_text_states_the_department_filter_limits():
     section = text.split("**DEPARTMENT filters**")[1].split("```")[0]
     assert "numeric id" in section
     assert "includeDescendants" in section
-    assert DEPARTMENT_ALERT_FORMS in section
+    assert "one DEPARTMENT filter on its own" in section
+    assert "groupBy SUBSCRIBER (split per person" in section
+    assert "groupBy DEPARTMENT with no filters" in section
+    assert "in one of these forms" in section
+    assert "two forms" not in section
+    assert "groupBy may only be left out or SUBSCRIBER" in section
+    assert "API_KEY and CREDENTIAL included, is refused" in section
+    assert 'To combine a Department filter with other filters, use "Enforce a hard stop"' in section
+    assert "or a grouping" not in section
     assert "refuses any other shape" in section
     assert "leave it out" in section and "counts as true" in section
     assert "Enforce a hard stop" in section and "manage_cost_controls" in section
@@ -180,4 +187,22 @@ async def test_the_capabilities_text_states_every_limit_the_platform_gate_enforc
     assert "dataSource SDK" in section
     assert DEPARTMENT_ALERT_BUDGET_SHAPE in section
     assert "department alert budgets" in section
-    assert "does not say whether the shape or the company setting is the cause" in section
+    assert "Its refusal is shown as is." in section
+    assert "does not say whether" not in section
+
+
+def test_the_schema_discovery_names_the_per_person_department_alert():
+    department = AlertSchemaDiscovery().get_capabilities()["filter_dimensions"]["DEPARTMENT"]
+    description = department["description"]
+
+    assert "split per person (groupBy SUBSCRIBER)" in description
+    assert "on its own" in description
+
+
+@pytest.mark.asyncio
+async def test_the_capabilities_text_shows_a_per_person_department_alert_example():
+    text = await AlertManagement()._build_enhanced_capabilities_text(None)
+
+    block = text.split("**DEPARTMENT filters**")[1].split("```bash")[1].split("```")[0]
+    assert '"groupBy": "SUBSCRIBER"' in block
+    assert '"dimension": "DEPARTMENT"' in block

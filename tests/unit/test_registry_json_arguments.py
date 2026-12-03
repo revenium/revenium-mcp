@@ -8,10 +8,8 @@ reached the platform. These tests enumerate the arguments instead of listing
 them, so a new closure or a new JSON argument is covered without editing them.
 """
 
-import ast
 import inspect
 import typing
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -29,13 +27,17 @@ from src.revenium_mcp_server.middleware.framework_leak_guard import (
 )
 from src.revenium_mcp_server.tool_configuration.config import ToolConfig
 from src.revenium_mcp_server.tool_configuration.registry import ToolConfigurationRegistry
-import src.revenium_mcp_server.tools_decomposed as tools_package
 from src.revenium_mcp_server.tools_decomposed.customer_management import (
     CUSTOMER_DATA_READERS,
     CustomerManagement,
     UserManager,
 )
-import tests.unit.test_tool_config_registry_m4 as m4
+from tests.unit._helpers_argument_reads import argument_names_read_in
+from tests.unit._helpers_registered_closures import (
+    call_through_the_boundary,
+    get_registered_closure,
+    make_registry,
+)
 
 TRUNCATED_OBJECT = '{"name": '
 
@@ -530,7 +532,7 @@ class TestArgumentsAnActionIgnoresAreRefused:
         with patch.object(
             CustomerManagement, "get_client", AsyncMock(return_value=AsyncMock())
         ):
-            is_error, text, _ = await m4._call_through_the_boundary(
+            is_error, text, _ = await call_through_the_boundary(
                 "_register_manage_customers",
                 "manage_customers",
                 {
@@ -564,7 +566,7 @@ class TestArgumentsTheHelpNamesAreAccepted:
     ):
         value = {"email": "ops@acme.example", "name": "Acme"}
 
-        is_error, text, captured = await m4._call_through_the_boundary(
+        is_error, text, captured = await call_through_the_boundary(
             "_register_manage_customers",
             "manage_customers",
             {
@@ -579,7 +581,7 @@ class TestArgumentsTheHelpNamesAreAccepted:
         assert captured[argument] == value
 
     async def test_an_explicit_per_type_argument_beats_resource_data(self):
-        is_error, text, captured = await m4._call_through_the_boundary(
+        is_error, text, captured = await call_through_the_boundary(
             "_register_manage_customers",
             "manage_customers",
             {
@@ -727,7 +729,7 @@ class TestArgumentsTheHelpNamesAreAccepted:
         ids=["object", "string"],
     )
     async def test_create_from_template_accepts_overrides(self, overrides):
-        is_error, text, captured = await m4._call_through_the_boundary(
+        is_error, text, captured = await call_through_the_boundary(
             "_register_manage_metering_elements",
             "manage_usage_meters",
             {
@@ -759,18 +761,19 @@ class TestArgumentsTheHelpNamesAreAccepted:
                 "_register_manage_metering_elements",
                 "metering_elements_management.py",
             ),
+            (
+                "manage_cost_controls",
+                "_register_manage_cost_controls",
+                "cost_controls_management.py",
+            ),
         ],
     )
     async def test_every_input_the_handler_reads_is_declared(
         self, tool_name, register_method, handler_module
     ):
-        source = (Path(tools_package.__file__).parent / handler_module).read_text()
-        names_read_by = m4._argument_names_read_by
-        read_names = set()
-        for node in ast.walk(ast.parse(source)):
-            read_names |= names_read_by(node)
-        registry = m4._make_registry(profile="business")
-        closure = await m4._get_registered_closure(registry, register_method)
+        read_names = argument_names_read_in(handler_module)
+        registry = make_registry(profile="business")
+        closure = await get_registered_closure(registry, register_method)
         declared = set(inspect.signature(closure).parameters)
         deliberate = set(self._DELIBERATELY_UNDECLARED.get(tool_name, {}))
 

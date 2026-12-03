@@ -11,27 +11,28 @@ class AuthConfigFactory:
       - from_tenant_context(ctx): multi-tenant per-request path
       - from_env(): backward-compatible env path (uses ConfigManager cache)
 
-    Phase 1 limitation — fields dropped during TenantContext -> AuthConfig:
-        ``user_id`` and ``scopes`` carried on TenantContext are intentionally
-        not forwarded to AuthConfig, because AuthConfig does not model them.
-        AuthConfig represents what the upstream Revenium API needs to make a
-        request (api_key, team/tenant ids, base_url, transport tunables); it
-        does not currently carry caller identity for audit trails or OAuth
-        scope sets for access control.
+    What AuthConfig carries: what the upstream Revenium API needs to make a
+    request (api_key or clerk_jwt, team/tenant ids, base_url, transport
+    tunables), plus ``caller_scope``, the part of the team the caller may see
+    as the platform's /users/me states it. The client uses ``caller_scope`` to
+    refuse, before sending, a request the platform closes to a Member or
+    Department Admin login. It is the platform's team-access scope, not the
+    OAuth ``scopes`` of the token.
 
-        Audit-trail uses of ``user_id`` and scope-based access enforcement
-        are deferred to Phase 2, when AuthConfig will be extended to model
-        these fields and the factory will forward them. Until then, callers
-        that need the authenticated user or granted scopes must read them
-        directly from the TenantContext.
+    Fields dropped during TenantContext -> AuthConfig: ``user_id`` and the
+    OAuth ``scopes`` are intentionally not forwarded, because AuthConfig does
+    not model them. Callers that need the authenticated user or the granted
+    OAuth scopes must read them directly from the TenantContext.
     """
 
     @staticmethod
     def from_tenant_context(ctx: TenantContext) -> AuthConfig:
         """Build AuthConfig from a TenantContext.
 
-        Maps ctx fields to AuthConfig. Fields not present in TenantContext
-        (timeout, environment, max_retries) take AuthConfig defaults.
+        Maps ctx fields to AuthConfig, the caller's scope included so the client
+        can refuse a request the platform closes to a scoped login. Fields not
+        present in TenantContext (timeout, environment, max_retries) take
+        AuthConfig defaults.
         """
         return AuthConfig(
             api_key=ctx.api_key,
@@ -39,6 +40,7 @@ class AuthConfigFactory:
             team_id=ctx.team_id,
             tenant_id=ctx.tenant_id,
             base_url=ctx.base_url,
+            caller_scope=ctx.caller_scope,
         )
 
     @staticmethod

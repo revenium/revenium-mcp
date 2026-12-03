@@ -2,7 +2,8 @@
 
 A Clerk token identifies the caller by Clerk's `sub`, which is not the platform
 user id the platform requires as the owner of new records, so clerk mode asks
-the platform's /users/me with the caller's own token.
+the platform's /users/me with the caller's own token. The same answer states
+what the caller may see in each of their teams, kept as the caller's scope.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from loguru import logger
 
 from ..auto_discovery import email_from_user_profile
 from ..client import get_shared_http_client
+from .caller_scope import TeamAccess, caller_scope_for_team, roles_of, team_access_of
 from .config_factory import AuthConfigFactory
 from .tenant_context import TenantContext
 
@@ -32,10 +34,12 @@ CallerKey = Tuple[str, str]
 class CallerProfile(NamedTuple):
     owner_id: str
     email: Optional[str]
+    access: Optional[Tuple[TeamAccess, ...]]
+    roles: Tuple[str, ...]
 
 
 class CallerProfileLookup:
-    """Fills owner_id and email on a TenantContext from the caller's /users/me, cached per caller."""
+    """Fills owner_id, email and caller_scope on a TenantContext from the caller's /users/me, cached per caller."""
 
     def __init__(
         self,
@@ -56,7 +60,13 @@ class CallerProfileLookup:
         profile = await self._profile_for(ctx)
         if profile is None:
             return ctx
-        return ctx.model_copy(update={"owner_id": profile.owner_id, "email": profile.email})
+        return ctx.model_copy(
+            update={
+                "owner_id": profile.owner_id,
+                "email": profile.email,
+                "caller_scope": caller_scope_for_team(profile.access, ctx.team_id, profile.roles),
+            }
+        )
 
     async def _profile_for(self, ctx: TenantContext) -> Optional[CallerProfile]:
         if not ctx.user_id:
@@ -111,4 +121,9 @@ class CallerProfileLookup:
         if not owner_id:
             logger.warning("Caller profile lookup returned no user id")
             return None
-        return CallerProfile(owner_id=owner_id, email=email_from_user_profile(data))
+        return CallerProfile(
+            owner_id=owner_id,
+            email=email_from_user_profile(data),
+            access=team_access_of(data),
+            roles=roles_of(data),
+        )

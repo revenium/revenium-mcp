@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ..config_store import get_config_value
 from ..constants import DEFAULT_BASE_URL
+from .caller_scope import CallerScope
 
 
 class AuthenticationError(ValueError):
@@ -71,6 +72,10 @@ class AuthConfig(BaseModel):
         default=EnvironmentType.DEVELOPMENT, description="Environment type"
     )
     max_retries: int = Field(default=3, description="Maximum number of request retries", ge=0)
+    caller_scope: Optional[CallerScope] = Field(
+        None,
+        description="What the signed-in caller may see in team_id; None when it is unknown",
+    )
 
     @field_validator("api_key")
     @classmethod

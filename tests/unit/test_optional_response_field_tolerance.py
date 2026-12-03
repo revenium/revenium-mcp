@@ -20,7 +20,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from src.revenium_mcp_server.common.error_handling import ToolError
 from src.revenium_mcp_server.tools_decomposed.product_management import (
     ProductEnhancementProcessor,
-    ProductHierarchyManager,
     ProductManagement,
     ProductManager,
     _first_id_bearing_entry_id,
@@ -32,30 +31,21 @@ from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
 from src.revenium_mcp_server.tools_decomposed.revenium_log_analysis import (
     ReveniumLogAnalysis,
 )
+from tests.unit._helpers_product_hierarchy import (
+    GET_CONFIG,
+    make_hierarchy_manager,
+    product_client,
+    valid_product_data,
+    valid_subscription_data,
+)
 
 
-_GET_CONFIG = "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value"
 _VALIDATION_ENGINE = "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _product_client():
-    client = MagicMock()
-    client.team_id = "team_test"
-    client.get_sources = AsyncMock(return_value={})
-    client.get_metering_element_definitions = AsyncMock(return_value={})
-    client.get_organizations = AsyncMock(return_value={})
-    client.get_organization_by_id = AsyncMock(return_value={"id": "org_1"})
-    client._extract_embedded_data = MagicMock(return_value=[])
-    client.create_product = AsyncMock(return_value={"id": "p_new", "name": "New"})
-    client.create_subscription = AsyncMock(
-        return_value={"id": "sub_new", "name": "Sub", "organizationId": "org_1"}
-    )
-    return client
 
 
 def _make_enh_processor(client, nlp_processor=None):
@@ -70,37 +60,6 @@ def _make_enh_processor(client, nlp_processor=None):
     return proc
 
 
-def _make_hierarchy_manager(client):
-    with patch(
-        "src.revenium_mcp_server.tools_decomposed.product_management.get_hierarchy_navigation_service"
-    ), patch(
-        "src.revenium_mcp_server.tools_decomposed.product_management.get_entity_lookup_service"
-    ), patch(
-        "src.revenium_mcp_server.tools_decomposed.product_management.get_cross_tier_validator"
-    ):
-        mgr = ProductHierarchyManager(client)
-    mgr.validator.validate_hierarchy_operation = AsyncMock(
-        return_value=MagicMock(valid=True, issues=[])
-    )
-    return mgr
-
-
-def _valid_product_data():
-    return {
-        "name": "AI Analytics Platform",
-        "version": "1.0.0",
-        "plan": {"type": "SUBSCRIPTION", "name": "Basic Plan", "currency": "USD"},
-    }
-
-
-def _valid_subscription_data():
-    return {
-        "name": "Customer Subscription",
-        "clientEmailAddress": "customer@company.com",
-        "organizationId": "org_1",
-    }
-
-
 # ===========================================================================
 # Pick-first-default source assignment (ProductManager.create_product)
 # ===========================================================================
@@ -109,10 +68,10 @@ def _valid_subscription_data():
 class TestCreateProductSourceAssignment:
     @pytest.mark.asyncio
     async def test_attaches_no_source_even_when_one_exists(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.return_value = [{"name": "no-id"}, {"id": "src_2"}]
         mgr = ProductManager(client)
-        with patch(_VALIDATION_ENGINE) as engine, patch(_GET_CONFIG, return_value=None):
+        with patch(_VALIDATION_ENGINE) as engine, patch(GET_CONFIG, return_value=None):
             engine.validate_for_mcp.return_value = {"isError": False, "content": []}
             await mgr.create_product({"product_data": {"name": "P", "plan": {"name": "PP"}}})
         sent = client.create_product.call_args[0][0]
@@ -122,10 +81,10 @@ class TestCreateProductSourceAssignment:
     @pytest.mark.asyncio
     async def test_no_source_with_id_assigns_no_default(self):
         """When no source carries an id, no default is assigned (empty-branch parity)."""
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.return_value = [{"name": "no-id"}]
         mgr = ProductManager(client)
-        with patch(_VALIDATION_ENGINE) as engine, patch(_GET_CONFIG, return_value=None):
+        with patch(_VALIDATION_ENGINE) as engine, patch(GET_CONFIG, return_value=None):
             engine.validate_for_mcp.return_value = {"isError": False, "content": []}
             await mgr.create_product({"product_data": {"name": "P", "plan": {"name": "PP"}}})
         sent = client.create_product.call_args[0][0]
@@ -140,10 +99,10 @@ class TestCreateProductSourceAssignment:
 class TestCreateSimpleSourceAssignment:
     @pytest.mark.asyncio
     async def test_attaches_no_source_even_when_one_exists(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.return_value = [{"name": "no-id"}, {"id": "src_2"}]
         proc = _make_enh_processor(client)
-        with patch(_GET_CONFIG, return_value=None):
+        with patch(GET_CONFIG, return_value=None):
             await proc.create_simple({"name": "Test"})
         sent = client.create_product.call_args[0][0]
         assert "sourceIds" not in sent
@@ -151,10 +110,10 @@ class TestCreateSimpleSourceAssignment:
 
     @pytest.mark.asyncio
     async def test_no_source_with_id_assigns_no_default(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.return_value = [{"name": "no-id"}]
         proc = _make_enh_processor(client)
-        with patch(_GET_CONFIG, return_value=None):
+        with patch(GET_CONFIG, return_value=None):
             await proc.create_simple({"name": "Test"})
         sent = client.create_product.call_args[0][0]
         assert not sent.get("sourceIds")
@@ -169,18 +128,18 @@ class TestCreateSimpleSourceAssignment:
 class TestCreateWithSubscriptionSourceAndElement:
     @pytest.mark.asyncio
     async def test_source_skips_entry_without_id(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.side_effect = [
             [{"name": "no-id"}, {"id": "src_2"}],  # sources
             [{"id": "elem_1"}],  # metering elements
             [{"id": "org_1"}],  # organizations
         ]
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             await mgr.create_with_subscription(
                 {
-                    "product_data": _valid_product_data(),
-                    "subscription_data": _valid_subscription_data(),
+                    "product_data": valid_product_data(),
+                    "subscription_data": valid_subscription_data(),
                 }
             )
         sent = client.create_product.call_args[0][0]
@@ -188,36 +147,36 @@ class TestCreateWithSubscriptionSourceAndElement:
 
     @pytest.mark.asyncio
     async def test_all_sources_without_id_raise_tool_error(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.side_effect = [
             [{"name": "no-id"}],  # sources — none carry an id
             [{"id": "elem_1"}],
             [{"id": "org_1"}],
         ]
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             with pytest.raises(ToolError):
                 await mgr.create_with_subscription(
                     {
-                        "product_data": _valid_product_data(),
-                        "subscription_data": _valid_subscription_data(),
+                        "product_data": valid_product_data(),
+                        "subscription_data": valid_subscription_data(),
                     }
                 )
 
     @pytest.mark.asyncio
     async def test_element_skips_entry_without_id(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.side_effect = [
             [{"id": "src_1"}],  # sources
             [{"name": "no-id"}, {"id": "elem_2"}],  # metering elements
             [{"id": "org_1"}],  # organizations
         ]
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             await mgr.create_with_subscription(
                 {
-                    "product_data": _valid_product_data(),
-                    "subscription_data": _valid_subscription_data(),
+                    "product_data": valid_product_data(),
+                    "subscription_data": valid_subscription_data(),
                 }
             )
         sent = client.create_product.call_args[0][0]
@@ -393,7 +352,7 @@ class TestDefaultScanWindow:
 
     @pytest.mark.asyncio
     async def test_default_source_fetch_requests_a_scan_window(self):
-        client = _product_client()
+        client = product_client()
         await _first_id_bearing_entry_id(client.get_sources, client._extract_embedded_data)
         assert client.get_sources.await_args.kwargs.get("size", 1) >= 10
 
@@ -402,7 +361,7 @@ class TestDefaultScanWindow:
     async def test_scan_traverses_pages_when_first_page_has_no_id(self):
         """A full page of id-less entries must not end the scan: the next
         page is fetched (bounded) and its id-bearing entry wins."""
-        client = _product_client()
+        client = product_client()
         page0 = [{"name": f"no-id-{n}"} for n in range(20)]
         page1 = [{"id": "src_deep"}]
         client._extract_embedded_data.side_effect = [page0, page1]
@@ -416,7 +375,7 @@ class TestDefaultScanWindow:
     async def test_scan_stops_at_a_partial_page_of_idless_entries(self):
         """A partial page proves the listing is exhausted: no further fetch,
         no default assigned."""
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.side_effect = [[{"name": "no-id"}]]
         found = await _first_id_bearing_entry_id(
             client.get_sources, client._extract_embedded_data
@@ -428,7 +387,7 @@ class TestDefaultScanWindow:
     async def test_scan_is_bounded(self):
         """Every page full of id-less entries: the scan gives up after its
         page budget instead of walking the whole tenant."""
-        client = _product_client()
+        client = product_client()
         full_idless = [{"name": "no-id"} for _ in range(20)]
         client._extract_embedded_data.side_effect = [full_idless] * 10
         found = await _first_id_bearing_entry_id(
@@ -443,16 +402,16 @@ class TestDefaultScanWindow:
         """Giving up at the page budget is not proof of absence: the error
         for a truncated scan must say the scan was bounded, not that no
         sources exist."""
-        client = _product_client()
+        client = product_client()
         full_idless = [{"name": "no-id"} for _ in range(20)]
         client._extract_embedded_data.side_effect = [full_idless] * 10
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             with pytest.raises(ToolError) as exc:
                 await mgr.create_with_subscription(
                     {
-                        "product_data": _valid_product_data(),
-                        "subscription_data": _valid_subscription_data(),
+                        "product_data": valid_product_data(),
+                        "subscription_data": valid_subscription_data(),
                     }
                 )
         message = str(exc.value.message).lower()
@@ -461,15 +420,15 @@ class TestDefaultScanWindow:
 
     @pytest.mark.asyncio
     async def test_true_absence_keeps_the_existing_message(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.side_effect = [[]]
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             with pytest.raises(ToolError) as exc:
                 await mgr.create_with_subscription(
                     {
-                        "product_data": _valid_product_data(),
-                        "subscription_data": _valid_subscription_data(),
+                        "product_data": valid_product_data(),
+                        "subscription_data": valid_subscription_data(),
                     }
                 )
         assert "no sources available" in str(exc.value.message).lower()
@@ -483,7 +442,7 @@ class TestDefaultScanWindow:
         extractor, not a mock."""
         from src.revenium_mcp_server.client import ReveniumClient
 
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data = ReveniumClient._extract_embedded_data.__get__(client)
         client.get_sources = AsyncMock(
             return_value={"_embedded": {"sources": [{"id": "src_1"}]}}
@@ -494,12 +453,12 @@ class TestDefaultScanWindow:
         client.get_organizations = AsyncMock(
             return_value={"_embedded": {"organizations": [{"id": "org_1"}]}}
         )
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             await mgr.create_with_subscription(
                 {
-                    "product_data": _valid_product_data(),
-                    "subscription_data": _valid_subscription_data(),
+                    "product_data": valid_product_data(),
+                    "subscription_data": valid_subscription_data(),
                 }
             )
         sent = client.create_product.call_args[0][0]
@@ -508,18 +467,18 @@ class TestDefaultScanWindow:
 
     @pytest.mark.asyncio
     async def test_default_element_fetch_requests_a_scan_window(self):
-        client = _product_client()
+        client = product_client()
         client._extract_embedded_data.side_effect = [
             [{"id": "src_1"}],  # sources
             [{"id": "elem_1"}],  # metering elements
             [{"id": "org_1"}],  # organizations
         ]
-        mgr = _make_hierarchy_manager(client)
-        with patch(_GET_CONFIG, return_value="owner_123"):
+        mgr = make_hierarchy_manager(client)
+        with patch(GET_CONFIG, return_value="owner_123"):
             await mgr.create_with_subscription(
                 {
-                    "product_data": _valid_product_data(),
-                    "subscription_data": _valid_subscription_data(),
+                    "product_data": valid_product_data(),
+                    "subscription_data": valid_subscription_data(),
                 }
             )
         assert (

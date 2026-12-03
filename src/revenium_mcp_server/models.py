@@ -422,10 +422,11 @@ class UserStatus(str, Enum):
 
 
 class UserRole(str, Enum):
-    """User role enumeration for Revenium API."""
+    """The user roles this server offers, each one the platform's RoleGrantPolicy.CUSTOMER_GRANTABLE_ROLES holds."""
 
     ROLE_TENANT_ADMIN = "ROLE_TENANT_ADMIN"
     ROLE_API_CONSUMER = "ROLE_API_CONSUMER"
+    ROLE_READ_ONLY = "ROLE_READ_ONLY"
 
 
 class User(BaseReveniumModel):

@@ -9,19 +9,15 @@ request and words the second.
 
 from typing import Any, Dict, List, Mapping, Optional
 
-from .error_handling import raise_refusal
-from .validation import apply_filter_allowlist
+from .validation import apply_filter_allowlist, refuse_text_filter, sent_text_filter
 
 CREATOR_FILTER_KEY = "created_by_id"
 CREATOR_QUERY_PARAMETER = "createdById"
-CREATOR_FILTER_FIELD = f"filters.{CREATOR_FILTER_KEY}"
-
-_CREATOR_SPELLINGS = (CREATOR_FILTER_KEY, CREATOR_QUERY_PARAMETER)
 
 # Both lists refuse `type`, which their controllers bind without reading, and
-# `sort` only orders, so the name search is the one parameter beside the creator
-# that can empty a page.
-_QUERY_PARAMETERS_THAT_NARROW = frozenset({"query"})
+# `sort` only orders, so the name search is the one parameter both lists share
+# beside the creator that can empty a page.
+NAME_SEARCH_NARROWING: Mapping[str, str] = {"query": "query"}
 
 CREATOR_FILTER_EXAMPLE = {CREATOR_FILTER_KEY: "<user id from the users list>"}
 
@@ -48,34 +44,29 @@ def creator_checked_filters(
     a creator key the caller sent is checked whatever its value.
     """
     filters = apply_filter_allowlist(raw_filters, allowlist, action=action)
-    if not _creator_was_sent(raw_filters):
-        return filters
-    creator = filters.get(CREATOR_QUERY_PARAMETER)
-    if not isinstance(creator, str) or not creator.strip() or "@" in creator:
-        raise_refusal(
-            f"{CREATOR_FILTER_FIELD} takes {CREATOR_ID_SOURCE}; got {creator!r}.",
-            field=CREATOR_FILTER_FIELD,
-            value=creator,
-        )
-    return {**filters, CREATOR_QUERY_PARAMETER: creator.strip()}
-
-
-def _creator_was_sent(raw_filters: Any) -> bool:
-    return isinstance(raw_filters, Mapping) and any(
-        spelling in raw_filters for spelling in _CREATOR_SPELLINGS
+    creator = sent_text_filter(
+        raw_filters, filters, CREATOR_FILTER_KEY, CREATOR_QUERY_PARAMETER, takes=CREATOR_ID_SOURCE
     )
+    if creator is None:
+        return filters
+    if "@" in creator:
+        refuse_text_filter(CREATOR_FILTER_KEY, creator, takes=CREATOR_ID_SOURCE)
+    return {**filters, CREATOR_QUERY_PARAMETER: creator}
 
 
-def no_rule_by_creator(query_parameters: Dict[str, Any], rule_noun: str) -> Optional[str]:
+def no_rule_by_creator(
+    query_parameters: Dict[str, Any], rule_noun: str, *, narrowing: Mapping[str, str]
+) -> Optional[str]:
     """What an empty page means when it was narrowed to one creator, or None when it was not.
 
     query_parameters is what creator_checked_filters returns, keyed by the platform's
-    spelling (createdById), not the caller's filters argument.
+    spelling (createdById), not the caller's filters argument. narrowing maps each other
+    parameter that can empty this list's page to the key the caller wrote for it.
     """
     creator = query_parameters.get(CREATOR_QUERY_PARAMETER)
     if creator is None:
         return None
-    others = _other_narrowing_parameters(query_parameters)
+    others = _other_narrowing_filters(query_parameters, narrowing)
     if others:
         return (
             f"No {rule_noun} matched creator id {creator!r} together with the other filters "
@@ -88,9 +79,11 @@ def no_rule_by_creator(query_parameters: Dict[str, Any], rule_noun: str) -> Opti
     )
 
 
-def _other_narrowing_parameters(query_parameters: Dict[str, Any]) -> List[str]:
+def _other_narrowing_filters(
+    query_parameters: Dict[str, Any], narrowing: Mapping[str, str]
+) -> List[str]:
     return sorted(
-        key
-        for key, value in query_parameters.items()
-        if key in _QUERY_PARAMETERS_THAT_NARROW and value not in (None, "")
+        narrowing[parameter]
+        for parameter, value in query_parameters.items()
+        if parameter in narrowing and value not in (None, "")
     )

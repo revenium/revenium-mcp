@@ -9,7 +9,7 @@ from src.revenium_mcp_server.common.error_handling import ToolError
 from src.revenium_mcp_server.exceptions import ValidationError
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform
-from tests.unit.test_tool_config_registry_m4 import _call_through_the_boundary
+from tests.unit._helpers_registered_closures import call_through_the_boundary
 
 REASON = "Covers the October invoice spike"
 OWNER = "owner@example.com"
@@ -181,7 +181,7 @@ async def _call_manage_alerts(arguments, platform):
     with patch.object(AlertManagement, "get_client", AsyncMock(return_value=platform)), patch.object(
         AlertManagement, "_post_alert_creation_prompting", AsyncMock(return_value="")
     ):
-        return await _call_through_the_boundary(
+        return await call_through_the_boundary(
             "_register_manage_alerts", "manage_alerts", arguments, execute=True
         )
 

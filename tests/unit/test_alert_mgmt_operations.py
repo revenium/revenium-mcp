@@ -12,6 +12,7 @@ Covers:
 import ast
 import re
 
+import jsonschema
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -380,7 +381,7 @@ class TestAlertRuleListByCreator:
 
         assert "Unknown filter key 'owner'" in refused.value.message
         assert refused.value.message.endswith(
-            "Valid filter keys for 'list anomalies': created_by_id, query, sort"
+            "Valid filter keys for 'list anomalies': created_by_id, metric_type, query, sort"
         )
         alert_mgmt.anomaly_manager.list_anomalies.assert_not_called()
 
@@ -488,7 +489,7 @@ class TestAlertRuleListRefusesType:
     async def test_capabilities_say_type_is_refused(self, alert_mgmt):
         text = _text(await alert_mgmt.handle_action("get_capabilities", {}))
 
-        assert "accepted keys: created_by_id, query, sort;" in text
+        assert "accepted keys: created_by_id, metric_type, query, sort;" in text
         assert "type is refused" in text
         assert "query, sort, type" not in text
 
@@ -1782,6 +1783,348 @@ class TestBudgetPortfolioGroupLimit:
 
 
 # ---------------------------------------------------------------------------
+# BACK-6891: one per-group budget's groups, a page at a time, with totals over all of them
+# ---------------------------------------------------------------------------
+
+class TestSingleBudgetGroupPages:
+    @staticmethod
+    def _paged_progress(summary=None, group_page=None):
+        """GroupedBudgetProgressResource as release/v2.29.0 answers a request with a group argument."""
+        payload = {
+            "anomalyId": 178302,
+            "metricType": "TOTAL_COST",
+            "threshold": 500.0,
+            "groups": [
+                {"groupValue": "eng@acme.com", "groupDisplayName": "Eng", "currentValue": 600.0,
+                 "remaining": -100.0, "percentUsed": 1.2},
+            ],
+        }
+        if summary is not None:
+            payload["summary"] = summary
+        if group_page is not None:
+            payload["groupPage"] = group_page
+        return payload
+
+    SUMMARY = {
+        "groupCount": 1200,
+        "groupsOverLimit": 37,
+        "checkedGroupCount": 1198,
+        "worstPercentUsed": 1.2,
+        "totalCurrentValue": 48210.5,
+    }
+    FIRST_OF_48 = {"size": 25, "totalElements": 1200, "totalPages": 48, "number": 0}
+    OUTSIDE_THE_BMP = "\U0001D400"
+
+    async def _single(self, alert_mgmt, mock_client, payload, **arguments):
+        mock_client.get_anomaly_budget_progress = AsyncMock(return_value=payload)
+        return _text(
+            await alert_mgmt._handle_get_budget_progress(
+                mock_client, {"anomaly_id": "5jgQQ7", **arguments}
+            )
+        )
+
+    @staticmethod
+    def _entry_line(text):
+        return next(ln for ln in text.splitlines() if ln.startswith("- "))
+
+    @pytest.mark.asyncio
+    async def test_summary_gives_the_totals_over_every_group_instead_of_state_unavailable(
+        self, alert_mgmt, mock_client
+    ):
+        text = await self._single(
+            alert_mgmt, mock_client, self._paged_progress(self.SUMMARY, self.FIRST_OF_48), group_size=25
+        )
+        assert "state unavailable" not in text
+        assert self._entry_line(text) == (
+            "- `178302` · metric TOTAL_COST · 48210.5/500 summed across groups"
+            " · highest group 120% used (the figure the per-group alert uses)"
+            " · 37 of 1198 checked groups at or over the threshold"
+            " · 1200 groups, 2 of them deleted departments' groups that are never checked"
+        )
+
+    @pytest.mark.asyncio
+    async def test_every_group_checked_says_only_how_many_are_over(self, alert_mgmt, mock_client):
+        summary = {**self.SUMMARY, "groupCount": 1198}
+        text = await self._single(alert_mgmt, mock_client, self._paged_progress(summary), group_size=25)
+        assert self._entry_line(text).endswith(" · 37 of 1198 checked groups at or over the threshold")
+
+    @pytest.mark.asyncio
+    async def test_a_summary_without_a_highest_group_share_prints_no_share(
+        self, alert_mgmt, mock_client
+    ):
+        summary = {**self.SUMMARY, "worstPercentUsed": None}
+        text = await self._single(alert_mgmt, mock_client, self._paged_progress(summary), group_size=25)
+        assert self._entry_line(text) == (
+            "- `178302` · metric TOTAL_COST · 48210.5/500 summed across groups"
+            " · 37 of 1198 checked groups at or over the threshold"
+            " · 1200 groups, 2 of them deleted departments' groups that are never checked"
+        )
+        assert "highest group" not in text
+
+    @pytest.mark.asyncio
+    async def test_the_page_line_says_which_page_and_how_many_groups_match(
+        self, alert_mgmt, mock_client
+    ):
+        text = await self._single(
+            alert_mgmt, mock_client, self._paged_progress(self.SUMMARY, self.FIRST_OF_48),
+            group_search="eng",
+        )
+        assert "Groups: page 1 of 48 (group_page=0) · 1200 matching" in text
+        assert (
+            "More groups exist: pass group_page=1 with the same group_size and group_search "
+            "for the next page." in text
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_last_page_offers_no_next_page(self, alert_mgmt, mock_client):
+        last = {**self.FIRST_OF_48, "number": 47}
+        text = await self._single(
+            alert_mgmt, mock_client, self._paged_progress(self.SUMMARY, last), group_page=47
+        )
+        assert "Groups: page 48 of 48 (group_page=47) · 1200 matching" in text
+        assert "More groups exist" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_search_no_group_matches_says_so(self, alert_mgmt, mock_client):
+        empty = {"size": 25, "totalElements": 0, "totalPages": 0, "number": 0}
+        text = await self._single(
+            alert_mgmt, mock_client, self._paged_progress(self.SUMMARY, empty), group_search="zzz"
+        )
+        assert "Groups: no group matches · 0 matching" in text
+        assert "page 1 of 0" not in text
+        assert "More groups exist" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_page_past_the_last_names_the_last_page(self, alert_mgmt, mock_client):
+        past = {**self.FIRST_OF_48, "number": 50}
+        text = await self._single(
+            alert_mgmt, mock_client, self._paged_progress(self.SUMMARY, past), group_page=50
+        )
+        assert (
+            "Groups: group_page=50 is past the last page, group_page=47 · 1200 matching" in text
+        )
+        assert "More groups exist" not in text
+
+    @pytest.mark.asyncio
+    async def test_group_page_above_the_platforms_int_range_is_refused_before_the_call(
+        self, alert_mgmt, mock_client
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await self._single(alert_mgmt, mock_client, self._paged_progress(), group_page=2**31)
+        assert exc_info.value.field == "group_page"
+        assert str(2**31 - 1) in exc_info.value.message
+        mock_client.get_anomaly_budget_progress.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_highest_group_page_the_platform_reads_is_sent(self, alert_mgmt, mock_client):
+        await self._single(alert_mgmt, mock_client, self._paged_progress(), group_page=2**31 - 1)
+        assert mock_client.get_anomaly_budget_progress.call_args.kwargs["groupPage"] == 2**31 - 1
+
+    @pytest.mark.asyncio
+    async def test_group_search_is_measured_in_the_platforms_utf16_units(
+        self, alert_mgmt, mock_client
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await self._single(alert_mgmt, mock_client, self._paged_progress(), group_search=self.OUTSIDE_THE_BMP * 51)
+        assert exc_info.value.field == "group_search"
+        assert "it has 102" in exc_info.value.message
+        assert "100 UTF-16 units" in exc_info.value.message
+        assert "counts as 2" in exc_info.value.message
+        mock_client.get_anomaly_budget_progress.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_fifty_characters_of_two_utf16_units_each_are_sent(self, alert_mgmt, mock_client):
+        await self._single(alert_mgmt, mock_client, self._paged_progress(), group_search=self.OUTSIDE_THE_BMP * 50)
+        assert mock_client.get_anomaly_budget_progress.call_args.kwargs["groupSearch"] == self.OUTSIDE_THE_BMP * 50
+
+    @pytest.mark.asyncio
+    async def test_group_search_is_measured_after_the_platform_trims_it(self, alert_mgmt, mock_client):
+        search = "  " + "x" * 100 + "  "
+        await self._single(alert_mgmt, mock_client, self._paged_progress(), group_search=search)
+        assert mock_client.get_anomaly_budget_progress.call_args.kwargs["groupSearch"] == search
+
+    @pytest.mark.asyncio
+    async def test_a_400_with_a_group_argument_is_not_reported_as_a_missing_alert(
+        self, alert_mgmt, mock_client
+    ):
+        mock_client.get_anomaly_budget_progress = AsyncMock(
+            side_effect=ReveniumAPIError(
+                "HTTP 400: Invalid request",
+                status_code=400,
+                platform_text="Invalid request - groupSize must be between 1 and 100. Received 0.",
+            )
+        )
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt._handle_get_budget_progress(
+                mock_client, {"anomaly_id": "5jgQQ7", "group_size": 25}
+            )
+        assert exc_info.value.message == (
+            "The platform refused the budget progress of '5jgQQ7' (Invalid request - groupSize must be "
+            "between 1 and 100. Received 0.). It answers 400 for a group_page, group_size or "
+            "group_search it does not accept, and for an alert that is not a CUMULATIVE_USAGE budget "
+            "with a tracking period."
+        )
+        assert exc_info.value.suggestions == [
+            "Send group_page from 0, group_size from 1 to 100 and group_search of at most 100 UTF-16 "
+            "units after trimming (a character outside the Basic Multilingual Plane, such as an emoji, "
+            "counts as 2)",
+            "Use get(anomaly_id=...) to check the alert's alertType",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_400_without_a_group_argument_says_the_alert_is_not_a_budget(
+        self, alert_mgmt, mock_client
+    ):
+        mock_client.get_anomaly_budget_progress = AsyncMock(
+            side_effect=ReveniumAPIError(
+                "HTTP 400: Invalid request",
+                status_code=400,
+                platform_text="Anomaly with id 5jgQQ7 is not a CUMULATIVE_USAGE type anomaly",
+            )
+        )
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_id": "5jgQQ7"})
+        assert exc_info.value.message == (
+            "The platform refused the budget progress of '5jgQQ7' (Anomaly with id 5jgQQ7 is not a "
+            "CUMULATIVE_USAGE type anomaly). It answers 400 for an alert that is not a "
+            "CUMULATIVE_USAGE budget with a tracking period."
+        )
+        assert exc_info.value.suggestions == [
+            "Use get(anomaly_id=...) to check the alert's alertType",
+            "Budget progress applies to alerts created via create_cumulative_usage_alert",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_400_that_cannot_decode_the_id_is_still_a_missing_alert_with_group_arguments(
+        self, alert_mgmt, mock_client
+    ):
+        mock_client.get_anomaly_budget_progress = AsyncMock(
+            side_effect=ReveniumAPIError(
+                "HTTP 400: Failed to decode hashed id", status_code=400,
+                response_data={"error_data": {"message": "Failed to decode hashed id"}},
+            )
+        )
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt._handle_get_budget_progress(
+                mock_client, {"anomaly_id": "zZzBogus9", "group_size": 25}
+            )
+        assert exc_info.value.message == "Alert not found for id: 'zZzBogus9'"
+
+    @pytest.mark.asyncio
+    async def test_an_answer_without_a_group_page_prints_no_page_line(self, alert_mgmt, mock_client):
+        text = await self._single(alert_mgmt, mock_client, self._paged_progress())
+        assert "Groups: page" not in text
+        assert self._entry_line(text) == (
+            "- `178302` · metric TOTAL_COST · 600/500 summed across groups"
+            " · highest group 120% used (the figure the per-group alert uses)"
+            " · 1 of 1 checked groups at or over the threshold"
+        )
+
+    @pytest.mark.asyncio
+    async def test_group_arguments_reach_the_single_read_in_the_platform_spelling(
+        self, alert_mgmt, mock_client
+    ):
+        await self._single(
+            alert_mgmt, mock_client, self._paged_progress(),
+            group_page="2", group_size=10, group_search="eng",
+        )
+        kwargs = mock_client.get_anomaly_budget_progress.call_args.kwargs
+        assert (kwargs["groupPage"], kwargs["groupSize"], kwargs["groupSearch"]) == (2, 10, "eng")
+
+    @pytest.mark.asyncio
+    async def test_no_group_argument_sends_no_group_parameter(self, alert_mgmt, mock_client):
+        await self._single(alert_mgmt, mock_client, self._paged_progress())
+        kwargs = mock_client.get_anomaly_budget_progress.call_args.kwargs
+        assert not {"groupPage", "groupSize", "groupSearch"} & kwargs.keys()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "argument", [{"group_page": 0}, {"group_size": 10}, {"group_search": "eng"}]
+    )
+    async def test_group_arguments_are_refused_with_anomaly_ids(
+        self, alert_mgmt, mock_client, argument
+    ):
+        mock_client.get_budget_progress_bulk = AsyncMock(return_value={"items": []})
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt._handle_get_budget_progress(
+                mock_client, {"anomaly_ids": ["a1", "a2"], **argument}
+            )
+        assert next(iter(argument)) in exc_info.value.message
+        assert "anomaly_id" in exc_info.value.message
+        mock_client.get_budget_progress_bulk.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("group_size", [0, 101, True, 2.5, "ten"])
+    async def test_group_size_outside_1_to_100_is_refused_before_the_call(
+        self, alert_mgmt, mock_client, group_size
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await self._single(alert_mgmt, mock_client, self._paged_progress(), group_size=group_size)
+        assert exc_info.value.field == "group_size"
+        assert "1 to 100" in exc_info.value.message
+        mock_client.get_anomaly_budget_progress.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("group_page", [-1, True, "first"])
+    async def test_group_page_below_zero_or_not_whole_is_refused_before_the_call(
+        self, alert_mgmt, mock_client, group_page
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await self._single(alert_mgmt, mock_client, self._paged_progress(), group_page=group_page)
+        assert exc_info.value.field == "group_page"
+        mock_client.get_anomaly_budget_progress.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_group_search_over_100_characters_is_refused_before_the_call(
+        self, alert_mgmt, mock_client
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await self._single(alert_mgmt, mock_client, self._paged_progress(), group_search="x" * 101)
+        assert exc_info.value.field == "group_search"
+        assert "100 UTF-16 units" in exc_info.value.message
+        mock_client.get_anomaly_budget_progress.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_group_search_of_100_characters_is_sent(self, alert_mgmt, mock_client):
+        await self._single(alert_mgmt, mock_client, self._paged_progress(), group_search="x" * 100)
+        assert mock_client.get_anomaly_budget_progress.call_args.kwargs["groupSearch"] == "x" * 100
+
+    @pytest.mark.asyncio
+    async def test_the_portfolio_refuses_the_group_page_arguments(self, alert_mgmt, mock_client):
+        mock_client.get_budget_portfolio = AsyncMock(return_value={"_embedded": {}})
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt.handle_action("get_budget_portfolio", {"group_size": 10})
+        assert "group_size" in exc_info.value.message
+        mock_client.get_budget_portfolio.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_group_page_arguments_are_in_the_input_schema(self, alert_mgmt):
+        properties = (await alert_mgmt._get_input_schema())["properties"]
+        assert (properties["group_size"]["minimum"], properties["group_size"]["maximum"]) == (1, 100)
+        assert (properties["group_page"]["minimum"], properties["group_page"]["maximum"]) == (0, 2**31 - 1)
+
+    @pytest.mark.asyncio
+    async def test_the_group_search_schema_states_the_limit_the_tool_and_platform_apply(self, alert_mgmt):
+        group_search = (await alert_mgmt._get_input_schema())["properties"]["group_search"]
+        assert group_search["description"].endswith(
+            "The totals still cover every group. The text may be at most 100 UTF-16 units after trimming (a character "
+            "outside the Basic Multilingual Plane, such as an emoji, counts as 2)"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "search", ["  " + "x" * 100 + "  ", "\U0001D400" * 50, "x" * 100], ids=["padded", "astral", "plain"]
+    )
+    async def test_the_group_search_schema_admits_every_search_the_tool_sends(
+        self, alert_mgmt, mock_client, search
+    ):
+        group_search = (await alert_mgmt._get_input_schema())["properties"]["group_search"]
+        await self._single(alert_mgmt, mock_client, self._paged_progress(), group_search=search)
+        jsonschema.validate(search, group_search)
+        assert mock_client.get_anomaly_budget_progress.call_args.kwargs["groupSearch"] == search
+
+
+# ---------------------------------------------------------------------------
 # BACK-2374 Part D: get_budget_portfolio (budget-progress read scoped to the resolved team)
 # ---------------------------------------------------------------------------
 
@@ -2163,7 +2506,7 @@ class TestHandleGetBudgetProgress:
         assert line.endswith("· 1250 outside every department (not covered by this budget)")
 
     @pytest.mark.asyncio
-    async def test_single_grouped_progress_without_the_figure_keeps_its_line(
+    async def test_single_grouped_progress_without_the_figure_reads_its_groups(
         self, alert_mgmt, mock_client
     ):
         mock_client.get_anomaly_budget_progress = AsyncMock(
@@ -2173,7 +2516,11 @@ class TestHandleGetBudgetProgress:
             await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_id": "5jgQQ7"})
         )
         line = next(ln for ln in text.splitlines() if ln.startswith("- "))
-        assert line == "- `178302` — TOTAL_COST: state unavailable"
+        assert line == (
+            "- `178302` · metric TOTAL_COST · 300/500 summed across groups"
+            " · highest group 60% used (the figure the per-group alert uses)"
+            " · 0 of 1 checked groups at or over the threshold"
+        )
 
     @pytest.mark.asyncio
     async def test_single_forwards_filters(self, alert_mgmt, mock_client):
@@ -2186,20 +2533,25 @@ class TestHandleGetBudgetProgress:
         assert kwargs["now"] == "2026-07-10T00:00:00Z"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", [400, 403])
-    async def test_single_400_403_translate_to_not_found(self, alert_mgmt, mock_client, status):
-        """Live dev evidence: bogus ids 400, deleted ids 403 — GET-by-id has
-        no input other than the id, so both mean 'no accessible alert'."""
-        from src.revenium_mcp_server.client import ReveniumAPIError
-
-        mock_client.get_anomaly_budget_progress = AsyncMock(
-            side_effect=ReveniumAPIError("boom", status_code=status)
-        )
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            ReveniumAPIError(
+                "HTTP 400: Failed to decode hashed id", status_code=400,
+                response_data={"error_data": {"details": {"Decoding error": "Failed to decode hashed Id: [zZzBogus9]"}}},
+            ),
+            ReveniumAPIError("boom", status_code=403),
+        ],
+        ids=["undecodable id 400", "deleted id 403"],
+    )
+    async def test_single_undecodable_400_and_403_translate_to_not_found(self, alert_mgmt, mock_client, refusal):
+        """Live dev evidence: bogus ids 400 (the id does not decode), deleted ids 403."""
+        mock_client.get_anomaly_budget_progress = AsyncMock(side_effect=refusal)
         with pytest.raises(ToolError) as exc_info:
             await alert_mgmt._handle_get_budget_progress(
                 mock_client, {"anomaly_id": "zZzBogus9"}
             )
-        assert "zZzBogus9" in str(exc_info.value.message)
+        assert exc_info.value.message == "Alert not found for id: 'zZzBogus9'"
 
     async def test_single_404_translates_to_not_found(self, alert_mgmt, mock_client):
         from src.revenium_mcp_server.client import ReveniumAPIError
@@ -2211,16 +2563,25 @@ class TestHandleGetBudgetProgress:
         assert "missing" in str(exc.value.message)
 
     @pytest.mark.asyncio
-    async def test_single_422_explains_cumulative_usage_requirement(self, alert_mgmt, mock_client):
-        from src.revenium_mcp_server.client import ReveniumAPIError
+    async def test_single_uncoded_422_names_what_the_platform_answers_422_for(self, alert_mgmt, mock_client):
         mock_client.get_anomaly_budget_progress = AsyncMock(
-            side_effect=ReveniumAPIError("not cumulative", status_code=422)
+            side_effect=ReveniumAPIError(
+                "HTTP 422: Unprocessable",
+                status_code=422,
+                platform_text="Invalid ISO-8601 timestamp format for 'now' parameter: yesterday",
+            )
         )
         with pytest.raises(ToolError) as exc:
-            await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_id": "a1"})
-        assert "CUMULATIVE_USAGE" in str(exc.value.message) or any(
-            "CUMULATIVE_USAGE" in s for s in exc.value.suggestions
+            await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_id": "a1", "now": "yesterday"})
+        assert exc.value.message == (
+            "The platform could not calculate the budget progress of 'a1' (Invalid ISO-8601 timestamp "
+            "format for 'now' parameter: yesterday). It answers 422 for a now that is not an ISO-8601 "
+            "timestamp, and for a budget whose settings it cannot calculate."
         )
+        assert exc.value.suggestions == [
+            "Send now as an ISO-8601 timestamp with an offset, such as 2026-07-10T00:00:00Z, or omit it",
+            "Use get(anomaly_id=...) to review the budget's filters, grouping and period",
+        ]
 
     @pytest.mark.asyncio
     async def test_single_5xx_propagates(self, alert_mgmt, mock_client):

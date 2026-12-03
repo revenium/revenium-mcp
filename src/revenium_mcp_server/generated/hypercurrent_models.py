@@ -327,6 +327,22 @@ class AddDepartmentAdminRequestRead(BaseModel):
     )
 
 
+class AdministratorName(BaseModel):
+    name: Optional[str] = None
+
+
+class Scope(StrEnum):
+    EVERYONE = 'EVERYONE'
+    DEPARTMENT = 'DEPARTMENT'
+    PEOPLE = 'PEOPLE'
+
+
+class Affected(BaseModel):
+    count: Optional[int] = None
+    departmentName: Optional[str] = None
+    scope: Optional[Scope] = None
+
+
 class Source(Enum):
     """
     How the agent record was created
@@ -738,6 +754,23 @@ class BillingProfileRead(BaseModel):
     )
 
 
+class BlockedNowRule(BaseModel):
+    name: Optional[str] = None
+    ruleId: Optional[str] = None
+
+
+class BlockedPerson(BaseModel):
+    blockedBy: Optional[list[str]] = Field(
+        None,
+        description='Every rule blocking the person: department caps first, strongest first, then per-person rules.',
+    )
+    email: Optional[str] = None
+    key: Optional[str] = Field(
+        None, description='The value to put in /spend/check?subscriber=.'
+    )
+    label: Optional[str] = None
+
+
 class BudgetDepartmentFilterResource(BaseModel):
     """
     The one department a budget is filtered to
@@ -915,6 +948,11 @@ class BulkDeleteResponseRead(BaseModel):
     requestedCount: Optional[int] = None
 
 
+class Scope1(StrEnum):
+    ALL_CALLS = 'ALL_CALLS'
+    SOME_CALLS = 'SOME_CALLS'
+
+
 class Membership(StrEnum):
     """
     RESOLVED: the rules' appliesToCaller answers are present, except where that field lists a reason to leave one out. UNAVAILABLE: Revenium could not read which departments the caller belongs to, so they are absent. NOT_NEEDED: the answer has no department rule, so nothing was looked up.
@@ -935,6 +973,33 @@ class CallerScope(BaseModel):
         None,
         description="RESOLVED: the rules' appliesToCaller answers are present, except where that field lists a reason to leave one out. UNAVAILABLE: Revenium could not read which departments the caller belongs to, so they are absent. NOT_NEEDED: the answer has no department rule, so nothing was looked up.",
         examples=['RESOLVED'],
+    )
+
+
+class Role(StrEnum):
+    """
+    ADMINISTRATOR: a person acting under a team-wide role, and every author of a change saved before roles were recorded or of an alert change. DEPARTMENT_ADMIN: a person acting as a Department Admin. An author a Member or Department Admin sees by role only reads the role they acted under. REVENIUM_SUPPORT: Revenium staff, never named. Ignore unknown values.
+    """
+
+    ADMINISTRATOR = 'ADMINISTRATOR'
+    DEPARTMENT_ADMIN = 'DEPARTMENT_ADMIN'
+    API_KEY = 'API_KEY'
+    REVENIUM_SUPPORT = 'REVENIUM_SUPPORT'
+    SYSTEM = 'SYSTEM'
+
+
+class ChangeAuthorView(BaseModel):
+    """
+    Who made a change, masked for the viewer.
+    """
+
+    name: Optional[str] = Field(
+        None,
+        description="The author as the change history shows it: a person's email, or `API key <name> (owner <email>)`. Absent where the viewer sees the role only (a Member; a Department Admin on a rule outside their departments), and always absent for REVENIUM_SUPPORT and SYSTEM.",
+    )
+    role: Optional[Role] = Field(
+        None,
+        description='ADMINISTRATOR: a person acting under a team-wide role, and every author of a change saved before roles were recorded or of an alert change. DEPARTMENT_ADMIN: a person acting as a Department Admin. An author a Member or Department Admin sees by role only reads the role they acted under. REVENIUM_SUPPORT: Revenium staff, never named. Ignore unknown values.',
     )
 
 
@@ -1000,7 +1065,7 @@ class Kind(StrEnum):
     SYSTEM = 'SYSTEM'
 
 
-class Role(StrEnum):
+class Role1(StrEnum):
     """
     The role the author acted under. A change saved before roles were recorded, and every alert change, reads ADMINISTRATOR, the only role that could make it; a system change reads SYSTEM.
     """
@@ -1031,7 +1096,7 @@ class ChangedBy(BaseModel):
         examples=['API key ci-bot (owner ops@acme.com)'],
     )
     kind: Optional[Kind] = Field(None, description='The kind of author')
-    role: Optional[Role] = Field(
+    role: Optional[Role1] = Field(
         None,
         description='The role the author acted under. A change saved before roles were recorded, and every alert change, reads ADMINISTRATOR, the only role that could make it; a system change reads SYSTEM.',
         examples=['DEPARTMENT_ADMIN'],
@@ -1041,6 +1106,20 @@ class ChangedBy(BaseModel):
         description='The stored author exactly as recorded, already masked; `SYSTEM` for a system change, a change with no recorded author, and the starting state recorded when change history began. Any other starting state keeps its recorded author. `administrator` or `department admin` where the author is shown to a Member or Department Admin by role.',
         examples=['ops@acme.com via API key 5jW1GD (ci-bot)'],
     )
+
+
+class Option(StrEnum):
+    PERSONAL_LIMIT = 'PERSONAL_LIMIT'
+    RAISE_LIMIT = 'RAISE_LIMIT'
+    WAIT = 'WAIT'
+    WARN_ONLY_UNTIL = 'WARN_ONLY_UNTIL'
+    SWITCH_TO_REHEARSAL = 'SWITCH_TO_REHEARSAL'
+    TURN_OFF = 'TURN_OFF'
+
+
+class ClearOptionEntry(BaseModel):
+    allowed: Optional[bool] = None
+    option: Optional[Option] = None
 
 
 class ApiRateProvider(StrEnum):
@@ -1423,6 +1502,194 @@ class WindowType(Enum):
     QUARTERLY = 'QUARTERLY'
 
 
+class CoverageAlias(BaseModel):
+    email: Optional[str] = None
+
+
+class NotComputedEnum(StrEnum):
+    DEPARTMENT_CAPS = 'DEPARTMENT_CAPS'
+    PER_PERSON_RULES = 'PER_PERSON_RULES'
+
+
+class Status1(StrEnum):
+    COMPUTED = 'COMPUTED'
+    PARTIAL = 'PARTIAL'
+    NOT_COMPUTED = 'NOT_COMPUTED'
+
+
+class CoverageBlockedNowResource(BaseModel):
+    asOf: Optional[str] = None
+    count: Optional[int] = None
+    first: Optional[list[BlockedPerson]] = None
+    hiddenCount: Optional[int] = Field(
+        None,
+        description='People counted in count who are left out of first because only rules hidden from the viewer block them.',
+    )
+    limit: Optional[int] = None
+    nextOffset: Optional[int] = Field(
+        None,
+        description='The blockedNowOffset that reads the next people; null when first holds the last of them.',
+        examples=[25],
+    )
+    notComputed: Optional[list[NotComputedEnum]] = None
+    offset: Optional[int] = Field(
+        None,
+        description='Where first starts in the whole ordered list of nameable blocked people: the blockedNowOffset asked for.',
+        examples=[0],
+    )
+    rules: Optional[list[BlockedNowRule]] = Field(
+        None, description='The name of every rule id in any first[].blockedBy.'
+    )
+    status: Optional[Status1] = None
+
+
+class RuleType(StrEnum):
+    DEPARTMENT = 'DEPARTMENT'
+    PER_PERSON = 'PER_PERSON'
+    POOLED = 'POOLED'
+
+
+class CoverageBlockingRule(BaseModel):
+    asOf: Optional[str] = None
+    balance: Optional[float] = Field(
+        None, description='Absent when the row is locked for the viewer.'
+    )
+    limit: Optional[float] = None
+    percentUsed: Optional[float] = Field(
+        None, description='Absent when the row is locked for the viewer.'
+    )
+    ruleId: Optional[str] = None
+    ruleName: Optional[str] = None
+    ruleType: Optional[RuleType] = None
+    windowEnd: Optional[str] = None
+
+
+class CoverageEventTotals(BaseModel):
+    atLeast: Optional[bool] = None
+    blocked: Optional[int] = None
+    lastBlockedAt: Optional[str] = None
+    since: Optional[str] = None
+    warned: Optional[int] = None
+    wouldBlock: Optional[int] = None
+    wouldWarn: Optional[int] = None
+
+
+class CoverageLinkedAlertResource(BaseModel):
+    deleted: Optional[bool] = Field(
+        None, description='True when the alert has been deleted; the link is kept.'
+    )
+    firing: Optional[bool] = Field(None, description='False when deleted.')
+    id: Optional[str] = None
+    name: Optional[str] = None
+
+
+class CoverageMemberLimits(BaseModel):
+    atLeast: Optional[bool] = None
+    blocked: Optional[int] = None
+    ruleCount: Optional[int] = None
+    warned: Optional[int] = None
+    wouldBlock: Optional[int] = None
+    wouldWarn: Optional[int] = None
+
+
+class Identity(StrEnum):
+    """
+    BARE_IDENTITY: the value matched nobody in the directory, so no department rule can apply.
+    """
+
+    DIRECTORY_PERSON = 'DIRECTORY_PERSON'
+    BARE_IDENTITY = 'BARE_IDENTITY'
+
+
+class PerPersonScope(Enum):
+    MEMBERS_TODAY = 'MEMBERS_TODAY'
+    NOT_COMPUTED = 'NOT_COMPUTED'
+
+
+class CoverageRuleEvents(BaseModel):
+    atLeast: Optional[bool] = None
+    blocked: Optional[int] = None
+    lastBlockedAt: Optional[str] = None
+    ruleId: Optional[str] = None
+    since: Optional[str] = None
+    warned: Optional[int] = None
+    wouldBlock: Optional[int] = None
+    wouldWarn: Optional[int] = None
+
+
+class Action3(StrEnum):
+    BLOCK = 'BLOCK'
+    WARN_ONLY = 'WARN_ONLY'
+    NOTIFY = 'NOTIFY'
+
+
+class EnforcedBy(StrEnum):
+    SDK = 'SDK'
+    LAPTOP_HOOK = 'LAPTOP_HOOK'
+    COWORK_GATE = 'COWORK_GATE'
+    NONE = 'NONE'
+
+
+class Kind1(StrEnum):
+    CAP = 'CAP'
+    ALERT = 'ALERT'
+
+
+class Measures(StrEnum):
+    PER_PERSON = 'PER_PERSON'
+    POOLED = 'POOLED'
+    PER_DEPARTMENT = 'PER_DEPARTMENT'
+
+
+class Section(StrEnum):
+    BLOCKING_NOW = 'BLOCKING_NOW'
+    ENFORCED_UNDER_LIMIT = 'ENFORCED_UNDER_LIMIT'
+    WARN_ONLY = 'WARN_ONLY'
+    REHEARSAL = 'REHEARSAL'
+    ALERTS = 'ALERTS'
+    SWITCHED_OFF = 'SWITCHED_OFF'
+
+
+class Status2(StrEnum):
+    BLOCKED = 'BLOCKED'
+    WARNED = 'WARNED'
+    UNDER = 'UNDER'
+    WOULD_BLOCK = 'WOULD_BLOCK'
+    OVER_NOTIFY_ONLY = 'OVER_NOTIFY_ONLY'
+    FIRING = 'FIRING'
+    QUIET = 'QUIET'
+    OFF = 'OFF'
+    UNREAD = 'UNREAD'
+    PER_PERSON = 'PER_PERSON'
+
+
+class Note(StrEnum):
+    NO_SUBSCRIBER_FAILS_OPEN = 'NO_SUBSCRIBER_FAILS_OPEN'
+    NOT_IN_DIRECTORY = 'NOT_IN_DIRECTORY'
+    DEPARTMENT_NOT_LINKED = 'DEPARTMENT_NOT_LINKED'
+    MOVED_THIS_WINDOW = 'MOVED_THIS_WINDOW'
+
+
+class NothingCanBlockReason(StrEnum):
+    COST_CONTROLS_OFF = 'COST_CONTROLS_OFF'
+    RULES_NOT_COMPILED = 'RULES_NOT_COMPILED'
+    COMPILED_RULES_EXPIRED = 'COMPILED_RULES_EXPIRED'
+    KEY_NOT_INDEXED = 'KEY_NOT_INDEXED'
+    EVALUATION_FAILED = 'EVALUATION_FAILED'
+
+
+class State(StrEnum):
+    NOTHING_CAN_BLOCK = 'NOTHING_CAN_BLOCK'
+    BLOCKED = 'BLOCKED'
+    BLOCKED_FOR_SOME_CALLS = 'BLOCKED_FOR_SOME_CALLS'
+    ONLY_ALERTS_CAN_ACT = 'ONLY_ALERTS_CAN_ACT'
+    PARTIAL = 'PARTIAL'
+    WARNED = 'WARNED'
+    NEAR_LIMIT = 'NEAR_LIMIT'
+    CLEAR = 'CLEAR'
+    NOT_COVERED = 'NOT_COVERED'
+
+
 class CoworkOrgLinkRequestRead(BaseModel):
     claudeOrgUuid: Optional[str] = Field(
         None,
@@ -1434,7 +1701,7 @@ class CoworkOrgLinkRequestRead(BaseModel):
     )
 
 
-class State(StrEnum):
+class State1(StrEnum):
     LINKED = 'LINKED'
     LINKED_BY_ANOTHER_ACCOUNT = 'LINKED_BY_ANOTHER_ACCOUNT'
     NOT_LINKED = 'NOT_LINKED'
@@ -1444,7 +1711,7 @@ class CoworkOrgLinkResponseRead(BaseModel):
     claudeOrgUuid: Optional[str] = None
     id: Optional[str] = None
     source: Optional[str] = None
-    state: Optional[State] = None
+    state: Optional[State1] = None
     toolName: Optional[str] = Field(
         None,
         description='The name shown in Cowork in place of Revenium, or null when none is set.',
@@ -1487,6 +1754,12 @@ class DataSourceConnectionResourceRead(BaseModel):
     )
 
 
+class DepartmentAdminName(BaseModel):
+    departmentId: Optional[int] = None
+    departmentName: Optional[str] = None
+    name: Optional[str] = None
+
+
 class Source3(StrEnum):
     """
     How the person was named
@@ -1525,6 +1798,11 @@ class DepartmentBudgetCandidate(BaseModel):
     departmentId: Optional[int] = None
     ruleId: Optional[int] = None
     tier: Optional[str] = None
+
+
+class DepartmentPathEntry(BaseModel):
+    id: Optional[int] = None
+    name: Optional[str] = None
 
 
 class Source4(StrEnum):
@@ -1616,7 +1894,7 @@ class EnforcementEventHistoryResourceRead(BaseModel):
     )
 
 
-class Action3(Enum):
+class Action4(Enum):
     """
     The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.
     """
@@ -1999,7 +2277,7 @@ class Risk(Enum):
     CRITICAL = 'CRITICAL'
 
 
-class Action4(Enum):
+class Action5(Enum):
     """
     Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.
     """
@@ -2055,7 +2333,7 @@ class Source6(Enum):
     API = 'API'
 
 
-class Action5(Enum):
+class Action6(Enum):
     """
     The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.
     """
@@ -2151,7 +2429,7 @@ class PaymentSource(StrEnum):
     INVOICE_ONLY_NO_PAYMENT = 'INVOICE_ONLY_NO_PAYMENT'
 
 
-class State1(Enum):
+class State2(Enum):
     """
     The current state of the invoice in its lifecycle
     """
@@ -2623,6 +2901,11 @@ class FilterValuesResponse(BaseModel):
         None,
         description='Accepted values. Vendor groups come first (Anthropic, Google and OpenAI for every team, plus any other group a recorded label belongs to), then every provider label the team recorded in the last 90 days. A save with a value outside this list is rejected with 400.',
     )
+
+
+class FoldedCounts(BaseModel):
+    switchedOff: Optional[int] = None
+    teamWideAlerts: Optional[int] = None
 
 
 class MetricType14(StrEnum):
@@ -3167,7 +3450,7 @@ class LinkedAlertResourceWrite(BaseModel):
     )
 
 
-class Action6(StrEnum):
+class Action7(StrEnum):
     """
     What the rule does once crossed: BLOCK refuses calls, WARN_ONLY warns.
     """
@@ -3249,7 +3532,7 @@ class LockedEnforcementRule(BaseModel):
     A rule that binds a Member or Department Admin whose figure is not theirs to see, with its limit and standing and no spend.
     """
 
-    action: Optional[Action6] = Field(
+    action: Optional[Action7] = Field(
         None,
         description='What the rule does once crossed: BLOCK refuses calls, WARN_ONLY warns.',
         examples=['BLOCK'],
@@ -3456,6 +3739,12 @@ class NavCustomizationWrite(BaseModel):
         max_length=100,
         min_length=0,
     )
+
+
+class NearestRule(BaseModel):
+    percentUsed: Optional[float] = None
+    projectedExhaustionAt: Optional[str] = None
+    ruleId: Optional[str] = None
 
 
 class Currency4(Enum):
@@ -4140,6 +4429,53 @@ class RatingAggregationType(Enum):
     LAST_RECEIVED = 'LAST_RECEIVED'
 
 
+class ChangeType1(StrEnum):
+    CREATED = 'CREATED'
+    EDITED = 'EDITED'
+    DELETED = 'DELETED'
+
+
+class SubjectType(StrEnum):
+    """
+    ALERT only for a linked alert, so only for Administrators, Read Only and staff.
+    """
+
+    COST_CONTROL = 'COST_CONTROL'
+    ALERT = 'ALERT'
+
+
+class RecentChangeResource(BaseModel):
+    at: Optional[str] = Field(
+        None,
+        description='UTC with milliseconds.',
+        examples=['2026-11-02T09:14:03.512Z'],
+    )
+    changeType: Optional[ChangeType1] = None
+    changedBy: Optional[ChangeAuthorView] = None
+    fieldChanges: Optional[list[FieldChange]] = Field(
+        None,
+        description='Administrators, Read Only and staff only; absent for a Member or Department Admin. May be empty.',
+    )
+    id: Optional[str] = Field(None, description='The budget or alert changed.')
+    name: Optional[str] = Field(None, description="The rule's or alert's current name.")
+    reason: Optional[str] = Field(
+        None,
+        description="Absent when none was given. Sent to Members and Department Admins too, on locked rules as well, so they can read the reasons of a rule's five newest changes, as the change history summary sends them the last one.",
+    )
+    ruleIds: Optional[list[str]] = Field(
+        None,
+        description='The stack rows the change belongs to: the rule itself, or every row linked to this alert.',
+    )
+    subjectType: Optional[SubjectType] = Field(
+        None,
+        description='ALERT only for a linked alert, so only for Administrators, Read Only and staff.',
+    )
+    summary: Optional[str] = Field(
+        None,
+        description='Wide callers only, when fieldChanges is empty, e.g. `Saved, no setting changed`.',
+    )
+
+
 class ExecutionStatus4(StrEnum):
     """
     Execution status of the completed job
@@ -4359,7 +4695,7 @@ class Source10(Enum):
     NoneType_None = None
 
 
-class Status1(StrEnum):
+class Status3(StrEnum):
     """
     VERIFIED: one to five signed-in accounts sent telemetry for this session, listed in identities. CONFLICTED: more than five did, so none is named. UNKNOWN: none has been seen yet, or sessionId is not a session id. UNAVAILABLE: the answer could not be read now, or this caller cannot be identified.
     """
@@ -4380,9 +4716,41 @@ class SessionIdentityResource(BaseModel):
         description='The session id the caller asked about, as sent.',
         examples=['0c1f8f3e-6a52-4c0e-9f6a-2d3b1c9e7a10'],
     )
-    status: Optional[Status1] = Field(
+    status: Optional[Status3] = Field(
         None,
         description='VERIFIED: one to five signed-in accounts sent telemetry for this session, listed in identities. CONFLICTED: more than five did, so none is named. UNKNOWN: none has been seen yet, or sessionId is not a session id. UNAVAILABLE: the answer could not be read now, or this caller cannot be identified.',
+    )
+
+
+class Role2(StrEnum):
+    """
+    ADMINISTRATOR: a person acting under a team-wide role, and every author of a change saved before roles were recorded or of an alert change. DEPARTMENT_ADMIN: a person acting as a Department Admin. An author a Member or Department Admin sees by role only reads the role they acted under. REVENIUM_SUPPORT: Revenium staff, never named. Ignore unknown values.
+    """
+
+    ADMINISTRATOR = 'ADMINISTRATOR'
+    DEPARTMENT_ADMIN = 'DEPARTMENT_ADMIN'
+    API_KEY = 'API_KEY'
+    REVENIUM_SUPPORT = 'REVENIUM_SUPPORT'
+    SYSTEM = 'SYSTEM'
+
+
+class SetByResource(BaseModel):
+    at: Optional[str] = Field(
+        None,
+        description='UTC with milliseconds.',
+        examples=['2026-11-02T09:14:03.512Z'],
+    )
+    name: Optional[str] = Field(
+        None,
+        description="The author as the change history shows it: a person's email, or `API key <name> (owner <email>)`. Absent where the viewer sees the role only (a Member; a Department Admin on a rule outside their departments), and always absent for REVENIUM_SUPPORT and SYSTEM.",
+    )
+    reason: Optional[str] = Field(
+        None,
+        description='The reason given with the change; absent when none was given.',
+    )
+    role: Optional[Role2] = Field(
+        None,
+        description='ADMINISTRATOR: a person acting under a team-wide role, and every author of a change saved before roles were recorded or of an alert change. DEPARTMENT_ADMIN: a person acting as a Department Admin. An author a Member or Department Admin sees by role only reads the role they acted under. REVENIUM_SUPPORT: Revenium staff, never named. Ignore unknown values.',
     )
 
 
@@ -5302,7 +5670,7 @@ class SubscriptionPatchResource(BaseModel):
     )
 
 
-class Kind1(StrEnum):
+class Kind2(StrEnum):
     """
     TEAM: the whole team. DEPARTMENTS: departmentIds plus the user's own emails. SELF: only the user's own emails.
     """
@@ -5327,7 +5695,7 @@ class TeamAccessResource(BaseModel):
         description="For DEPARTMENTS and SELF, the email addresses whose usage is the user's own: their login email and every email the directory links to them, lower-cased and sorted. Empty for TEAM.",
         examples=[['ash@weyland-yutani.io']],
     )
-    kind: Optional[Kind1] = Field(
+    kind: Optional[Kind2] = Field(
         None,
         description="TEAM: the whole team. DEPARTMENTS: departmentIds plus the user's own emails. SELF: only the user's own emails.",
     )
@@ -5351,7 +5719,7 @@ class TeamAccessResourceRead(BaseModel):
         description="For DEPARTMENTS and SELF, the email addresses whose usage is the user's own: their login email and every email the directory links to them, lower-cased and sorted. Empty for TEAM.",
         examples=[['ash@weyland-yutani.io']],
     )
-    kind: Optional[Kind1] = Field(
+    kind: Optional[Kind2] = Field(
         None,
         description="TEAM: the whole team. DEPARTMENTS: departmentIds plus the user's own emails. SELF: only the user's own emails.",
     )
@@ -5375,7 +5743,7 @@ class TeamAccessResourceWrite(BaseModel):
         description="For DEPARTMENTS and SELF, the email addresses whose usage is the user's own: their login email and every email the directory links to them, lower-cased and sorted. Empty for TEAM.",
         examples=[['ash@weyland-yutani.io']],
     )
-    kind: Optional[Kind1] = Field(
+    kind: Optional[Kind2] = Field(
         None,
         description="TEAM: the whole team. DEPARTMENTS: departmentIds plus the user's own emails. SELF: only the user's own emails.",
     )
@@ -7228,7 +7596,7 @@ class VcsPrHealthTrendWeekRead(BaseModel):
     )
 
 
-class Action7(StrEnum):
+class Action8(StrEnum):
     DISMISSED = 'DISMISSED'
     SNOOZED = 'SNOOZED'
 
@@ -7243,7 +7611,7 @@ class Reason(Enum):
 class VcsPrHealthTriageRead(BaseModel):
     actedAt: Optional[AwareDatetime] = None
     actedBy: Optional[str] = None
-    action: Optional[Action7] = None
+    action: Optional[Action8] = None
     prNumber: Optional[int] = None
     reason: Optional[Reason] = None
     repoName: Optional[str] = None
@@ -7427,6 +7795,27 @@ class VerifiedDomainResource(BaseModel):
     )
 
 
+class WhoCanHelp(BaseModel):
+    accountAdministrators: Optional[list[AdministratorName]] = None
+    departmentAdmins: Optional[list[DepartmentAdminName]] = None
+
+
+class Reason1(StrEnum):
+    EVERYONE_ON_TEAM = 'EVERYONE_ON_TEAM'
+    NAMED_ON_RULE = 'NAMED_ON_RULE'
+    IN_DEPARTMENT = 'IN_DEPARTMENT'
+    UNDER_DEPARTMENT = 'UNDER_DEPARTMENT'
+    PER_DEPARTMENT_RULE = 'PER_DEPARTMENT_RULE'
+    CALL_FILTER_ONLY = 'CALL_FILTER_ONLY'
+
+
+class WhyApplies(BaseModel):
+    departmentId: Optional[int] = None
+    departmentName: Optional[str] = None
+    includeDescendants: Optional[bool] = None
+    reason: Optional[Reason1] = None
+
+
 class V2ApiAgentsGetParametersQuery(BaseModel):
     query: Optional[str] = None
     teamId: str
@@ -7588,6 +7977,12 @@ class V2ApiAiEnforcementRulesTeamIdGetParametersQuery(BaseModel):
     include: Optional[str] = None
     subscriber: Optional[list[str]] = None
     sessionId: Optional[str] = None
+
+
+class V2ApiAiEnforcementRulesTeamIdCoverageGetParametersQuery(BaseModel):
+    subscriber: Optional[list[str]] = None
+    departmentId: Optional[str] = None
+    blockedNowOffset: Optional[str] = None
 
 
 class V2ApiAiEnforcementRulesTeamIdRosterGetParametersQuery(BaseModel):
@@ -7821,7 +8216,7 @@ class PayState(StrEnum):
     INVOICE_ONLY = 'INVOICE_ONLY'
 
 
-class State2(StrEnum):
+class State3(StrEnum):
     """
     Filter by invoice state(s). Accepts a single value or a comma-separated list.
     """
@@ -7884,7 +8279,7 @@ class V2ApiInvoicesGetParametersQuery(BaseModel):
         description='Filter by invoice pay state(s). Accepts a single value or a comma-separated list.',
         examples=['PAID,UNPAID'],
     )
-    states: Optional[list[State2]] = Field(
+    states: Optional[list[State3]] = Field(
         None,
         description='Filter by invoice state(s). Accepts a single value or a comma-separated list.',
         examples=['FINALIZED,ISSUED'],
@@ -10088,6 +10483,11 @@ class BudgetProgressResource(BaseModel):
     )
 
 
+class CallCondition(BaseModel):
+    filters: Optional[list[EnforcementFilterEntry]] = None
+    scope: Optional[Scope1] = None
+
+
 class ChangeEntryResource(BaseModel):
     """
     One recorded save of a budget or alert: who, when, and what changed
@@ -10675,6 +11075,84 @@ class CostControlResourceWrite(BaseModel):
     )
 
 
+class CoverageDepartment(BaseModel):
+    id: Optional[int] = None
+    memberCount: Optional[int] = Field(
+        None,
+        description='People whose current primary department is this one or one under it.',
+    )
+    name: Optional[str] = None
+    path: Optional[list[DepartmentPathEntry]] = None
+
+
+class CoveragePersonDepartment(BaseModel):
+    id: Optional[int] = None
+    memberSince: Optional[str] = None
+    name: Optional[str] = None
+    path: Optional[list[DepartmentPathEntry]] = None
+
+
+class CoverageRecentEvents(BaseModel):
+    memberLimits: Optional[CoverageMemberLimits] = None
+    perPersonScope: Optional[PerPersonScope] = None
+    rules: Optional[list[CoverageRuleEvents]] = None
+    totals: Optional[CoverageEventTotals] = None
+
+
+class CoverageStackRow(BaseModel):
+    action: Optional[Action3] = None
+    affected: Optional[Affected] = None
+    asOf: Optional[str] = None
+    balance: Optional[float] = None
+    callCondition: Optional[CallCondition] = None
+    clearOptions: Optional[list[ClearOptionEntry]] = None
+    denyMessage: Optional[str] = None
+    enforcedBy: Optional[EnforcedBy] = None
+    kind: Optional[Kind1] = None
+    limit: Optional[float] = None
+    linkedAlert: Optional[CoverageLinkedAlertResource] = None
+    locked: Optional[bool] = Field(
+        None,
+        description='True: balance, percentUsed and projectedExhaustionAt are absent.',
+    )
+    mayChange: Optional[bool] = None
+    measures: Optional[Measures] = None
+    metricType: Optional[str] = None
+    name: Optional[str] = None
+    percentUsed: Optional[float] = None
+    periodType: Optional[str] = None
+    projectedExhaustionAt: Optional[str] = None
+    ruleId: Optional[str] = None
+    section: Optional[Section] = None
+    setAboveViewer: Optional[bool] = None
+    setBy: Optional[SetByResource] = None
+    status: Optional[Status2] = None
+    warnLimit: Optional[float] = None
+    warnOnlyUntil: Optional[str] = Field(
+        None,
+        description='ISO instant the rule returns to blocking. Sent only on a WARN_ONLY section row whose end date is still ahead.',
+    )
+    whyApplies: Optional[WhyApplies] = None
+    windowEnd: Optional[str] = None
+    windowStart: Optional[str] = None
+
+
+class CoverageVerdictResource(BaseModel):
+    asOf: Optional[str] = Field(None, description='The compile time of the figures.')
+    blockingRules: Optional[list[CoverageBlockingRule]] = Field(
+        None,
+        description="What the engine's block response names for a call every listed rule's call condition covers, in the same order, at most 10.",
+    )
+    nearest: Optional[NearestRule] = None
+    nothingCanBlockReasons: Optional[list[NothingCanBlockReason]] = None
+    ruleEditedAfterReadingAt: Optional[str] = None
+    state: Optional[State] = None
+    unreadRuleCount: Optional[int] = Field(
+        None,
+        description='Rows whose figure could not be read, plus rules that apply but the viewer may not see (they have no row). The banner is never green while this is above 0.',
+    )
+
+
 class CredentialResource(BaseModel):
     """
     A credential links an ID your customer sends with their usage (externalId) to a subscriber and a customer organization, so that usage is attributed to them.
@@ -10994,7 +11472,7 @@ class EnforcementEventResourceRead(BaseModel):
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    action: Optional[Action3] = Field(
+    action: Optional[Action4] = Field(
         None,
         description='The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.',
         examples=['BLOCK'],
@@ -12040,7 +12518,7 @@ class EntityModelBudgetPortfolioItemResource(BaseModel):
 
 class EntityModelCostControlResourceRead(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    action: Optional[Action4] = Field(
+    action: Optional[Action5] = Field(
         ...,
         description='Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
         examples=['BLOCK'],
@@ -12391,7 +12869,7 @@ class EntityModelDiscoveredAgentResourceRead(BaseModel):
 
 class EntityModelEnforcementEventResourceRead(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    action: Optional[Action5] = Field(
+    action: Optional[Action6] = Field(
         None,
         description='The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.',
         examples=['BLOCK'],
@@ -12635,7 +13113,7 @@ class EntityModelInvoiceResourceRead(BaseModel):
         description='The start date of the billing period covered by this invoice in ISO 8601 extended date-time format',
         examples=['2024-09-01T00:00:00Z'],
     )
-    state: Optional[State1] = Field(
+    state: Optional[State2] = Field(
         None,
         description='The current state of the invoice in its lifecycle',
         examples=['ISSUED'],
@@ -16443,6 +16921,28 @@ class CostControlPagedModelRead(BaseModel):
     page: Optional[PageMetadataRead] = None
 
 
+class CoveragePerson(BaseModel):
+    aliases: Optional[list[CoverageAlias]] = None
+    department: Optional[CoveragePersonDepartment] = None
+    displayName: Optional[str] = None
+    email: Optional[str] = None
+    identity: Optional[Identity] = Field(
+        None,
+        description='BARE_IDENTITY: the value matched nobody in the directory, so no department rule can apply.',
+    )
+    subscriberIds: Optional[list[str]] = None
+
+
+class CoverageSubjectResource(BaseModel):
+    department: Optional[CoverageDepartment] = None
+    notes: Optional[list[Note]] = None
+    person: Optional[CoveragePerson] = None
+    query: Optional[str] = Field(
+        None,
+        description='The value checked, normalized: an email lower-cased, an id as sent, a department id as digits.',
+    )
+
+
 class FieldEmbedded8(BaseModel):
     credentialResourceList: Optional[list[EntityModelCredentialResource]] = None
 
@@ -16477,6 +16977,27 @@ class DiscoveredAgentPagedModelRead(BaseModel):
 
 class EmbeddedRead(BaseModel):
     periodChargeResourceList: Optional[list[EntityModelPeriodChargeResourceRead]] = None
+
+
+class EnforcementCoverageResource(BaseModel):
+    """
+    Which rules apply to one person or one department, why each applies, and what is blocking now.
+    """
+
+    blockedNow: Optional[CoverageBlockedNowResource] = None
+    foldedCounts: Optional[FoldedCounts] = None
+    recentChanges: Optional[list[RecentChangeResource]] = Field(
+        None,
+        description="At most the five newest changes to the stack's rules and their current linked alerts, newest first, from the change history (never from enforcement events); starting states are never listed. Empty when nothing changed.",
+    )
+    recentEvents: Optional[CoverageRecentEvents] = None
+    stack: Optional[list[CoverageStackRow]] = Field(
+        None,
+        description='Every rule that applies, in display order. The page never re-sorts it.',
+    )
+    subject: Optional[CoverageSubjectResource] = None
+    verdict: Optional[CoverageVerdictResource] = None
+    whoCanHelp: Optional[WhoCanHelp] = None
 
 
 class FieldEmbedded11(BaseModel):
@@ -17685,7 +18206,7 @@ class BudgetProgressItemResponse1(BaseModel):
     Budget progress item response (success or error)
     """
 
-    ok: Literal['BudgetProgressItemSuccess']
+    ok: Literal['0']
 
 
 class BudgetProgressItemResponse2(BaseModel):
@@ -17693,7 +18214,7 @@ class BudgetProgressItemResponse2(BaseModel):
     Budget progress item response (success or error)
     """
 
-    ok: Literal['BudgetProgressItemError']
+    ok: Literal['1']
 
 
 class BudgetProgressItemSuccess(

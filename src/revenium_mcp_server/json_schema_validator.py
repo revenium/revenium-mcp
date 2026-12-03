@@ -503,18 +503,15 @@ class JSONSchemaValidator:
                             "format": "email",
                             "description": "Customer email address for the subscription",
                         },
-                        "start_date": {
-                            "type": "string",
-                            "format": "date",
-                            "description": "Subscription start date (ISO format)",
-                        },
                         "end_date": {
                             "type": "string",
                             "format": "date",
                             "description": "Subscription end date (ISO format)",
                         },
                     },
-                    "description": "Subscription data for create_with_subscription action",
+                    "description": (
+                        f"Subscription data for create_with_subscription action. {UNAPPLIED_DATES_RULE}."
+                    ),
                 },
             },
             "required": ["action"],

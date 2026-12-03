@@ -22,7 +22,12 @@ from ..alert_operators import (
     FILTER_LIST_OPERATOR,
     FILTER_OPERATORS,
 )
-from ..alerts.update_fidelity import DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT
+from ..alerts.update_fidelity import (
+    DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT,
+    MODEL_MAKER_CALLER_OPERATORS,
+    MODEL_MAKER_FILTER_NOTE,
+    tool_dimension_note,
+)
 from ..models import MetricType
 from .discovery_engine import BaseSchemaDiscovery
 
@@ -143,13 +148,16 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
                 ],
                 "tracking_period": ["DAILY", "WEEKLY", "MONTHLY", "QUARTERLY"],
             },
-            # DEPARTMENT takes a single IS row, or a groupBy with no filters, on a
-            # total-cost budget alert only; the platform refuses it anywhere else (see
-            # DEPARTMENT_DIMENSION_SCOPE_NOTE in
+            # DEPARTMENT takes a single IS row, on its own or with groupBy SUBSCRIBER, or a groupBy
+            # with no filters, on a total-cost budget alert only; the platform refuses it anywhere
+            # else (see DEPARTMENT_DIMENSION_SCOPE_NOTE in
             # tools_decomposed/cost_controls_management.py).
             "filter_dimensions": {
                 "DEPARTMENT": {
-                    "description": "Filter by one department; works alone on a total-cost budget alert",
+                    "description": (
+                        "Filter by one department; on an alert, only on a total-cost budget, "
+                        "on its own or split per person (groupBy SUBSCRIBER)"
+                    ),
                     "operators": ["EQUALS"],
                     "example": (
                         "4127 (numeric department id; includeDescendants: "
@@ -190,6 +198,21 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
                     "description": "Filter by subscriber name or email",
                     "operators": ["CONTAINS", "EQUALS", "NOT_EQUALS", FILTER_LIST_OPERATOR],
                     "example": "john.doe@company.com",
+                },
+                "MODEL_MAKER": {
+                    "description": (
+                        f"Filter by the company that makes the model. {MODEL_MAKER_FILTER_NOTE}"
+                    ),
+                    "operators": list(MODEL_MAKER_CALLER_OPERATORS),
+                    "example": "anthropic",
+                },
+                "TOOL": {
+                    "description": (
+                        "Filter by the tool's toolId, as the tool registry lists it. "
+                        f"{tool_dimension_note()}"
+                    ),
+                    "operators": ["CONTAINS", "EQUALS", "NOT_EQUALS", FILTER_LIST_OPERATOR],
+                    "example": "web_search",
                 },
             },
             "schema": {

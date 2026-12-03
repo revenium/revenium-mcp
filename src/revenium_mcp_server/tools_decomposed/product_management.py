@@ -48,6 +48,7 @@ from ..common.pagination_performance import validate_pagination_with_performance
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..common.partial_update_handler import PartialUpdateHandler
 from ..common.dry_run_guard import dry_run_requested
+from ..common.subscription_dates import refuse_unsendable_create_dates
 from ..common.team_reference import with_team_reference_as_team_id
 from ..common.validation import SAFE_INT_MAX
 from ..common.ucm_config import log_ucm_status
@@ -2363,6 +2364,7 @@ class ProductHierarchyManager:
         self._validate_required_fields(product_data, subscription_data)
         _refuse_unsupported_plan_period(product_data)
         subscription_data = with_team_reference_as_team_id(subscription_data, "subscription_data")
+        refuse_unsendable_create_dates(subscription_data)
 
         # Validate plan.name specifically (common source of confusion)
         if "plan" in product_data and isinstance(product_data["plan"], dict):

@@ -441,9 +441,10 @@ class TestHandleLookupRecentTransactions:
                 ]
             },
             "page": {
+                "size": 20,
                 "totalElements": 1,
                 "totalPages": 1,
-                "last": True,
+                "number": 0,
             },
         })
         result = await self.mm._handle_lookup_recent_transactions(
@@ -451,6 +452,7 @@ class TestHandleLookupRecentTransactions:
         )
         assert "tx_001" in result
         assert "Recent Transactions" in result
+        assert "**Total**: 1 transaction on 1 page" in result
 
     async def test_empty_transactions_message(self):
         """Line 2712: no transactions found."""
@@ -503,7 +505,7 @@ class TestHandleLookupRecentTransactions:
         assert "Status" in result
 
     async def test_has_more_pages(self):
-        """Line 2707: has_more flag when full page returned."""
+        """Without a page object, a full page can only say more may follow."""
         client = make_client()
         # Return exactly page_size items to trigger has_more
         txs = [{"transactionId": f"tx_{i}", "model": "gpt-4", "provider": "OPENAI",

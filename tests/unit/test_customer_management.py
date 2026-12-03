@@ -25,6 +25,7 @@ from src.revenium_mcp_server.tools_decomposed.customer_management import (
     PR_HEALTH_SEMANTICS_NOTE,
     DEPARTMENT_ASSIGNMENT_CLEAR_NOTE,
     DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE,
+    DEPARTMENT_DEPARTURES_EXCLUSION_NOTE,
     DEPARTMENT_ID_STRING_NOTE,
     DEPARTMENT_PERSON_DELETE_NOTE,
     DEPARTMENT_UNEXPECTED_SHAPE_NOTE,
@@ -507,6 +508,98 @@ class TestUserManagerUpdate:
         )
         assert result["firstName"] == "Updated"
         user_manager.update_handler.update_with_merge.assert_called_once()
+
+
+class TestUserReportAuthoring:
+    """BACK-6900: an administrator can find canAuthorReports, and it reaches the platform."""
+
+    @pytest.mark.asyncio
+    async def test_the_update_hint_names_report_authoring_and_what_it_does(self, user_manager):
+        with pytest.raises(ToolError) as exc_info:
+            await user_manager.update_user({"user_id": "u1"})
+        examples = exc_info.value.examples
+        assert "canAuthorReports" in examples["updatable_fields"]
+        assert "Read Only" in examples["canAuthorReports"]
+        assert "Account Administrators" in examples["canAuthorReports"]
+
+    @pytest.mark.asyncio
+    async def test_the_resource_data_description_names_report_authoring(self, customer_mgmt):
+        description = (await customer_mgmt._get_input_schema())["properties"]["resource_data"]["description"]
+        assert "canAuthorReports" in description
+        assert "Read Only" in description
+
+    @pytest.mark.asyncio
+    async def test_a_create_sends_report_authoring_as_given(self, user_manager, mock_client):
+        mock_client.create_user.return_value = {"id": "u_new"}
+        with patch(
+            "src.revenium_mcp_server.tools_decomposed.customer_management.get_config_value",
+            return_value=None,
+        ):
+            await user_manager.create_user({
+                "user_data": {
+                    "email": "viewer@co.com",
+                    "firstName": "View",
+                    "lastName": "Er",
+                    "roles": ["ROLE_READ_ONLY"],
+                    "canAuthorReports": True,
+                }
+            })
+        assert mock_client.create_user.call_args[0][0]["canAuthorReports"] is True
+
+    @pytest.mark.asyncio
+    async def test_an_update_sends_report_authoring_over_the_stored_value(self, user_manager, mock_client):
+        stored = {
+            "id": "u1",
+            "email": "viewer@co.com",
+            "firstName": "View",
+            "lastName": "Er",
+            "roles": ["ROLE_READ_ONLY"],
+            "canAuthorReports": False,
+        }
+        mock_client.get_user_by_id.return_value = stored
+        mock_client.update_user.return_value = {**stored, "canAuthorReports": True}
+
+        await user_manager.update_user({"user_id": "u1", "user_data": {"canAuthorReports": True}})
+
+        assert mock_client.update_user.call_args[0][1]["canAuthorReports"] is True
+
+    @staticmethod
+    def _capability_manager_reading_users(**users_read):
+        from src.revenium_mcp_server.capability_manager.core import UnifiedCapabilityManager
+        from src.revenium_mcp_server.capability_manager.factory import UCMIntegrationHelper
+
+        client = MagicMock()
+        client.get = AsyncMock(**users_read)
+        return UCMIntegrationHelper(UnifiedCapabilityManager(client))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "path",
+        ["users-read-refused", "no-read-only-user-yet", "hosted-without-capability-manager"],
+    )
+    async def test_get_capabilities_lists_the_read_only_role_and_report_authoring(self, path):
+        if path == "users-read-refused":
+            helper = self._capability_manager_reading_users(
+                side_effect=ReveniumAPIError(
+                    "HTTP 404",
+                    status_code=404,
+                    response_data={"error_data": {"status": 404, "error": "Not Found"}},
+                )
+            )
+        elif path == "no-read-only-user-yet":
+            helper = self._capability_manager_reading_users(
+                return_value={"data": [{"role": "ROLE_TENANT_ADMIN"}, {"role": "ROLE_API_CONSUMER"}]}
+            )
+        else:
+            helper = None
+
+        text = (await CustomerManagement(ucm_helper=helper).handle_action("get_capabilities", {}))[0].text
+        user_roles = text.split("## **Roles by Resource Type**")[1].split("### Subscribers")[0]
+        user_fields = text.split("### Users\n**Required Fields**")[1].split("\n\n")[0]
+
+        for role in ("ROLE_TENANT_ADMIN", "ROLE_API_CONSUMER", "ROLE_READ_ONLY"):
+            assert f"- `{role}`" in user_roles
+        assert "- `canAuthorReports`" in user_fields
 
 
 class TestUserManagerDelete:
@@ -5121,6 +5214,7 @@ class TestCustomerManagementDepartmentRemovalActions:
 
         assert excinfo.value.examples["department_actions"] == [
             "list_departments",
+            "search_directory_people",
             "delete_department_person",
             "clear_department_assignment",
             "name_department_admin",
@@ -5135,6 +5229,19 @@ class TestCustomerManagementDepartmentRemovalActions:
         assert DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE in department_capability.limitations
         assert "removeMissing" in DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE
         assert "membershipsRemoved" in DEPARTMENT_CSV_IMPORT_EXCLUSION_NOTE
+
+    @pytest.mark.asyncio
+    async def test_capability_states_that_departures_and_the_tree_import_stay_outside_the_mcp(
+        self, customer_mgmt
+    ):
+        capabilities = await customer_mgmt._get_tool_capabilities()
+        department_capability = next(c for c in capabilities if "Department" in c.name)
+        text = customer_mgmt._format_capabilities_response({})[0].text
+
+        assert DEPARTMENT_DEPARTURES_EXCLUSION_NOTE in department_capability.limitations
+        assert DEPARTMENT_DEPARTURES_EXCLUSION_NOTE in text
+        for ui_only in ("left the company", "undoing", "department tree"):
+            assert ui_only in DEPARTMENT_DEPARTURES_EXCLUSION_NOTE, ui_only
 
     def test_csv_import_note_names_the_history_corrections_history_and_undo(self):
         for ui_only in ("rewriteHistory", "rewriteFrom", "import history", "undo"):

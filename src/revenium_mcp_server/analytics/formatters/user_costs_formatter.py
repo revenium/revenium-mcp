@@ -101,7 +101,7 @@ class UserCostsFormatter(AnalyticsResponseFormatter):
 - **Total Cost (this page only)**: {total_cost}
 - **Total Requests (this page only)**: {total_requests:,}
 - **Pages**: this is page {(paging.number or 0) + 1} of {paging.total_pages}. The totals above \
-cover this page, not the whole team: add every page's totals for the team figure."""
+cover this page, not the whole report: add every page's totals for the report's figure."""
         else:
             totals = f"""- **Users Found**: {len(data)}
 - **Total Cost**: {total_cost}

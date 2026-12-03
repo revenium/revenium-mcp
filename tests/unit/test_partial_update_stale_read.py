@@ -161,11 +161,11 @@ async def test_three_quick_updates_keep_every_earlier_write():
 
     await handler.update_with_merge("src_1", {"name": "New name"}, config)
     await handler.update_with_merge("src_1", {"description": "New description"}, config)
-    await handler.update_with_merge("src_1", {"version": "2.0"}, config)
+    await handler.update_with_merge("src_1", {"type": "STREAM"}, config)
 
     assert client.put_bodies[2]["name"] == "New name"
     assert client.put_bodies[2]["description"] == "New description"
-    assert client.put_bodies[2]["version"] == "2.0"
+    assert client.put_bodies[2]["type"] == "STREAM"
 
 
 @pytest.mark.asyncio

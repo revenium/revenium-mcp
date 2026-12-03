@@ -1529,6 +1529,23 @@ class TestGetVcsPrs:
             "teamId": "test_team_id_456",
         }
 
+    @pytest.mark.asyncio
+    async def test_asks_for_the_first_merge_per_coding_tool_when_set(self, mock_env_vars):
+        client = ReveniumClient()
+
+        with patch.object(client, "get", new_callable=AsyncMock, return_value={}) as mock_get:
+            await client.get_vcs_prs(
+                "github", "2026-05-17", "2026-08-17", include_first_merged_on_by_vendor=True
+            )
+
+        assert mock_get.call_args[1]["params"] == {
+            "source": "github",
+            "startDate": "2026-05-17",
+            "endDate": "2026-08-17",
+            "includeFirstMergedOnByVendor": True,
+            "teamId": "test_team_id_456",
+        }
+
 
 class TestResolvedTeamOnAnalyticsHostReads:
     """BACK-3940: without teamId a user token is answered for the user's default team."""
