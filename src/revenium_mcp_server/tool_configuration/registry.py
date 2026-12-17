@@ -400,6 +400,8 @@ class ToolConfigurationRegistry:
             org_unit_id: Optional[Union[int, str]] = None,
             include_descendants: Optional[Union[bool, str]] = None,
             assisted_only: Optional[Union[bool, str]] = None,
+            # PR-health report only: get_pr_health, github source
+            include_attribution_coverage: Optional[Union[bool, str]] = None,
             # Provider metering-coverage report: get_coverage_ratio
             provider: Optional[str] = None,
             # Coding-assistant savings findings: get_ai_assistant_savings
@@ -486,6 +488,7 @@ class ToolConfigurationRegistry:
                 "org_unit_id": org_unit_id,
                 "include_descendants": include_descendants,
                 "assisted_only": assisted_only,
+                "include_attribution_coverage": include_attribution_coverage,
                 # Provider metering-coverage report
                 "provider": provider,
                 # Coding-assistant savings findings
@@ -525,6 +528,7 @@ class ToolConfigurationRegistry:
                 "include_first_merged_on_by_vendor",
                 "include_descendants",
                 "assisted_only",
+                "include_attribution_coverage",
                 "failed_payments_only",
             ]
             arguments = preprocess_boolean_parameters(arguments, boolean_params)
@@ -581,6 +585,7 @@ class ToolConfigurationRegistry:
             include_trend: Optional[Union[bool, str]] = None,
             now: Optional[str] = None,
             group_limit: Optional[Union[int, str]] = None,
+            period_totals: Optional[Union[bool, str]] = None,
             group_page: Optional[Union[int, str]] = None,
             group_size: Optional[Union[int, str]] = None,
             group_search: Optional[str] = None,
@@ -628,6 +633,7 @@ class ToolConfigurationRegistry:
                 "include_trend": include_trend,
                 "now": now,
                 "group_limit": group_limit,
+                "period_totals": period_totals,
                 "group_page": group_page,
                 "group_size": group_size,
                 "group_search": group_search,
@@ -675,7 +681,7 @@ class ToolConfigurationRegistry:
             arguments = preprocess_numeric_parameters(arguments, {'page': int, 'size': int})
 
             # BOOLEAN PREPROCESSING: Convert string boolean parameters to actual boolean values
-            boolean_params = ["dry_run", "enabled", "include_trend", "isPercentage"]
+            boolean_params = ["dry_run", "enabled", "include_trend", "isPercentage", "period_totals"]
             arguments = preprocess_boolean_parameters(arguments, boolean_params)
 
             # Remove None values
@@ -754,6 +760,11 @@ class ToolConfigurationRegistry:
                 "filter_department_id": filter_department_id,
                 "filter_org_unit_id": filter_org_unit_id,
                 "filter_include_descendants": filter_include_descendants,
+                # BACK-7588: the platform ignores this switch and the input schema
+                # no longer offers it. It stays declared so trigger_run can refuse
+                # it with the platform's reason; an undeclared name gets the generic
+                # unknown-argument refusal, which inside params suggests
+                # filter_include_descendants.
                 "filter_include_coding_assistants": filter_include_coding_assistants,
                 "exclude_investigator_ids": exclude_investigator_ids,
                 "slim": slim,
@@ -2076,8 +2087,9 @@ class ToolConfigurationRegistry:
             session_id: Optional[str] = None,
             outcome_data: Optional[Union[dict, str]] = None,
             expected_entity_version: Optional[Union[int, str]] = None,
-            page: Union[int, str] = 0,
-            size: Union[int, str] = 20,
+            page: Optional[Union[int, str]] = None,
+            size: Optional[Union[StrictInt, str]] = None,
+            cursor: Optional[str] = None,
             filters: Optional[Union[dict, str]] = None,
             # BACK-3090 — job type economics, baselines and facts.
             job_type: Optional[str] = None,
@@ -2095,6 +2107,7 @@ class ToolConfigurationRegistry:
                 "expected_entity_version": expected_entity_version,
                 "page": page,
                 "size": size,
+                "cursor": cursor,
                 # Raised in review: this used to read `filters or {}`, which
                 # turned filters="" into {} BEFORE the decode loop below could
                 # see a string -- so an empty string stopped raising "Invalid
@@ -2361,6 +2374,7 @@ class ToolConfigurationRegistry:
             parent_org_unit_id: Optional[Union[int, str]] = None,
             rule_id: Optional[_JSONScalar] = None,
             include_advisory: Optional[Union[bool, str]] = None,
+            include_notify_only: Optional[Union[bool, str]] = None,
             since: Optional[_JSONScalar] = None,
             until: Optional[_JSONScalar] = None,
             level: Optional[_JSONScalar] = None,
@@ -2401,6 +2415,7 @@ class ToolConfigurationRegistry:
                 "parent_org_unit_id": parent_org_unit_id,
                 "rule_id": rule_id,
                 "include_advisory": include_advisory,
+                "include_notify_only": include_notify_only,
                 "since": since,
                 "until": until,
                 "level": level,
@@ -2475,7 +2490,9 @@ class ToolConfigurationRegistry:
             # NUMERIC PREPROCESSING
             numeric_params = {'page': int, 'size': int}
             arguments = preprocess_numeric_parameters(arguments, numeric_params)
-            arguments = preprocess_boolean_parameters(arguments, ["include_advisory"])
+            arguments = preprocess_boolean_parameters(
+                arguments, ["include_advisory", "include_notify_only"]
+            )
 
             # Remove None values
             arguments = {k: v for k, v in arguments.items() if v is not None}
@@ -2503,9 +2520,9 @@ class ToolConfigurationRegistry:
             return
 
         from ..introspection.integration import introspection_integration
-        from ..tools_decomposed.tool_registry import _get_tool_class
+        from ..tools_decomposed.tool_registry import get_tool_class
 
-        tool_class = _get_tool_class(key)
+        tool_class = get_tool_class(key)
         if tool_class is None:
             logger.warning(f"Unknown tool for metadata registration: {key}")
             return

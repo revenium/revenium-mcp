@@ -130,6 +130,44 @@ async def test_a_deprecated_alias_is_refused_on_the_tool_its_target_is_not_on(cl
     assert "get_customers(action='list_org_units')" in result.content[0].text
 
 
+WRITE_TOOL_ACTIONS = {
+    "manage_tools": "create_simple",
+    "manage_slack": "set_default_configuration",
+    "manage_workflows": "start",
+    "manage_jobs": "report_outcome",
+}
+MADE_UP_READ_NAMES = ("list_bogus_things", "get_bogus", "validate")
+
+
+@pytest.mark.parametrize("action", MADE_UP_READ_NAMES)
+@pytest.mark.parametrize("tool_name", sorted(WRITE_TOOL_ACTIONS))
+async def test_a_made_up_read_name_on_a_write_tool_lists_its_real_actions(
+    client, tool_name, action
+):
+    result = await client.call_tool(tool_name, {"action": action}, raise_on_error=False)
+
+    assert result.is_error
+    text = result.content[0].text
+    read_tool = DOMAINS_BY_PUBLIC_NAME[tool_name].read_name
+    assert f"Unknown action '{action}'" in text
+    assert "**Valid actions**: " in text
+    assert WRITE_TOOL_ACTIONS[tool_name] in text
+    assert f"{read_tool}(action=" not in text
+    assert "with the same arguments" not in text
+
+
+async def test_a_real_read_on_a_write_tool_is_still_redirected_when_named_like_a_made_up_one(
+    client,
+):
+    result = await client.call_tool(
+        "manage_alerts", {"action": "validate"}, raise_on_error=False
+    )
+
+    assert result.is_error
+    assert "manage_alerts does not run 'validate'" in result.content[0].text
+    assert "get_alerts(action='validate') with the same arguments" in result.content[0].text
+
+
 def _schemas_under(schema, path=""):
     """Every (path, schema) pair under a JSON schema, depth first."""
     yield path, schema

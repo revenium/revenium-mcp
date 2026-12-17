@@ -21,7 +21,9 @@ from ..common.default_slack_configuration import (
     is_local_server,
     set_default_slack_config_id,
 )
+from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..common.slack_configuration_lookup import slack_configuration_absent
+from ..common.validation import validate_pagination_params
 from ..common.error_handling import (
     ErrorCodes,
     ToolError,
@@ -178,6 +180,7 @@ class SlackConfigurationManagement(ToolBase):
         self, client: ReveniumClient, arguments: Dict[str, Any]
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """List all available Slack configurations."""
+        arguments = validate_pagination_params(arguments, action="list_configurations")
         page = arguments.get("page", 0)
         size = arguments.get("size", 20)
 
@@ -310,7 +313,11 @@ class SlackConfigurationManagement(ToolBase):
             ToolCapability(
                 name="Configuration Management",
                 description="List and manage Slack configurations for alert notifications",
-                parameters={"action": "list_configurations", "page": "int", "size": "int"},
+                parameters={
+                    "action": "list_configurations",
+                    "page": "int (0-based)",
+                    "size": f"int (1 to {PLATFORM_MAX_PAGE_SIZE})",
+                },
                 examples=["list_configurations(page=0, size=10)"],
                 limitations=["Requires valid API authentication"],
             ),

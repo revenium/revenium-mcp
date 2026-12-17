@@ -32,7 +32,13 @@ from ..introspection.metadata import (
 )
 from ..common.tenant_scoped_store import TenantScopedStore
 from .unified_tool_base import ToolBase
-from .workflow_templates import build_workflow_templates, render_step_call, step_context
+from .workflow_templates import (
+    build_workflow_templates,
+    render_step_call,
+    step_context,
+    step_guidance,
+    step_notes,
+)
 
 
 class WorkflowManager:
@@ -77,7 +83,7 @@ class WorkflowManager:
             missing_context = [
                 field
                 for field in template.get("required_context", [])
-                if field not in context
+                if context.get(field) is None
             ]
             if missing_context:
                 raise create_structured_validation_error(
@@ -253,7 +259,7 @@ class WorkflowManager:
             "total_steps": len(steps),
             "next_step": next_step_info,
             "call": call,
-            "guidance": f"{next_step_info['purpose']}: run {call}",
+            "guidance": step_guidance(next_step_info, call, step_notes(next_step_info, template, context)),
             "context": context,
         }
 

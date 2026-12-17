@@ -672,7 +672,7 @@ async def test_trigger_recommendation_run_posts_body_and_idempotency_key(monkeyp
     assert captured["body"]["periodEnd"] == "2026-01-31T23:59:59Z"
     assert captured["body"]["filterAgent"] == ["agent_a"]
     assert captured["body"]["excludeInvestigatorIds"] == ["x"]
-    assert captured["body"]["filterIncludeCodingAssistants"] is True
+    assert "filterIncludeCodingAssistants" not in captured["body"]
     assert "filterIncludeCodingAssistantsForCostDetectors" not in captured["body"]
     key = captured["headers"].get("Idempotency-Key")
     parsed = _uuid_test.UUID(key)

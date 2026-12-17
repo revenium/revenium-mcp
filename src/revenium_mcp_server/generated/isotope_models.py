@@ -234,25 +234,47 @@ class ApiV2AnalyticsAgentToolBreakdownGetResponse4(BaseModel):
 
 
 class Code4(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsAgentToolBreakdownGetResponse5(BaseModel):
     code: Code4
-    message: str
-
-
-class Code5(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsAgentToolBreakdownGetResponse6(BaseModel):
-    code: Code5
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code5(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsAgentToolBreakdownGetResponse6(BaseModel):
+    code: Code5
+    message: str
+
+
+class Code6(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsAgentToolBreakdownGetResponse7(BaseModel):
+    code: Code6
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code7(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsAgentToolBreakdownGetResponse8(BaseModel):
+    code: Code7
+    message: str
 
 
 class Assistant(StrEnum):
@@ -367,9 +389,27 @@ class Id(StrEnum):
     billed_no_telemetry = 'billed-no-telemetry'
 
 
+class PeriodCovered(BaseModel):
+    """
+    Present only when this check's figures cover fewer days than period: the days they were read over. Their monthly figures are scaled from these days.
+    """
+
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    days: PositiveInt = Field(..., description='How many days were read.')
+    end: str = Field(
+        ...,
+        description='The end of the period read: the end of period, or, when a stopped session job cut the figures, the last instant of the last day the job fully wrote.',
+    )
+    start: str = Field(
+        ..., description='The first day read, ISO 8601, at UTC midnight.'
+    )
+
+
 class Status1(StrEnum):
     """
-    found: the check found something to change. clean: it ran and found nothing. not_checked: the page does not run it for this team; reason says why. failed: it could not run; reason says why, and totals.complete is false.
+    found: the check found something to change. clean: it ran and found nothing. not_checked: the check did not run; reason says why. Most often the page does not run it for this team. It can also be that the daily totals for these days are still being rebuilt, and then totals.complete is false. failed: it could not run; reason says why, and totals.complete is false.
     """
 
     found = 'found'
@@ -383,13 +423,17 @@ class Check(BaseModel):
         extra='forbid',
     )
     id: Id
+    periodCovered: Optional[PeriodCovered] = Field(
+        None,
+        description="Present only when this check's figures cover fewer days than period: the days they were read over. Their monthly figures are scaled from these days.",
+    )
     reason: Optional[str] = Field(
         None,
         description='Why the check was not run or failed, in words a customer can read.',
     )
     status: Status1 = Field(
         ...,
-        description='found: the check found something to change. clean: it ran and found nothing. not_checked: the page does not run it for this team; reason says why. failed: it could not run; reason says why, and totals.complete is false.',
+        description='found: the check found something to change. clean: it ran and found nothing. not_checked: the check did not run; reason says why. Most often the page does not run it for this team. It can also be that the daily totals for these days are still being rebuilt, and then totals.complete is false. failed: it could not run; reason says why, and totals.complete is false.',
     )
 
 
@@ -404,7 +448,7 @@ class Assistant2(BaseModel):
     savingsMoney: str = Field(..., description='savingsMonthly as the page prints it.')
     savingsMonthly: float = Field(
         ...,
-        description='Whole dollars a month this assistant can save, as its page counts them.',
+        description='Whole dollars a month this assistant can save, as its page counts them. The per-person count includes up to 50,000 people per finding for Cache rebuild and Old model, so past that the figure is a lower bound.',
     )
     spendToInspectMoney: str = Field(
         ..., description='spendToInspectMonthly as the page prints it.'
@@ -513,7 +557,7 @@ class Totals(BaseModel):
     )
     complete: bool = Field(
         ...,
-        description='False when a check or the AI Insights read failed or timed out, so the totals are at least these figures.',
+        description='False when a check or the AI Insights read failed or timed out, or when a check was not run because the daily totals for these days are still being rebuilt, so the totals are at least these figures.',
     )
     insightsMoney: str = Field(
         ..., description='insightsSavings as the Insights page prints it.'
@@ -525,7 +569,7 @@ class Totals(BaseModel):
     savingsMoney: str = Field(..., description='savingsMonthly as the pages print it.')
     savingsMonthly: float = Field(
         ...,
-        description='Whole dollars a month the counted assistants can save on usage. Can be less than the sum of the rows, which overlap.',
+        description='Whole dollars a month the counted assistants can save on usage. Can be less than the sum of the rows, which overlap. The per-person count includes up to 50,000 people per finding for Cache rebuild and Old model, so past that the figure is a lower bound.',
     )
     spendToInspectMoney: str = Field(
         ..., description='spendToInspectMonthly as the pages print it.'
@@ -609,13 +653,17 @@ class Check1(BaseModel):
         extra='forbid',
     )
     id: Id
+    periodCovered: Optional[PeriodCovered] = Field(
+        None,
+        description="Present only when this check's figures cover fewer days than period: the days they were read over. Their monthly figures are scaled from these days.",
+    )
     reason: Optional[str] = Field(
         None,
         description='Why the check was not run or failed, in words a customer can read.',
     )
     status: Status1 = Field(
         ...,
-        description='found: the check found something to change. clean: it ran and found nothing. not_checked: the page does not run it for this team; reason says why. failed: it could not run; reason says why, and totals.complete is false.',
+        description='found: the check found something to change. clean: it ran and found nothing. not_checked: the check did not run; reason says why. Most often the page does not run it for this team. It can also be that the daily totals for these days are still being rebuilt, and then totals.complete is false. failed: it could not run; reason says why, and totals.complete is false.',
     )
 
 
@@ -630,7 +678,7 @@ class Assistant6(BaseModel):
     savingsMoney: str = Field(..., description='savingsMonthly as the page prints it.')
     savingsMonthly: float = Field(
         ...,
-        description='Whole dollars a month this assistant can save, as its page counts them.',
+        description='Whole dollars a month this assistant can save, as its page counts them. The per-person count includes up to 50,000 people per finding for Cache rebuild and Old model, so past that the figure is a lower bound.',
     )
     spendToInspectMoney: str = Field(
         ..., description='spendToInspectMonthly as the page prints it.'
@@ -832,53 +880,53 @@ class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse(
     ]
 
 
-class Code6(StrEnum):
+class Code8(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse3(BaseModel):
-    code: Code6
-    message: str
-
-
-class Code7(StrEnum):
-    VALIDATION_ERROR = 'VALIDATION_ERROR'
-
-
-class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse4(BaseModel):
-    code: Code7
-    detail: str
-    instance: Optional[str] = None
-    status: float
-    title: str
-    type: str
-
-
-class Code8(StrEnum):
-    UNAUTHORIZED = 'UNAUTHORIZED'
-
-
-class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse5(BaseModel):
     code: Code8
     message: str
 
 
 class Code9(StrEnum):
+    VALIDATION_ERROR = 'VALIDATION_ERROR'
+
+
+class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse4(BaseModel):
+    code: Code9
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code10(StrEnum):
+    UNAUTHORIZED = 'UNAUTHORIZED'
+
+
+class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse5(BaseModel):
+    code: Code10
+    message: str
+
+
+class Code11(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse6(BaseModel):
-    code: Code9
+    code: Code11
     message: str
 
 
-class Code10(StrEnum):
+class Code12(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
 
 
 class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse7(BaseModel):
-    code: Code10
+    code: Code12
     detail: str
     instance: Optional[str] = None
     status: float
@@ -886,33 +934,11 @@ class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse7(BaseModel):
     type: str
 
 
-class Code11(StrEnum):
+class Code13(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse8(BaseModel):
-    code: Code11
-    detail: str
-    instance: Optional[str] = None
-    status: float
-    title: str
-    type: str
-
-
-class Code12(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
-
-
-class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse9(BaseModel):
-    code: Code12
-    message: str
-
-
-class Code13(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse10(BaseModel):
     code: Code13
     detail: str
     instance: Optional[str] = None
@@ -922,12 +948,43 @@ class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse10(BaseModel):
 
 
 class Code14(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse9(BaseModel):
+    code: Code14
+    message: str
+
+
+class Code15(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse10(BaseModel):
+    code: Code15
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code16(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse11(BaseModel):
+    code: Code16
+    message: str
+
+
+class Code17(StrEnum):
     FLAGS_UNREADABLE = 'FLAGS_UNREADABLE'
     NOT_READY = 'NOT_READY'
 
 
-class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse11(BaseModel):
-    code: Code14
+class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse12(BaseModel):
+    code: Code17
     detail: str
     instance: Optional[str] = None
     status: float
@@ -1078,67 +1135,89 @@ class ApiV2AnalyticsAvgTimeByAgentGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code15(StrEnum):
+class Code18(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsAvgTimeByAgentGetResponse1(BaseModel):
-    code: Code15
-    message: str
-
-
-class Code16(StrEnum):
-    VALIDATION_ERROR = 'VALIDATION_ERROR'
-
-
-class ApiV2AnalyticsAvgTimeByAgentGetResponse2(BaseModel):
-    code: Code16
-    detail: str
-    instance: Optional[str] = None
-    status: float
-    title: str
-    type: str
-
-
-class Code17(StrEnum):
-    UNAUTHORIZED = 'UNAUTHORIZED'
-
-
-class ApiV2AnalyticsAvgTimeByAgentGetResponse3(BaseModel):
-    code: Code17
-    message: str
-
-
-class Code18(StrEnum):
-    FORBIDDEN = 'FORBIDDEN'
-    TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
-
-
-class ApiV2AnalyticsAvgTimeByAgentGetResponse4(BaseModel):
     code: Code18
     message: str
 
 
 class Code19(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+    VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
-class ApiV2AnalyticsAvgTimeByAgentGetResponse5(BaseModel):
+class ApiV2AnalyticsAvgTimeByAgentGetResponse2(BaseModel):
     code: Code19
-    message: str
-
-
-class Code20(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsAvgTimeByAgentGetResponse6(BaseModel):
-    code: Code20
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code20(StrEnum):
+    UNAUTHORIZED = 'UNAUTHORIZED'
+
+
+class ApiV2AnalyticsAvgTimeByAgentGetResponse3(BaseModel):
+    code: Code20
+    message: str
+
+
+class Code21(StrEnum):
+    FORBIDDEN = 'FORBIDDEN'
+    TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
+
+
+class ApiV2AnalyticsAvgTimeByAgentGetResponse4(BaseModel):
+    code: Code21
+    message: str
+
+
+class Code22(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
+
+
+class ApiV2AnalyticsAvgTimeByAgentGetResponse5(BaseModel):
+    code: Code22
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code23(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsAvgTimeByAgentGetResponse6(BaseModel):
+    code: Code23
+    message: str
+
+
+class Code24(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsAvgTimeByAgentGetResponse7(BaseModel):
+    code: Code24
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code25(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsAvgTimeByAgentGetResponse8(BaseModel):
+    code: Code25
+    message: str
 
 
 class Period6(StrEnum):
@@ -1178,7 +1257,7 @@ class ApiV2AnalyticsBillingCoverageGetParametersQuery(BaseModel):
 
 class AggregateRatioUnavailableReason(StrEnum):
     """
-    Why the aggregate ratio cannot be calculated: no billing credential, no provider with overlapping records, a compared billed total that is not positive, or no spend in the period. Absent when the ratio is available.
+    Why the aggregate ratio cannot be calculated: no billing credential, no provider with overlapping records, a compared billed total that is not positive, or no spend and no plan-covered usage in the period. Absent when the ratio is available.
     """
 
     NO_BILLING_CREDENTIAL = 'NO_BILLING_CREDENTIAL'
@@ -1304,11 +1383,15 @@ class ByProviderItem(BaseModel):
     )
     state: str = Field(
         ...,
-        description='active when the provider has billed or metered cost in the period, no-data otherwise.',
+        description='active when the provider has billed cost, metered cost or usage its plan covered (usageValue) in the period, no-data otherwise.',
     )
     usageTypeBreakdown: Optional[list[UsageTypeBreakdownItem]] = Field(
         None,
         description='Billed amount in USD per charge type for this provider, over the same period as billing. Absent when no reliable breakdown exists, and never an empty list.',
+    )
+    usageValue: Optional[float] = Field(
+        None,
+        description="What the provider values this row's usage at over the row's comparison period, in USD, whether or not it billed for it: usage a seat plan includes is billed at 0 and keeps its value here. Absent when the provider reports no such value and on a no-overlap row.",
     )
 
 
@@ -1343,7 +1426,7 @@ class MeteredBasis(BaseModel):
 
 class State(StrEnum):
     """
-    VALID when providers could be compared; NO_INTEGRATION when no billing credential is connected; ZERO_SPEND_PERIOD when the period has neither billed nor metered cost.
+    VALID when providers could be compared, or when the period's only use is plan-covered usage (aggregateRatioAvailable says whether an aggregate ratio could be worked out); NO_INTEGRATION when no billing credential is connected; ZERO_SPEND_PERIOD when the period has no billed cost, no metered cost and no plan-covered usage.
     """
 
     VALID = 'VALID'
@@ -1372,7 +1455,7 @@ class ApiV2AnalyticsBillingCoverageGetResponse(BaseModel):
     )
     aggregateRatioUnavailableReason: Optional[AggregateRatioUnavailableReason] = Field(
         None,
-        description='Why the aggregate ratio cannot be calculated: no billing credential, no provider with overlapping records, a compared billed total that is not positive, or no spend in the period. Absent when the ratio is available.',
+        description='Why the aggregate ratio cannot be calculated: no billing credential, no provider with overlapping records, a compared billed total that is not positive, or no spend and no plan-covered usage in the period. Absent when the ratio is available.',
     )
     byProvider: Optional[list[ByProviderItem]] = Field(
         None,
@@ -1412,7 +1495,7 @@ class ApiV2AnalyticsBillingCoverageGetResponse(BaseModel):
     )
     state: State = Field(
         ...,
-        description='VALID when providers could be compared; NO_INTEGRATION when no billing credential is connected; ZERO_SPEND_PERIOD when the period has neither billed nor metered cost.',
+        description="VALID when providers could be compared, or when the period's only use is plan-covered usage (aggregateRatioAvailable says whether an aggregate ratio could be worked out); NO_INTEGRATION when no billing credential is connected; ZERO_SPEND_PERIOD when the period has no billed cost, no metered cost and no plan-covered usage.",
     )
     trend: Optional[float] = Field(
         None,
@@ -1420,79 +1503,21 @@ class ApiV2AnalyticsBillingCoverageGetResponse(BaseModel):
     )
 
 
-class Code21(StrEnum):
+class Code26(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsBillingCoverageGetResponse1(BaseModel):
-    code: Code21
+    code: Code26
     message: str
 
 
-class Code22(StrEnum):
+class Code27(StrEnum):
     INVALID_INPUT = 'INVALID_INPUT'
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsBillingCoverageGetResponse2(BaseModel):
-    code: Code22
-    detail: str
-    instance: Optional[str] = None
-    status: float
-    title: str
-    type: str
-
-
-class Code23(StrEnum):
-    UNAUTHORIZED = 'UNAUTHORIZED'
-
-
-class ApiV2AnalyticsBillingCoverageGetResponse3(BaseModel):
-    code: Code23
-    message: str
-
-
-class Code24(StrEnum):
-    FORBIDDEN = 'FORBIDDEN'
-    TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
-
-
-class ApiV2AnalyticsBillingCoverageGetResponse4(BaseModel):
-    code: Code24
-    message: str
-
-
-class Code25(StrEnum):
-    FORBIDDEN = 'FORBIDDEN'
-
-
-class ApiV2AnalyticsBillingCoverageGetResponse5(BaseModel):
-    code: Code25
-    detail: str
-    instance: Optional[str] = None
-    status: float
-    title: str
-    type: str
-
-
-class Code26(StrEnum):
-    NOT_FOUND = 'NOT_FOUND'
-
-
-class ApiV2AnalyticsBillingCoverageGetResponse6(BaseModel):
-    code: Code26
-    detail: str
-    instance: Optional[str] = None
-    status: float
-    title: str
-    type: str
-
-
-class Code27(StrEnum):
-    RATE_LIMITED = 'RATE_LIMITED'
-
-
-class ApiV2AnalyticsBillingCoverageGetResponse7(BaseModel):
     code: Code27
     detail: str
     instance: Optional[str] = None
@@ -1502,20 +1527,30 @@ class ApiV2AnalyticsBillingCoverageGetResponse7(BaseModel):
 
 
 class Code28(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+    UNAUTHORIZED = 'UNAUTHORIZED'
 
 
-class ApiV2AnalyticsBillingCoverageGetResponse8(BaseModel):
+class ApiV2AnalyticsBillingCoverageGetResponse3(BaseModel):
     code: Code28
     message: str
 
 
 class Code29(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
+    FORBIDDEN = 'FORBIDDEN'
+    TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
-class ApiV2AnalyticsBillingCoverageGetResponse9(BaseModel):
+class ApiV2AnalyticsBillingCoverageGetResponse4(BaseModel):
     code: Code29
+    message: str
+
+
+class Code30(StrEnum):
+    FORBIDDEN = 'FORBIDDEN'
+
+
+class ApiV2AnalyticsBillingCoverageGetResponse5(BaseModel):
+    code: Code30
     detail: str
     instance: Optional[str] = None
     status: float
@@ -1523,12 +1558,69 @@ class ApiV2AnalyticsBillingCoverageGetResponse9(BaseModel):
     type: str
 
 
-class Code30(StrEnum):
-    COVERAGE_UNAVAILABLE = 'COVERAGE_UNAVAILABLE'
+class Code31(StrEnum):
+    NOT_FOUND = 'NOT_FOUND'
+
+
+class ApiV2AnalyticsBillingCoverageGetResponse6(BaseModel):
+    code: Code31
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code32(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
+
+
+class ApiV2AnalyticsBillingCoverageGetResponse7(BaseModel):
+    code: Code32
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code33(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsBillingCoverageGetResponse8(BaseModel):
+    code: Code33
+    message: str
+
+
+class Code34(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsBillingCoverageGetResponse9(BaseModel):
+    code: Code34
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code35(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
 
 
 class ApiV2AnalyticsBillingCoverageGetResponse10(BaseModel):
-    code: Code30
+    code: Code35
+    message: str
+
+
+class Code36(StrEnum):
+    COVERAGE_UNAVAILABLE = 'COVERAGE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsBillingCoverageGetResponse11(BaseModel):
+    code: Code36
     detail: str
     instance: Optional[str] = None
     status: float
@@ -1685,21 +1777,21 @@ class ApiV2AnalyticsCostByAgentGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code31(StrEnum):
+class Code37(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByAgentGetResponse1(BaseModel):
-    code: Code31
+    code: Code37
     message: str
 
 
-class Code32(StrEnum):
+class Code38(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByAgentGetResponse2(BaseModel):
-    code: Code32
+    code: Code38
     detail: str
     instance: Optional[str] = None
     status: float
@@ -1707,45 +1799,67 @@ class ApiV2AnalyticsCostByAgentGetResponse2(BaseModel):
     type: str
 
 
-class Code33(StrEnum):
+class Code39(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByAgentGetResponse3(BaseModel):
-    code: Code33
+    code: Code39
     message: str
 
 
-class Code34(StrEnum):
+class Code40(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByAgentGetResponse4(BaseModel):
-    code: Code34
+    code: Code40
     message: str
 
 
-class Code35(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code41(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByAgentGetResponse5(BaseModel):
-    code: Code35
-    message: str
-
-
-class Code36(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByAgentGetResponse6(BaseModel):
-    code: Code36
+    code: Code41
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code42(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByAgentGetResponse6(BaseModel):
+    code: Code42
+    message: str
+
+
+class Code43(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByAgentGetResponse7(BaseModel):
+    code: Code43
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code44(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByAgentGetResponse8(BaseModel):
+    code: Code44
+    message: str
 
 
 class ApiV2AnalyticsCostByApiKeyGetParametersQuery(BaseModel):
@@ -1854,21 +1968,21 @@ class ApiV2AnalyticsCostByApiKeyGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code37(StrEnum):
+class Code45(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByApiKeyGetResponse1(BaseModel):
-    code: Code37
+    code: Code45
     message: str
 
 
-class Code38(StrEnum):
+class Code46(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByApiKeyGetResponse2(BaseModel):
-    code: Code38
+    code: Code46
     detail: str
     instance: Optional[str] = None
     status: float
@@ -1876,45 +1990,67 @@ class ApiV2AnalyticsCostByApiKeyGetResponse2(BaseModel):
     type: str
 
 
-class Code39(StrEnum):
+class Code47(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByApiKeyGetResponse3(BaseModel):
-    code: Code39
+    code: Code47
     message: str
 
 
-class Code40(StrEnum):
+class Code48(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByApiKeyGetResponse4(BaseModel):
-    code: Code40
+    code: Code48
     message: str
 
 
-class Code41(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code49(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByApiKeyGetResponse5(BaseModel):
-    code: Code41
-    message: str
-
-
-class Code42(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByApiKeyGetResponse6(BaseModel):
-    code: Code42
+    code: Code49
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code50(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByApiKeyGetResponse6(BaseModel):
+    code: Code50
+    message: str
+
+
+class Code51(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByApiKeyGetResponse7(BaseModel):
+    code: Code51
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code52(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByApiKeyGetResponse8(BaseModel):
+    code: Code52
+    message: str
 
 
 class CostSource(StrEnum):
@@ -1947,7 +2083,7 @@ class ApiV2AnalyticsCostByDepartmentAggregatedGetParametersQuery(BaseModel):
     )
     costSources: Optional[list[CostSource]] = Field(
         ['coding_assistant'],
-        description="Which cost to count: coding_assistant (metered coding-assistant cost, shown as Assistants on the AI by Employee page, where Assistants can also hold seat-plan usage and invoice-billed Cursor or GitHub Copilot spend; the cost read here is also inside the cost-by-provider totals, so never add the two together), revenium_metered (usage metered by the Revenium SDK, shown as Direct on that page; the Metered total elsewhere also includes coding assistants) or provider_billing (cost reported by your AI provider's billing, shown as Billed, or Invoiced on the Providers pages). Defaults to coding_assistant only. Say Assistants, Direct or Billed, never the raw value. Repeat the parameter to pass several values.",
+        description="Which cost to count: coding_assistant (metered coding-assistant cost, shown as Assistants on the AI by Employee page, where Assistants can also hold seat-plan usage and invoice-billed Grok Build or GitHub Copilot spend; the cost read here is also inside the cost-by-provider totals, so never add the two together), revenium_metered (usage metered by the Revenium SDK, shown as Direct on that page; the Metered total elsewhere also includes coding assistants) or provider_billing (cost reported by your AI provider's billing, shown as Billed, or Invoiced on the Providers pages). Defaults to coding_assistant only. Say Assistants, Direct or Billed, never the raw value. Repeat the parameter to pass several values.",
     )
     agents: Optional[list[str]] = Field(
         None,
@@ -2046,21 +2182,21 @@ class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code43(StrEnum):
+class Code53(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse1(BaseModel):
-    code: Code43
+    code: Code53
     message: str
 
 
-class Code44(StrEnum):
+class Code54(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse2(BaseModel):
-    code: Code44
+    code: Code54
     detail: str
     instance: Optional[str] = None
     status: float
@@ -2068,45 +2204,81 @@ class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code45(StrEnum):
+class Code55(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse3(BaseModel):
-    code: Code45
+    code: Code55
     message: str
 
 
-class Code46(StrEnum):
+class Code56(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse4(BaseModel):
-    code: Code46
+    code: Code56
     message: str
 
 
-class Code47(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code57(StrEnum):
+    DATE_RANGE_TOO_LONG = 'DATE_RANGE_TOO_LONG'
+    DEPARTMENT_TOO_LARGE = 'DEPARTMENT_TOO_LARGE'
 
 
 class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse5(BaseModel):
-    code: Code47
-    message: str
-
-
-class Code48(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse6(BaseModel):
-    code: Code48
+    code: Code57
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code58(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
+
+
+class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse6(BaseModel):
+    code: Code58
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code59(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse7(BaseModel):
+    code: Code59
+    message: str
+
+
+class Code60(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse8(BaseModel):
+    code: Code60
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code61(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByDepartmentAggregatedGetResponse9(BaseModel):
+    code: Code61
+    message: str
 
 
 class ApiV2AnalyticsCostByModelGetParametersQuery(BaseModel):
@@ -2228,21 +2400,21 @@ class ApiV2AnalyticsCostByModelGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code49(StrEnum):
+class Code62(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByModelGetResponse1(BaseModel):
-    code: Code49
+    code: Code62
     message: str
 
 
-class Code50(StrEnum):
+class Code63(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByModelGetResponse2(BaseModel):
-    code: Code50
+    code: Code63
     detail: str
     instance: Optional[str] = None
     status: float
@@ -2250,45 +2422,67 @@ class ApiV2AnalyticsCostByModelGetResponse2(BaseModel):
     type: str
 
 
-class Code51(StrEnum):
+class Code64(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByModelGetResponse3(BaseModel):
-    code: Code51
+    code: Code64
     message: str
 
 
-class Code52(StrEnum):
+class Code65(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByModelGetResponse4(BaseModel):
-    code: Code52
+    code: Code65
     message: str
 
 
-class Code53(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code66(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByModelGetResponse5(BaseModel):
-    code: Code53
-    message: str
-
-
-class Code54(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByModelGetResponse6(BaseModel):
-    code: Code54
+    code: Code66
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code67(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByModelGetResponse6(BaseModel):
+    code: Code67
+    message: str
+
+
+class Code68(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByModelGetResponse7(BaseModel):
+    code: Code68
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code69(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByModelGetResponse8(BaseModel):
+    code: Code69
+    message: str
 
 
 class ApiV2AnalyticsCostByModelAggregatedGetParametersQuery(BaseModel):
@@ -2385,21 +2579,21 @@ class ApiV2AnalyticsCostByModelAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code55(StrEnum):
+class Code70(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByModelAggregatedGetResponse1(BaseModel):
-    code: Code55
+    code: Code70
     message: str
 
 
-class Code56(StrEnum):
+class Code71(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByModelAggregatedGetResponse2(BaseModel):
-    code: Code56
+    code: Code71
     detail: str
     instance: Optional[str] = None
     status: float
@@ -2407,45 +2601,67 @@ class ApiV2AnalyticsCostByModelAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code57(StrEnum):
+class Code72(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByModelAggregatedGetResponse3(BaseModel):
-    code: Code57
+    code: Code72
     message: str
 
 
-class Code58(StrEnum):
+class Code73(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByModelAggregatedGetResponse4(BaseModel):
-    code: Code58
+    code: Code73
     message: str
 
 
-class Code59(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code74(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByModelAggregatedGetResponse5(BaseModel):
-    code: Code59
-    message: str
-
-
-class Code60(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByModelAggregatedGetResponse6(BaseModel):
-    code: Code60
+    code: Code74
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code75(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByModelAggregatedGetResponse6(BaseModel):
+    code: Code75
+    message: str
+
+
+class Code76(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByModelAggregatedGetResponse7(BaseModel):
+    code: Code76
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code77(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByModelAggregatedGetResponse8(BaseModel):
+    code: Code77
+    message: str
 
 
 class ApiV2AnalyticsCostByOrganizationGetParametersQuery(BaseModel):
@@ -2554,21 +2770,21 @@ class ApiV2AnalyticsCostByOrganizationGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code61(StrEnum):
+class Code78(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByOrganizationGetResponse1(BaseModel):
-    code: Code61
+    code: Code78
     message: str
 
 
-class Code62(StrEnum):
+class Code79(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByOrganizationGetResponse2(BaseModel):
-    code: Code62
+    code: Code79
     detail: str
     instance: Optional[str] = None
     status: float
@@ -2576,45 +2792,67 @@ class ApiV2AnalyticsCostByOrganizationGetResponse2(BaseModel):
     type: str
 
 
-class Code63(StrEnum):
+class Code80(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByOrganizationGetResponse3(BaseModel):
-    code: Code63
+    code: Code80
     message: str
 
 
-class Code64(StrEnum):
+class Code81(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByOrganizationGetResponse4(BaseModel):
-    code: Code64
+    code: Code81
     message: str
 
 
-class Code65(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code82(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByOrganizationGetResponse5(BaseModel):
-    code: Code65
-    message: str
-
-
-class Code66(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByOrganizationGetResponse6(BaseModel):
-    code: Code66
+    code: Code82
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code83(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByOrganizationGetResponse6(BaseModel):
+    code: Code83
+    message: str
+
+
+class Code84(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByOrganizationGetResponse7(BaseModel):
+    code: Code84
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code85(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByOrganizationGetResponse8(BaseModel):
+    code: Code85
+    message: str
 
 
 class ApiV2AnalyticsCostByOrganizationAggregatedGetParametersQuery(BaseModel):
@@ -2711,21 +2949,21 @@ class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code67(StrEnum):
+class Code86(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse1(BaseModel):
-    code: Code67
+    code: Code86
     message: str
 
 
-class Code68(StrEnum):
+class Code87(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse2(BaseModel):
-    code: Code68
+    code: Code87
     detail: str
     instance: Optional[str] = None
     status: float
@@ -2733,45 +2971,67 @@ class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code69(StrEnum):
+class Code88(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse3(BaseModel):
-    code: Code69
+    code: Code88
     message: str
 
 
-class Code70(StrEnum):
+class Code89(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse4(BaseModel):
-    code: Code70
+    code: Code89
     message: str
 
 
-class Code71(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code90(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse5(BaseModel):
-    code: Code71
-    message: str
-
-
-class Code72(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse6(BaseModel):
-    code: Code72
+    code: Code90
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code91(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse6(BaseModel):
+    code: Code91
+    message: str
+
+
+class Code92(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse7(BaseModel):
+    code: Code92
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code93(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByOrganizationAggregatedGetResponse8(BaseModel):
+    code: Code93
+    message: str
 
 
 class ApiV2AnalyticsCostByProductGetParametersQuery(BaseModel):
@@ -2888,21 +3148,21 @@ class ApiV2AnalyticsCostByProductGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code73(StrEnum):
+class Code94(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByProductGetResponse1(BaseModel):
-    code: Code73
+    code: Code94
     message: str
 
 
-class Code74(StrEnum):
+class Code95(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByProductGetResponse2(BaseModel):
-    code: Code74
+    code: Code95
     detail: str
     instance: Optional[str] = None
     status: float
@@ -2910,45 +3170,67 @@ class ApiV2AnalyticsCostByProductGetResponse2(BaseModel):
     type: str
 
 
-class Code75(StrEnum):
+class Code96(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByProductGetResponse3(BaseModel):
-    code: Code75
+    code: Code96
     message: str
 
 
-class Code76(StrEnum):
+class Code97(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByProductGetResponse4(BaseModel):
-    code: Code76
+    code: Code97
     message: str
 
 
-class Code77(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code98(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByProductGetResponse5(BaseModel):
-    code: Code77
-    message: str
-
-
-class Code78(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByProductGetResponse6(BaseModel):
-    code: Code78
+    code: Code98
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code99(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByProductGetResponse6(BaseModel):
+    code: Code99
+    message: str
+
+
+class Code100(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByProductGetResponse7(BaseModel):
+    code: Code100
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code101(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByProductGetResponse8(BaseModel):
+    code: Code101
+    message: str
 
 
 class ApiV2AnalyticsCostByProductAggregatedGetParametersQuery(BaseModel):
@@ -3049,21 +3331,21 @@ class ApiV2AnalyticsCostByProductAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code79(StrEnum):
+class Code102(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByProductAggregatedGetResponse1(BaseModel):
-    code: Code79
+    code: Code102
     message: str
 
 
-class Code80(StrEnum):
+class Code103(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByProductAggregatedGetResponse2(BaseModel):
-    code: Code80
+    code: Code103
     detail: str
     instance: Optional[str] = None
     status: float
@@ -3071,45 +3353,67 @@ class ApiV2AnalyticsCostByProductAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code81(StrEnum):
+class Code104(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByProductAggregatedGetResponse3(BaseModel):
-    code: Code81
+    code: Code104
     message: str
 
 
-class Code82(StrEnum):
+class Code105(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByProductAggregatedGetResponse4(BaseModel):
-    code: Code82
+    code: Code105
     message: str
 
 
-class Code83(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code106(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByProductAggregatedGetResponse5(BaseModel):
-    code: Code83
-    message: str
-
-
-class Code84(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByProductAggregatedGetResponse6(BaseModel):
-    code: Code84
+    code: Code106
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code107(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByProductAggregatedGetResponse6(BaseModel):
+    code: Code107
+    message: str
+
+
+class Code108(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByProductAggregatedGetResponse7(BaseModel):
+    code: Code108
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code109(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByProductAggregatedGetResponse8(BaseModel):
+    code: Code109
+    message: str
 
 
 class ApiV2AnalyticsCostByProviderGetParametersQuery(BaseModel):
@@ -3223,21 +3527,21 @@ class ApiV2AnalyticsCostByProviderGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code85(StrEnum):
+class Code110(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByProviderGetResponse1(BaseModel):
-    code: Code85
+    code: Code110
     message: str
 
 
-class Code86(StrEnum):
+class Code111(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByProviderGetResponse2(BaseModel):
-    code: Code86
+    code: Code111
     detail: str
     instance: Optional[str] = None
     status: float
@@ -3245,45 +3549,67 @@ class ApiV2AnalyticsCostByProviderGetResponse2(BaseModel):
     type: str
 
 
-class Code87(StrEnum):
+class Code112(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByProviderGetResponse3(BaseModel):
-    code: Code87
+    code: Code112
     message: str
 
 
-class Code88(StrEnum):
+class Code113(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByProviderGetResponse4(BaseModel):
-    code: Code88
+    code: Code113
     message: str
 
 
-class Code89(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code114(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByProviderGetResponse5(BaseModel):
-    code: Code89
-    message: str
-
-
-class Code90(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByProviderGetResponse6(BaseModel):
-    code: Code90
+    code: Code114
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code115(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByProviderGetResponse6(BaseModel):
+    code: Code115
+    message: str
+
+
+class Code116(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByProviderGetResponse7(BaseModel):
+    code: Code116
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code117(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByProviderGetResponse8(BaseModel):
+    code: Code117
+    message: str
 
 
 class ApiV2AnalyticsCostByProviderAggregatedGetParametersQuery(BaseModel):
@@ -3380,21 +3706,21 @@ class ApiV2AnalyticsCostByProviderAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code91(StrEnum):
+class Code118(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByProviderAggregatedGetResponse1(BaseModel):
-    code: Code91
+    code: Code118
     message: str
 
 
-class Code92(StrEnum):
+class Code119(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByProviderAggregatedGetResponse2(BaseModel):
-    code: Code92
+    code: Code119
     detail: str
     instance: Optional[str] = None
     status: float
@@ -3402,45 +3728,67 @@ class ApiV2AnalyticsCostByProviderAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code93(StrEnum):
+class Code120(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByProviderAggregatedGetResponse3(BaseModel):
-    code: Code93
+    code: Code120
     message: str
 
 
-class Code94(StrEnum):
+class Code121(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByProviderAggregatedGetResponse4(BaseModel):
-    code: Code94
+    code: Code121
     message: str
 
 
-class Code95(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code122(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByProviderAggregatedGetResponse5(BaseModel):
-    code: Code95
-    message: str
-
-
-class Code96(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByProviderAggregatedGetResponse6(BaseModel):
-    code: Code96
+    code: Code122
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code123(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByProviderAggregatedGetResponse6(BaseModel):
+    code: Code123
+    message: str
+
+
+class Code124(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByProviderAggregatedGetResponse7(BaseModel):
+    code: Code124
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code125(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByProviderAggregatedGetResponse8(BaseModel):
+    code: Code125
+    message: str
 
 
 class ApiV2AnalyticsCostByTaskGetParametersQuery(BaseModel):
@@ -3553,21 +3901,21 @@ class ApiV2AnalyticsCostByTaskGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code97(StrEnum):
+class Code126(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByTaskGetResponse1(BaseModel):
-    code: Code97
+    code: Code126
     message: str
 
 
-class Code98(StrEnum):
+class Code127(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByTaskGetResponse2(BaseModel):
-    code: Code98
+    code: Code127
     detail: str
     instance: Optional[str] = None
     status: float
@@ -3575,45 +3923,67 @@ class ApiV2AnalyticsCostByTaskGetResponse2(BaseModel):
     type: str
 
 
-class Code99(StrEnum):
+class Code128(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByTaskGetResponse3(BaseModel):
-    code: Code99
+    code: Code128
     message: str
 
 
-class Code100(StrEnum):
+class Code129(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByTaskGetResponse4(BaseModel):
-    code: Code100
+    code: Code129
     message: str
 
 
-class Code101(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code130(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByTaskGetResponse5(BaseModel):
-    code: Code101
-    message: str
-
-
-class Code102(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByTaskGetResponse6(BaseModel):
-    code: Code102
+    code: Code130
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code131(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByTaskGetResponse6(BaseModel):
+    code: Code131
+    message: str
+
+
+class Code132(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByTaskGetResponse7(BaseModel):
+    code: Code132
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code133(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByTaskGetResponse8(BaseModel):
+    code: Code133
+    message: str
 
 
 class ApiV2AnalyticsCostByTaskAggregatedGetParametersQuery(BaseModel):
@@ -3714,21 +4084,21 @@ class ApiV2AnalyticsCostByTaskAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code103(StrEnum):
+class Code134(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByTaskAggregatedGetResponse1(BaseModel):
-    code: Code103
+    code: Code134
     message: str
 
 
-class Code104(StrEnum):
+class Code135(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByTaskAggregatedGetResponse2(BaseModel):
-    code: Code104
+    code: Code135
     detail: str
     instance: Optional[str] = None
     status: float
@@ -3736,45 +4106,67 @@ class ApiV2AnalyticsCostByTaskAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code105(StrEnum):
+class Code136(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByTaskAggregatedGetResponse3(BaseModel):
-    code: Code105
+    code: Code136
     message: str
 
 
-class Code106(StrEnum):
+class Code137(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByTaskAggregatedGetResponse4(BaseModel):
-    code: Code106
+    code: Code137
     message: str
 
 
-class Code107(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code138(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByTaskAggregatedGetResponse5(BaseModel):
-    code: Code107
-    message: str
-
-
-class Code108(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByTaskAggregatedGetResponse6(BaseModel):
-    code: Code108
+    code: Code138
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code139(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByTaskAggregatedGetResponse6(BaseModel):
+    code: Code139
+    message: str
+
+
+class Code140(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByTaskAggregatedGetResponse7(BaseModel):
+    code: Code140
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code141(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByTaskAggregatedGetResponse8(BaseModel):
+    code: Code141
+    message: str
 
 
 class ApiV2AnalyticsCostByTeamGetParametersQuery(BaseModel):
@@ -3883,21 +4275,21 @@ class ApiV2AnalyticsCostByTeamGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code109(StrEnum):
+class Code142(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByTeamGetResponse1(BaseModel):
-    code: Code109
+    code: Code142
     message: str
 
 
-class Code110(StrEnum):
+class Code143(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByTeamGetResponse2(BaseModel):
-    code: Code110
+    code: Code143
     detail: str
     instance: Optional[str] = None
     status: float
@@ -3905,45 +4297,67 @@ class ApiV2AnalyticsCostByTeamGetResponse2(BaseModel):
     type: str
 
 
-class Code111(StrEnum):
+class Code144(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByTeamGetResponse3(BaseModel):
-    code: Code111
+    code: Code144
     message: str
 
 
-class Code112(StrEnum):
+class Code145(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByTeamGetResponse4(BaseModel):
-    code: Code112
+    code: Code145
     message: str
 
 
-class Code113(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code146(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByTeamGetResponse5(BaseModel):
-    code: Code113
-    message: str
-
-
-class Code114(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByTeamGetResponse6(BaseModel):
-    code: Code114
+    code: Code146
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code147(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByTeamGetResponse6(BaseModel):
+    code: Code147
+    message: str
+
+
+class Code148(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByTeamGetResponse7(BaseModel):
+    code: Code148
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code149(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByTeamGetResponse8(BaseModel):
+    code: Code149
+    message: str
 
 
 class MetricType16(StrEnum):
@@ -4069,21 +4483,21 @@ class ApiV2AnalyticsCostByToolGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code115(StrEnum):
+class Code150(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByToolGetResponse1(BaseModel):
-    code: Code115
+    code: Code150
     message: str
 
 
-class Code116(StrEnum):
+class Code151(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByToolGetResponse2(BaseModel):
-    code: Code116
+    code: Code151
     detail: str
     instance: Optional[str] = None
     status: float
@@ -4091,45 +4505,67 @@ class ApiV2AnalyticsCostByToolGetResponse2(BaseModel):
     type: str
 
 
-class Code117(StrEnum):
+class Code152(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByToolGetResponse3(BaseModel):
-    code: Code117
+    code: Code152
     message: str
 
 
-class Code118(StrEnum):
+class Code153(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByToolGetResponse4(BaseModel):
-    code: Code118
+    code: Code153
     message: str
 
 
-class Code119(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code154(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByToolGetResponse5(BaseModel):
-    code: Code119
-    message: str
-
-
-class Code120(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByToolGetResponse6(BaseModel):
-    code: Code120
+    code: Code154
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code155(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByToolGetResponse6(BaseModel):
+    code: Code155
+    message: str
+
+
+class Code156(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByToolGetResponse7(BaseModel):
+    code: Code156
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code157(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByToolGetResponse8(BaseModel):
+    code: Code157
+    message: str
 
 
 class ApiV2AnalyticsCostByToolAgentGetParametersQuery(BaseModel):
@@ -4222,21 +4658,21 @@ class ApiV2AnalyticsCostByToolAgentGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code121(StrEnum):
+class Code158(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByToolAgentGetResponse1(BaseModel):
-    code: Code121
+    code: Code158
     message: str
 
 
-class Code122(StrEnum):
+class Code159(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByToolAgentGetResponse2(BaseModel):
-    code: Code122
+    code: Code159
     detail: str
     instance: Optional[str] = None
     status: float
@@ -4244,45 +4680,67 @@ class ApiV2AnalyticsCostByToolAgentGetResponse2(BaseModel):
     type: str
 
 
-class Code123(StrEnum):
+class Code160(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByToolAgentGetResponse3(BaseModel):
-    code: Code123
+    code: Code160
     message: str
 
 
-class Code124(StrEnum):
+class Code161(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByToolAgentGetResponse4(BaseModel):
-    code: Code124
+    code: Code161
     message: str
 
 
-class Code125(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code162(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByToolAgentGetResponse5(BaseModel):
-    code: Code125
-    message: str
-
-
-class Code126(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByToolAgentGetResponse6(BaseModel):
-    code: Code126
+    code: Code162
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code163(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByToolAgentGetResponse6(BaseModel):
+    code: Code163
+    message: str
+
+
+class Code164(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByToolAgentGetResponse7(BaseModel):
+    code: Code164
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code165(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByToolAgentGetResponse8(BaseModel):
+    code: Code165
+    message: str
 
 
 class ApiV2AnalyticsCostByToolAggregatedGetParametersQuery(BaseModel):
@@ -4375,21 +4833,21 @@ class ApiV2AnalyticsCostByToolAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code127(StrEnum):
+class Code166(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByToolAggregatedGetResponse1(BaseModel):
-    code: Code127
+    code: Code166
     message: str
 
 
-class Code128(StrEnum):
+class Code167(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByToolAggregatedGetResponse2(BaseModel):
-    code: Code128
+    code: Code167
     detail: str
     instance: Optional[str] = None
     status: float
@@ -4397,45 +4855,67 @@ class ApiV2AnalyticsCostByToolAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code129(StrEnum):
+class Code168(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByToolAggregatedGetResponse3(BaseModel):
-    code: Code129
+    code: Code168
     message: str
 
 
-class Code130(StrEnum):
+class Code169(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByToolAggregatedGetResponse4(BaseModel):
-    code: Code130
+    code: Code169
     message: str
 
 
-class Code131(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code170(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByToolAggregatedGetResponse5(BaseModel):
-    code: Code131
-    message: str
-
-
-class Code132(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByToolAggregatedGetResponse6(BaseModel):
-    code: Code132
+    code: Code170
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code171(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByToolAggregatedGetResponse6(BaseModel):
+    code: Code171
+    message: str
+
+
+class Code172(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByToolAggregatedGetResponse7(BaseModel):
+    code: Code172
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code173(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByToolAggregatedGetResponse8(BaseModel):
+    code: Code173
+    message: str
 
 
 class ApiV2AnalyticsCostByToolProviderGetParametersQuery(BaseModel):
@@ -4544,21 +5024,21 @@ class ApiV2AnalyticsCostByToolProviderGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code133(StrEnum):
+class Code174(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByToolProviderGetResponse1(BaseModel):
-    code: Code133
+    code: Code174
     message: str
 
 
-class Code134(StrEnum):
+class Code175(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByToolProviderGetResponse2(BaseModel):
-    code: Code134
+    code: Code175
     detail: str
     instance: Optional[str] = None
     status: float
@@ -4566,45 +5046,67 @@ class ApiV2AnalyticsCostByToolProviderGetResponse2(BaseModel):
     type: str
 
 
-class Code135(StrEnum):
+class Code176(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByToolProviderGetResponse3(BaseModel):
-    code: Code135
+    code: Code176
     message: str
 
 
-class Code136(StrEnum):
+class Code177(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByToolProviderGetResponse4(BaseModel):
-    code: Code136
+    code: Code177
     message: str
 
 
-class Code137(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code178(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByToolProviderGetResponse5(BaseModel):
-    code: Code137
-    message: str
-
-
-class Code138(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByToolProviderGetResponse6(BaseModel):
-    code: Code138
+    code: Code178
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code179(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByToolProviderGetResponse6(BaseModel):
+    code: Code179
+    message: str
+
+
+class Code180(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByToolProviderGetResponse7(BaseModel):
+    code: Code180
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code181(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByToolProviderGetResponse8(BaseModel):
+    code: Code181
+    message: str
 
 
 class ApiV2AnalyticsCostByToolProviderAggregatedGetParametersQuery(BaseModel):
@@ -4697,21 +5199,21 @@ class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code139(StrEnum):
+class Code182(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse1(BaseModel):
-    code: Code139
+    code: Code182
     message: str
 
 
-class Code140(StrEnum):
+class Code183(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse2(BaseModel):
-    code: Code140
+    code: Code183
     detail: str
     instance: Optional[str] = None
     status: float
@@ -4719,45 +5221,67 @@ class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code141(StrEnum):
+class Code184(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse3(BaseModel):
-    code: Code141
+    code: Code184
     message: str
 
 
-class Code142(StrEnum):
+class Code185(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse4(BaseModel):
-    code: Code142
+    code: Code185
     message: str
 
 
-class Code143(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code186(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse5(BaseModel):
-    code: Code143
-    message: str
-
-
-class Code144(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse6(BaseModel):
-    code: Code144
+    code: Code186
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code187(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse6(BaseModel):
+    code: Code187
+    message: str
+
+
+class Code188(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse7(BaseModel):
+    code: Code188
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code189(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByToolProviderAggregatedGetResponse8(BaseModel):
+    code: Code189
+    message: str
 
 
 class ApiV2AnalyticsCostByUserAggregatedGetParametersQuery(BaseModel):
@@ -4783,7 +5307,7 @@ class ApiV2AnalyticsCostByUserAggregatedGetParametersQuery(BaseModel):
     )
     costSources: Optional[list[CostSource]] = Field(
         ['coding_assistant'],
-        description="Which cost to count: coding_assistant (metered coding-assistant cost, shown as Assistants on the AI by Employee page, where Assistants can also hold seat-plan usage and invoice-billed Cursor or GitHub Copilot spend; the cost read here is also inside the cost-by-provider totals, so never add the two together), revenium_metered (usage metered by the Revenium SDK, shown as Direct on that page; the Metered total elsewhere also includes coding assistants) or provider_billing (cost reported by your AI provider's billing, shown as Billed, or Invoiced on the Providers pages). Defaults to coding_assistant only. Say Assistants, Direct or Billed, never the raw value. Repeat the parameter to pass several values.",
+        description="Which cost to count: coding_assistant (metered coding-assistant cost, shown as Assistants on the AI by Employee page, where Assistants can also hold seat-plan usage and invoice-billed Grok Build or GitHub Copilot spend; the cost read here is also inside the cost-by-provider totals, so never add the two together), revenium_metered (usage metered by the Revenium SDK, shown as Direct on that page; the Metered total elsewhere also includes coding assistants) or provider_billing (cost reported by your AI provider's billing, shown as Billed, or Invoiced on the Providers pages). Defaults to coding_assistant only. Say Assistants, Direct or Billed, never the raw value. Repeat the parameter to pass several values.",
     )
     agents: Optional[list[str]] = Field(
         None,
@@ -4895,21 +5419,21 @@ class ApiV2AnalyticsCostByUserAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code145(StrEnum):
+class Code190(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByUserAggregatedGetResponse1(BaseModel):
-    code: Code145
+    code: Code190
     message: str
 
 
-class Code146(StrEnum):
+class Code191(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByUserAggregatedGetResponse2(BaseModel):
-    code: Code146
+    code: Code191
     detail: str
     instance: Optional[str] = None
     status: float
@@ -4917,45 +5441,81 @@ class ApiV2AnalyticsCostByUserAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code147(StrEnum):
+class Code192(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByUserAggregatedGetResponse3(BaseModel):
-    code: Code147
+    code: Code192
     message: str
 
 
-class Code148(StrEnum):
+class Code193(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByUserAggregatedGetResponse4(BaseModel):
-    code: Code148
+    code: Code193
     message: str
 
 
-class Code149(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code194(StrEnum):
+    DATE_RANGE_TOO_LONG = 'DATE_RANGE_TOO_LONG'
+    DEPARTMENT_TOO_LARGE = 'DEPARTMENT_TOO_LARGE'
 
 
 class ApiV2AnalyticsCostByUserAggregatedGetResponse5(BaseModel):
-    code: Code149
-    message: str
-
-
-class Code150(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByUserAggregatedGetResponse6(BaseModel):
-    code: Code150
+    code: Code194
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code195(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
+
+
+class ApiV2AnalyticsCostByUserAggregatedGetResponse6(BaseModel):
+    code: Code195
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code196(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByUserAggregatedGetResponse7(BaseModel):
+    code: Code196
+    message: str
+
+
+class Code197(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByUserAggregatedGetResponse8(BaseModel):
+    code: Code197
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code198(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByUserAggregatedGetResponse9(BaseModel):
+    code: Code198
+    message: str
 
 
 class MetricType22(StrEnum):
@@ -5069,21 +5629,21 @@ class ApiV2AnalyticsCostByVendorGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code151(StrEnum):
+class Code199(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsCostByVendorGetResponse1(BaseModel):
-    code: Code151
+    code: Code199
     message: str
 
 
-class Code152(StrEnum):
+class Code200(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsCostByVendorGetResponse2(BaseModel):
-    code: Code152
+    code: Code200
     detail: str
     instance: Optional[str] = None
     status: float
@@ -5091,45 +5651,67 @@ class ApiV2AnalyticsCostByVendorGetResponse2(BaseModel):
     type: str
 
 
-class Code153(StrEnum):
+class Code201(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsCostByVendorGetResponse3(BaseModel):
-    code: Code153
+    code: Code201
     message: str
 
 
-class Code154(StrEnum):
+class Code202(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsCostByVendorGetResponse4(BaseModel):
-    code: Code154
+    code: Code202
     message: str
 
 
-class Code155(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code203(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsCostByVendorGetResponse5(BaseModel):
-    code: Code155
-    message: str
-
-
-class Code156(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsCostByVendorGetResponse6(BaseModel):
-    code: Code156
+    code: Code203
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code204(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsCostByVendorGetResponse6(BaseModel):
+    code: Code204
+    message: str
+
+
+class Code205(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsCostByVendorGetResponse7(BaseModel):
+    code: Code205
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code206(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsCostByVendorGetResponse8(BaseModel):
+    code: Code206
+    message: str
 
 
 class MetricType23(StrEnum):
@@ -5205,21 +5787,21 @@ class ApiV2AnalyticsFilterOptionsToolsGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code157(StrEnum):
+class Code207(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsFilterOptionsToolsGetResponse1(BaseModel):
-    code: Code157
+    code: Code207
     message: str
 
 
-class Code158(StrEnum):
+class Code208(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsFilterOptionsToolsGetResponse2(BaseModel):
-    code: Code158
+    code: Code208
     detail: str
     instance: Optional[str] = None
     status: float
@@ -5227,45 +5809,67 @@ class ApiV2AnalyticsFilterOptionsToolsGetResponse2(BaseModel):
     type: str
 
 
-class Code159(StrEnum):
+class Code209(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsFilterOptionsToolsGetResponse3(BaseModel):
-    code: Code159
+    code: Code209
     message: str
 
 
-class Code160(StrEnum):
+class Code210(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsFilterOptionsToolsGetResponse4(BaseModel):
-    code: Code160
+    code: Code210
     message: str
 
 
-class Code161(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code211(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsFilterOptionsToolsGetResponse5(BaseModel):
-    code: Code161
-    message: str
-
-
-class Code162(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsFilterOptionsToolsGetResponse6(BaseModel):
-    code: Code162
+    code: Code211
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code212(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsFilterOptionsToolsGetResponse6(BaseModel):
+    code: Code212
+    message: str
+
+
+class Code213(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsFilterOptionsToolsGetResponse7(BaseModel):
+    code: Code213
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code214(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsFilterOptionsToolsGetResponse8(BaseModel):
+    code: Code214
+    message: str
 
 
 class ApiV2AnalyticsJobsRoiSummaryGetParametersQuery(BaseModel):
@@ -5302,10 +5906,10 @@ class FieldLinks24(BaseModel):
 
 class ToolCostAttribution(StrEnum):
     """
-    How tool and human cost, in USD, reach a job type. ALLOCATED_BY_AGENT: tool and human charges are recorded per agent, so each agent charge is split across the job types that agent served, by their share of the agent AI cost, or by their share of its jobs when that cost is zero. Each charge is counted once.
+    How tool and human cost, in USD, reach a job type. BY_JOB_ELSE_AGENT_SHARE: a charge whose tool event names one of your jobs (in agenticJobId, or in workflowId when agenticJobId is empty) goes wholly to that job type. A charge that names no job is split across the job types its agent served, by their share of the agent AI cost, or by their share of its jobs when that cost is zero. Each charge is counted once.
     """
 
-    ALLOCATED_BY_AGENT = 'ALLOCATED_BY_AGENT'
+    BY_JOB_ELSE_AGENT_SHARE = 'BY_JOB_ELSE_AGENT_SHARE'
 
 
 class ByJobTypeItem(BaseModel):
@@ -5331,10 +5935,10 @@ class ByJobTypeItem(BaseModel):
         ..., description='Number of jobs whose outcome was a deflection.'
     )
     externalToolCost: float = Field(
-        ..., description='Cost in USD of external tools, allocated to this job type.'
+        ..., description='Cost in USD of external tools attributed to this job type.'
     )
     humanCost: float = Field(
-        ..., description='Cost in USD of human work, allocated to this job type.'
+        ..., description='Cost in USD of human work attributed to this job type.'
     )
     jobType: str = Field(..., description='Name of the job type.')
     modalityCost: float = Field(
@@ -5354,7 +5958,7 @@ class ByJobTypeItem(BaseModel):
     )
     toolCostAttribution: Optional[ToolCostAttribution] = Field(
         None,
-        description='How tool and human cost, in USD, reach a job type. ALLOCATED_BY_AGENT: tool and human charges are recorded per agent, so each agent charge is split across the job types that agent served, by their share of the agent AI cost, or by their share of its jobs when that cost is zero. Each charge is counted once.',
+        description='How tool and human cost, in USD, reach a job type. BY_JOB_ELSE_AGENT_SHARE: a charge whose tool event names one of your jobs (in agenticJobId, or in workflowId when agenticJobId is empty) goes wholly to that job type. A charge that names no job is split across the job types its agent served, by their share of the agent AI cost, or by their share of its jobs when that cost is zero. Each charge is counted once.',
     )
     totalCost: float = Field(
         ...,
@@ -5384,13 +5988,24 @@ class Summary(BaseModel):
 
     overallROI: float = Field(
         ...,
-        description='Return on investment in percent across all job types. 0 when the cost is 0.',
+        description='Return on investment in percent across the job types returned, from totalCost. 0 when the cost is 0.',
     )
-    totalCost: float = Field(..., description='Total cost in USD across all job types.')
+    toolCostOutsideJobTypeRows: Optional[float] = Field(
+        None,
+        description='Tool and human cost in USD attributed to a job type that is not returned, because none of its jobs was created in the date range, or your billing settings exclude every AI call of those jobs. Omitted when jobType is given.',
+    )
+    totalCost: float = Field(
+        ...,
+        description='Total cost in USD across the job types returned. Excludes unattributedToolCost and toolCostOutsideJobTypeRows.',
+    )
     totalJobTypes: float = Field(..., description='Number of job types returned.')
     totalJobs: float = Field(..., description='Number of jobs across all job types.')
     totalValue: float = Field(
         ..., description='Total value across all job types, as you reported it.'
+    )
+    unattributedToolCost: Optional[float] = Field(
+        None,
+        description='Tool and human cost in USD that no job type can claim: its tool event names no job of yours, and its agent ran no job in the date range. Omitted when jobType is given.',
     )
 
 
@@ -5410,21 +6025,21 @@ class ApiV2AnalyticsJobsRoiSummaryGetResponse(BaseModel):
     summary: Summary = Field(..., description='Totals across all job types.')
 
 
-class Code163(StrEnum):
+class Code215(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsJobsRoiSummaryGetResponse1(BaseModel):
-    code: Code163
+    code: Code215
     message: str
 
 
-class Code164(StrEnum):
+class Code216(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsJobsRoiSummaryGetResponse2(BaseModel):
-    code: Code164
+    code: Code216
     detail: str
     instance: Optional[str] = None
     status: float
@@ -5432,45 +6047,67 @@ class ApiV2AnalyticsJobsRoiSummaryGetResponse2(BaseModel):
     type: str
 
 
-class Code165(StrEnum):
+class Code217(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsJobsRoiSummaryGetResponse3(BaseModel):
-    code: Code165
+    code: Code217
     message: str
 
 
-class Code166(StrEnum):
+class Code218(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsJobsRoiSummaryGetResponse4(BaseModel):
-    code: Code166
+    code: Code218
     message: str
 
 
-class Code167(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code219(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsJobsRoiSummaryGetResponse5(BaseModel):
-    code: Code167
-    message: str
-
-
-class Code168(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsJobsRoiSummaryGetResponse6(BaseModel):
-    code: Code168
+    code: Code219
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code220(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsJobsRoiSummaryGetResponse6(BaseModel):
+    code: Code220
+    message: str
+
+
+class Code221(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsJobsRoiSummaryGetResponse7(BaseModel):
+    code: Code221
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code222(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsJobsRoiSummaryGetResponse8(BaseModel):
+    code: Code222
+    message: str
 
 
 class ApiV2AnalyticsProfitMarginPerCustomerGetParametersQuery(BaseModel):
@@ -5583,21 +6220,21 @@ class ApiV2AnalyticsProfitMarginPerCustomerGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code169(StrEnum):
+class Code223(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsProfitMarginPerCustomerGetResponse1(BaseModel):
-    code: Code169
+    code: Code223
     message: str
 
 
-class Code170(StrEnum):
+class Code224(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsProfitMarginPerCustomerGetResponse2(BaseModel):
-    code: Code170
+    code: Code224
     detail: str
     instance: Optional[str] = None
     status: float
@@ -5605,45 +6242,67 @@ class ApiV2AnalyticsProfitMarginPerCustomerGetResponse2(BaseModel):
     type: str
 
 
-class Code171(StrEnum):
+class Code225(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsProfitMarginPerCustomerGetResponse3(BaseModel):
-    code: Code171
+    code: Code225
     message: str
 
 
-class Code172(StrEnum):
+class Code226(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsProfitMarginPerCustomerGetResponse4(BaseModel):
-    code: Code172
+    code: Code226
     message: str
 
 
-class Code173(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code227(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsProfitMarginPerCustomerGetResponse5(BaseModel):
-    code: Code173
-    message: str
-
-
-class Code174(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsProfitMarginPerCustomerGetResponse6(BaseModel):
-    code: Code174
+    code: Code227
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code228(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsProfitMarginPerCustomerGetResponse6(BaseModel):
+    code: Code228
+    message: str
+
+
+class Code229(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsProfitMarginPerCustomerGetResponse7(BaseModel):
+    code: Code229
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code230(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsProfitMarginPerCustomerGetResponse8(BaseModel):
+    code: Code230
+    message: str
 
 
 class ApiV2AnalyticsProfitMarginPerProductGetParametersQuery(BaseModel):
@@ -5739,21 +6398,21 @@ class ApiV2AnalyticsProfitMarginPerProductGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code175(StrEnum):
+class Code231(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsProfitMarginPerProductGetResponse1(BaseModel):
-    code: Code175
+    code: Code231
     message: str
 
 
-class Code176(StrEnum):
+class Code232(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsProfitMarginPerProductGetResponse2(BaseModel):
-    code: Code176
+    code: Code232
     detail: str
     instance: Optional[str] = None
     status: float
@@ -5761,45 +6420,67 @@ class ApiV2AnalyticsProfitMarginPerProductGetResponse2(BaseModel):
     type: str
 
 
-class Code177(StrEnum):
+class Code233(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsProfitMarginPerProductGetResponse3(BaseModel):
-    code: Code177
+    code: Code233
     message: str
 
 
-class Code178(StrEnum):
+class Code234(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsProfitMarginPerProductGetResponse4(BaseModel):
-    code: Code178
+    code: Code234
     message: str
 
 
-class Code179(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code235(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsProfitMarginPerProductGetResponse5(BaseModel):
-    code: Code179
-    message: str
-
-
-class Code180(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsProfitMarginPerProductGetResponse6(BaseModel):
-    code: Code180
+    code: Code235
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code236(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsProfitMarginPerProductGetResponse6(BaseModel):
+    code: Code236
+    message: str
+
+
+class Code237(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsProfitMarginPerProductGetResponse7(BaseModel):
+    code: Code237
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code238(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsProfitMarginPerProductGetResponse8(BaseModel):
+    code: Code238
+    message: str
 
 
 class MetricType27(StrEnum):
@@ -5913,21 +6594,21 @@ class ApiV2AnalyticsResponseTimeByModelGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code181(StrEnum):
+class Code239(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsResponseTimeByModelGetResponse1(BaseModel):
-    code: Code181
+    code: Code239
     message: str
 
 
-class Code182(StrEnum):
+class Code240(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsResponseTimeByModelGetResponse2(BaseModel):
-    code: Code182
+    code: Code240
     detail: str
     instance: Optional[str] = None
     status: float
@@ -5935,45 +6616,67 @@ class ApiV2AnalyticsResponseTimeByModelGetResponse2(BaseModel):
     type: str
 
 
-class Code183(StrEnum):
+class Code241(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsResponseTimeByModelGetResponse3(BaseModel):
-    code: Code183
+    code: Code241
     message: str
 
 
-class Code184(StrEnum):
+class Code242(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsResponseTimeByModelGetResponse4(BaseModel):
-    code: Code184
+    code: Code242
     message: str
 
 
-class Code185(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code243(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsResponseTimeByModelGetResponse5(BaseModel):
-    code: Code185
-    message: str
-
-
-class Code186(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsResponseTimeByModelGetResponse6(BaseModel):
-    code: Code186
+    code: Code243
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code244(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsResponseTimeByModelGetResponse6(BaseModel):
+    code: Code244
+    message: str
+
+
+class Code245(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsResponseTimeByModelGetResponse7(BaseModel):
+    code: Code245
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code246(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsResponseTimeByModelGetResponse8(BaseModel):
+    code: Code246
+    message: str
 
 
 class ApiV2AnalyticsResponseTimeByVendorGetParametersQuery(BaseModel):
@@ -6070,21 +6773,21 @@ class ApiV2AnalyticsResponseTimeByVendorGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code187(StrEnum):
+class Code247(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsResponseTimeByVendorGetResponse1(BaseModel):
-    code: Code187
+    code: Code247
     message: str
 
 
-class Code188(StrEnum):
+class Code248(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsResponseTimeByVendorGetResponse2(BaseModel):
-    code: Code188
+    code: Code248
     detail: str
     instance: Optional[str] = None
     status: float
@@ -6092,45 +6795,67 @@ class ApiV2AnalyticsResponseTimeByVendorGetResponse2(BaseModel):
     type: str
 
 
-class Code189(StrEnum):
+class Code249(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsResponseTimeByVendorGetResponse3(BaseModel):
-    code: Code189
+    code: Code249
     message: str
 
 
-class Code190(StrEnum):
+class Code250(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsResponseTimeByVendorGetResponse4(BaseModel):
-    code: Code190
+    code: Code250
     message: str
 
 
-class Code191(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code251(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsResponseTimeByVendorGetResponse5(BaseModel):
-    code: Code191
-    message: str
-
-
-class Code192(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsResponseTimeByVendorGetResponse6(BaseModel):
-    code: Code192
+    code: Code251
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code252(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsResponseTimeByVendorGetResponse6(BaseModel):
+    code: Code252
+    message: str
+
+
+class Code253(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsResponseTimeByVendorGetResponse7(BaseModel):
+    code: Code253
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code254(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsResponseTimeByVendorGetResponse8(BaseModel):
+    code: Code254
+    message: str
 
 
 class MetricType29(StrEnum):
@@ -6243,21 +6968,21 @@ class ApiV2AnalyticsRevenuePerCustomerGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code193(StrEnum):
+class Code255(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsRevenuePerCustomerGetResponse1(BaseModel):
-    code: Code193
+    code: Code255
     message: str
 
 
-class Code194(StrEnum):
+class Code256(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsRevenuePerCustomerGetResponse2(BaseModel):
-    code: Code194
+    code: Code256
     detail: str
     instance: Optional[str] = None
     status: float
@@ -6265,45 +6990,67 @@ class ApiV2AnalyticsRevenuePerCustomerGetResponse2(BaseModel):
     type: str
 
 
-class Code195(StrEnum):
+class Code257(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsRevenuePerCustomerGetResponse3(BaseModel):
-    code: Code195
+    code: Code257
     message: str
 
 
-class Code196(StrEnum):
+class Code258(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsRevenuePerCustomerGetResponse4(BaseModel):
-    code: Code196
+    code: Code258
     message: str
 
 
-class Code197(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code259(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsRevenuePerCustomerGetResponse5(BaseModel):
-    code: Code197
-    message: str
-
-
-class Code198(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsRevenuePerCustomerGetResponse6(BaseModel):
-    code: Code198
+    code: Code259
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code260(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsRevenuePerCustomerGetResponse6(BaseModel):
+    code: Code260
+    message: str
+
+
+class Code261(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsRevenuePerCustomerGetResponse7(BaseModel):
+    code: Code261
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code262(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsRevenuePerCustomerGetResponse8(BaseModel):
+    code: Code262
+    message: str
 
 
 class ApiV2AnalyticsRevenuePerProductGetParametersQuery(BaseModel):
@@ -6399,21 +7146,21 @@ class ApiV2AnalyticsRevenuePerProductGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code199(StrEnum):
+class Code263(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsRevenuePerProductGetResponse1(BaseModel):
-    code: Code199
+    code: Code263
     message: str
 
 
-class Code200(StrEnum):
+class Code264(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsRevenuePerProductGetResponse2(BaseModel):
-    code: Code200
+    code: Code264
     detail: str
     instance: Optional[str] = None
     status: float
@@ -6421,45 +7168,67 @@ class ApiV2AnalyticsRevenuePerProductGetResponse2(BaseModel):
     type: str
 
 
-class Code201(StrEnum):
+class Code265(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsRevenuePerProductGetResponse3(BaseModel):
-    code: Code201
+    code: Code265
     message: str
 
 
-class Code202(StrEnum):
+class Code266(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsRevenuePerProductGetResponse4(BaseModel):
-    code: Code202
+    code: Code266
     message: str
 
 
-class Code203(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code267(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsRevenuePerProductGetResponse5(BaseModel):
-    code: Code203
-    message: str
-
-
-class Code204(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsRevenuePerProductGetResponse6(BaseModel):
-    code: Code204
+    code: Code267
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code268(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsRevenuePerProductGetResponse6(BaseModel):
+    code: Code268
+    message: str
+
+
+class Code269(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsRevenuePerProductGetResponse7(BaseModel):
+    code: Code269
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code270(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsRevenuePerProductGetResponse8(BaseModel):
+    code: Code270
+    message: str
 
 
 class MetricType31(StrEnum):
@@ -6587,21 +7356,21 @@ class ApiV2AnalyticsTaskCompletionGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code205(StrEnum):
+class Code271(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTaskCompletionGetResponse1(BaseModel):
-    code: Code205
+    code: Code271
     message: str
 
 
-class Code206(StrEnum):
+class Code272(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTaskCompletionGetResponse2(BaseModel):
-    code: Code206
+    code: Code272
     detail: str
     instance: Optional[str] = None
     status: float
@@ -6609,45 +7378,67 @@ class ApiV2AnalyticsTaskCompletionGetResponse2(BaseModel):
     type: str
 
 
-class Code207(StrEnum):
+class Code273(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTaskCompletionGetResponse3(BaseModel):
-    code: Code207
+    code: Code273
     message: str
 
 
-class Code208(StrEnum):
+class Code274(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTaskCompletionGetResponse4(BaseModel):
-    code: Code208
+    code: Code274
     message: str
 
 
-class Code209(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code275(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTaskCompletionGetResponse5(BaseModel):
-    code: Code209
-    message: str
-
-
-class Code210(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTaskCompletionGetResponse6(BaseModel):
-    code: Code210
+    code: Code275
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code276(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTaskCompletionGetResponse6(BaseModel):
+    code: Code276
+    message: str
+
+
+class Code277(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTaskCompletionGetResponse7(BaseModel):
+    code: Code277
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code278(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTaskCompletionGetResponse8(BaseModel):
+    code: Code278
+    message: str
 
 
 class ApiV2AnalyticsTaskCompletionAggregatedGetParametersQuery(BaseModel):
@@ -6744,21 +7535,21 @@ class ApiV2AnalyticsTaskCompletionAggregatedGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code211(StrEnum):
+class Code279(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTaskCompletionAggregatedGetResponse1(BaseModel):
-    code: Code211
+    code: Code279
     message: str
 
 
-class Code212(StrEnum):
+class Code280(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTaskCompletionAggregatedGetResponse2(BaseModel):
-    code: Code212
+    code: Code280
     detail: str
     instance: Optional[str] = None
     status: float
@@ -6766,45 +7557,67 @@ class ApiV2AnalyticsTaskCompletionAggregatedGetResponse2(BaseModel):
     type: str
 
 
-class Code213(StrEnum):
+class Code281(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTaskCompletionAggregatedGetResponse3(BaseModel):
-    code: Code213
+    code: Code281
     message: str
 
 
-class Code214(StrEnum):
+class Code282(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTaskCompletionAggregatedGetResponse4(BaseModel):
-    code: Code214
+    code: Code282
     message: str
 
 
-class Code215(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code283(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTaskCompletionAggregatedGetResponse5(BaseModel):
-    code: Code215
-    message: str
-
-
-class Code216(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTaskCompletionAggregatedGetResponse6(BaseModel):
-    code: Code216
+    code: Code283
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code284(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTaskCompletionAggregatedGetResponse6(BaseModel):
+    code: Code284
+    message: str
+
+
+class Code285(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTaskCompletionAggregatedGetResponse7(BaseModel):
+    code: Code285
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code286(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTaskCompletionAggregatedGetResponse8(BaseModel):
+    code: Code286
+    message: str
 
 
 class MetricType33(StrEnum):
@@ -6918,21 +7731,21 @@ class ApiV2AnalyticsTaskPerformanceByAgentGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code217(StrEnum):
+class Code287(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTaskPerformanceByAgentGetResponse1(BaseModel):
-    code: Code217
+    code: Code287
     message: str
 
 
-class Code218(StrEnum):
+class Code288(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTaskPerformanceByAgentGetResponse2(BaseModel):
-    code: Code218
+    code: Code288
     detail: str
     instance: Optional[str] = None
     status: float
@@ -6940,45 +7753,67 @@ class ApiV2AnalyticsTaskPerformanceByAgentGetResponse2(BaseModel):
     type: str
 
 
-class Code219(StrEnum):
+class Code289(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTaskPerformanceByAgentGetResponse3(BaseModel):
-    code: Code219
+    code: Code289
     message: str
 
 
-class Code220(StrEnum):
+class Code290(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTaskPerformanceByAgentGetResponse4(BaseModel):
-    code: Code220
+    code: Code290
     message: str
 
 
-class Code221(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code291(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTaskPerformanceByAgentGetResponse5(BaseModel):
-    code: Code221
-    message: str
-
-
-class Code222(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTaskPerformanceByAgentGetResponse6(BaseModel):
-    code: Code222
+    code: Code291
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code292(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTaskPerformanceByAgentGetResponse6(BaseModel):
+    code: Code292
+    message: str
+
+
+class Code293(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTaskPerformanceByAgentGetResponse7(BaseModel):
+    code: Code293
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code294(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTaskPerformanceByAgentGetResponse8(BaseModel):
+    code: Code294
+    message: str
 
 
 class MetricType34(StrEnum):
@@ -7090,21 +7925,21 @@ class ApiV2AnalyticsTasksCompletedByAgentGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code223(StrEnum):
+class Code295(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTasksCompletedByAgentGetResponse1(BaseModel):
-    code: Code223
+    code: Code295
     message: str
 
 
-class Code224(StrEnum):
+class Code296(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTasksCompletedByAgentGetResponse2(BaseModel):
-    code: Code224
+    code: Code296
     detail: str
     instance: Optional[str] = None
     status: float
@@ -7112,45 +7947,67 @@ class ApiV2AnalyticsTasksCompletedByAgentGetResponse2(BaseModel):
     type: str
 
 
-class Code225(StrEnum):
+class Code297(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTasksCompletedByAgentGetResponse3(BaseModel):
-    code: Code225
+    code: Code297
     message: str
 
 
-class Code226(StrEnum):
+class Code298(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTasksCompletedByAgentGetResponse4(BaseModel):
-    code: Code226
+    code: Code298
     message: str
 
 
-class Code227(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code299(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTasksCompletedByAgentGetResponse5(BaseModel):
-    code: Code227
-    message: str
-
-
-class Code228(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTasksCompletedByAgentGetResponse6(BaseModel):
-    code: Code228
+    code: Code299
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code300(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTasksCompletedByAgentGetResponse6(BaseModel):
+    code: Code300
+    message: str
+
+
+class Code301(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTasksCompletedByAgentGetResponse7(BaseModel):
+    code: Code301
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code302(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTasksCompletedByAgentGetResponse8(BaseModel):
+    code: Code302
+    message: str
 
 
 class ApiV2AnalyticsTokenBreakdownByTypeGetParametersQuery(BaseModel):
@@ -7258,21 +8115,21 @@ class ApiV2AnalyticsTokenBreakdownByTypeGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code229(StrEnum):
+class Code303(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTokenBreakdownByTypeGetResponse1(BaseModel):
-    code: Code229
+    code: Code303
     message: str
 
 
-class Code230(StrEnum):
+class Code304(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTokenBreakdownByTypeGetResponse2(BaseModel):
-    code: Code230
+    code: Code304
     detail: str
     instance: Optional[str] = None
     status: float
@@ -7280,45 +8137,67 @@ class ApiV2AnalyticsTokenBreakdownByTypeGetResponse2(BaseModel):
     type: str
 
 
-class Code231(StrEnum):
+class Code305(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTokenBreakdownByTypeGetResponse3(BaseModel):
-    code: Code231
+    code: Code305
     message: str
 
 
-class Code232(StrEnum):
+class Code306(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTokenBreakdownByTypeGetResponse4(BaseModel):
-    code: Code232
+    code: Code306
     message: str
 
 
-class Code233(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code307(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTokenBreakdownByTypeGetResponse5(BaseModel):
-    code: Code233
-    message: str
-
-
-class Code234(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTokenBreakdownByTypeGetResponse6(BaseModel):
-    code: Code234
+    code: Code307
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code308(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTokenBreakdownByTypeGetResponse6(BaseModel):
+    code: Code308
+    message: str
+
+
+class Code309(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTokenBreakdownByTypeGetResponse7(BaseModel):
+    code: Code309
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code310(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTokenBreakdownByTypeGetResponse8(BaseModel):
+    code: Code310
+    message: str
 
 
 class ApiV2AnalyticsTokenVsToolCostGetParametersQuery(BaseModel):
@@ -7426,21 +8305,21 @@ class ApiV2AnalyticsTokenVsToolCostGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code235(StrEnum):
+class Code311(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTokenVsToolCostGetResponse1(BaseModel):
-    code: Code235
+    code: Code311
     message: str
 
 
-class Code236(StrEnum):
+class Code312(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTokenVsToolCostGetResponse2(BaseModel):
-    code: Code236
+    code: Code312
     detail: str
     instance: Optional[str] = None
     status: float
@@ -7448,45 +8327,67 @@ class ApiV2AnalyticsTokenVsToolCostGetResponse2(BaseModel):
     type: str
 
 
-class Code237(StrEnum):
+class Code313(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTokenVsToolCostGetResponse3(BaseModel):
-    code: Code237
+    code: Code313
     message: str
 
 
-class Code238(StrEnum):
+class Code314(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTokenVsToolCostGetResponse4(BaseModel):
-    code: Code238
+    code: Code314
     message: str
 
 
-class Code239(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code315(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTokenVsToolCostGetResponse5(BaseModel):
-    code: Code239
-    message: str
-
-
-class Code240(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTokenVsToolCostGetResponse6(BaseModel):
-    code: Code240
+    code: Code315
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code316(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTokenVsToolCostGetResponse6(BaseModel):
+    code: Code316
+    message: str
+
+
+class Code317(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTokenVsToolCostGetResponse7(BaseModel):
+    code: Code317
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code318(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTokenVsToolCostGetResponse8(BaseModel):
+    code: Code318
+    message: str
 
 
 class TokenType(StrEnum):
@@ -7608,21 +8509,21 @@ class ApiV2AnalyticsTokensPerMinuteGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code241(StrEnum):
+class Code319(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTokensPerMinuteGetResponse1(BaseModel):
-    code: Code241
+    code: Code319
     message: str
 
 
-class Code242(StrEnum):
+class Code320(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTokensPerMinuteGetResponse2(BaseModel):
-    code: Code242
+    code: Code320
     detail: str
     instance: Optional[str] = None
     status: float
@@ -7630,45 +8531,67 @@ class ApiV2AnalyticsTokensPerMinuteGetResponse2(BaseModel):
     type: str
 
 
-class Code243(StrEnum):
+class Code321(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTokensPerMinuteGetResponse3(BaseModel):
-    code: Code243
+    code: Code321
     message: str
 
 
-class Code244(StrEnum):
+class Code322(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTokensPerMinuteGetResponse4(BaseModel):
-    code: Code244
+    code: Code322
     message: str
 
 
-class Code245(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code323(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTokensPerMinuteGetResponse5(BaseModel):
-    code: Code245
-    message: str
-
-
-class Code246(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTokensPerMinuteGetResponse6(BaseModel):
-    code: Code246
+    code: Code323
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code324(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTokensPerMinuteGetResponse6(BaseModel):
+    code: Code324
+    message: str
+
+
+class Code325(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTokensPerMinuteGetResponse7(BaseModel):
+    code: Code325
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code326(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTokensPerMinuteGetResponse8(BaseModel):
+    code: Code326
+    message: str
 
 
 class ApiV2AnalyticsToolCostAndCallVolumeGetParametersQuery(BaseModel):
@@ -7767,21 +8690,21 @@ class ApiV2AnalyticsToolCostAndCallVolumeGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code247(StrEnum):
+class Code327(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsToolCostAndCallVolumeGetResponse1(BaseModel):
-    code: Code247
+    code: Code327
     message: str
 
 
-class Code248(StrEnum):
+class Code328(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsToolCostAndCallVolumeGetResponse2(BaseModel):
-    code: Code248
+    code: Code328
     detail: str
     instance: Optional[str] = None
     status: float
@@ -7789,45 +8712,67 @@ class ApiV2AnalyticsToolCostAndCallVolumeGetResponse2(BaseModel):
     type: str
 
 
-class Code249(StrEnum):
+class Code329(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsToolCostAndCallVolumeGetResponse3(BaseModel):
-    code: Code249
+    code: Code329
     message: str
 
 
-class Code250(StrEnum):
+class Code330(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsToolCostAndCallVolumeGetResponse4(BaseModel):
-    code: Code250
+    code: Code330
     message: str
 
 
-class Code251(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code331(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsToolCostAndCallVolumeGetResponse5(BaseModel):
-    code: Code251
-    message: str
-
-
-class Code252(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsToolCostAndCallVolumeGetResponse6(BaseModel):
-    code: Code252
+    code: Code331
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code332(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsToolCostAndCallVolumeGetResponse6(BaseModel):
+    code: Code332
+    message: str
+
+
+class Code333(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsToolCostAndCallVolumeGetResponse7(BaseModel):
+    code: Code333
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code334(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsToolCostAndCallVolumeGetResponse8(BaseModel):
+    code: Code334
+    message: str
 
 
 class ApiV2AnalyticsToolLatencyGetParametersQuery(BaseModel):
@@ -7922,21 +8867,21 @@ class ApiV2AnalyticsToolLatencyGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code253(StrEnum):
+class Code335(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsToolLatencyGetResponse1(BaseModel):
-    code: Code253
+    code: Code335
     message: str
 
 
-class Code254(StrEnum):
+class Code336(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsToolLatencyGetResponse2(BaseModel):
-    code: Code254
+    code: Code336
     detail: str
     instance: Optional[str] = None
     status: float
@@ -7944,45 +8889,67 @@ class ApiV2AnalyticsToolLatencyGetResponse2(BaseModel):
     type: str
 
 
-class Code255(StrEnum):
+class Code337(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsToolLatencyGetResponse3(BaseModel):
-    code: Code255
+    code: Code337
     message: str
 
 
-class Code256(StrEnum):
+class Code338(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsToolLatencyGetResponse4(BaseModel):
-    code: Code256
+    code: Code338
     message: str
 
 
-class Code257(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code339(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsToolLatencyGetResponse5(BaseModel):
-    code: Code257
-    message: str
-
-
-class Code258(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsToolLatencyGetResponse6(BaseModel):
-    code: Code258
+    code: Code339
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code340(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsToolLatencyGetResponse6(BaseModel):
+    code: Code340
+    message: str
+
+
+class Code341(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsToolLatencyGetResponse7(BaseModel):
+    code: Code341
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code342(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsToolLatencyGetResponse8(BaseModel):
+    code: Code342
+    message: str
 
 
 class ApiV2AnalyticsToolSuccessRateGetParametersQuery(BaseModel):
@@ -8077,21 +9044,21 @@ class ApiV2AnalyticsToolSuccessRateGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code259(StrEnum):
+class Code343(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsToolSuccessRateGetResponse1(BaseModel):
-    code: Code259
+    code: Code343
     message: str
 
 
-class Code260(StrEnum):
+class Code344(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsToolSuccessRateGetResponse2(BaseModel):
-    code: Code260
+    code: Code344
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8099,45 +9066,67 @@ class ApiV2AnalyticsToolSuccessRateGetResponse2(BaseModel):
     type: str
 
 
-class Code261(StrEnum):
+class Code345(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsToolSuccessRateGetResponse3(BaseModel):
-    code: Code261
+    code: Code345
     message: str
 
 
-class Code262(StrEnum):
+class Code346(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsToolSuccessRateGetResponse4(BaseModel):
-    code: Code262
+    code: Code346
     message: str
 
 
-class Code263(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code347(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsToolSuccessRateGetResponse5(BaseModel):
-    code: Code263
-    message: str
-
-
-class Code264(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsToolSuccessRateGetResponse6(BaseModel):
-    code: Code264
+    code: Code347
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code348(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsToolSuccessRateGetResponse6(BaseModel):
+    code: Code348
+    message: str
+
+
+class Code349(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsToolSuccessRateGetResponse7(BaseModel):
+    code: Code349
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code350(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsToolSuccessRateGetResponse8(BaseModel):
+    code: Code350
+    message: str
 
 
 class GroupBy(StrEnum):
@@ -8269,21 +9258,21 @@ class ApiV2AnalyticsTopMoversGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code265(StrEnum):
+class Code351(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTopMoversGetResponse1(BaseModel):
-    code: Code265
+    code: Code351
     message: str
 
 
-class Code266(StrEnum):
+class Code352(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTopMoversGetResponse2(BaseModel):
-    code: Code266
+    code: Code352
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8291,45 +9280,67 @@ class ApiV2AnalyticsTopMoversGetResponse2(BaseModel):
     type: str
 
 
-class Code267(StrEnum):
+class Code353(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTopMoversGetResponse3(BaseModel):
-    code: Code267
+    code: Code353
     message: str
 
 
-class Code268(StrEnum):
+class Code354(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTopMoversGetResponse4(BaseModel):
-    code: Code268
+    code: Code354
     message: str
 
 
-class Code269(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code355(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTopMoversGetResponse5(BaseModel):
-    code: Code269
-    message: str
-
-
-class Code270(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTopMoversGetResponse6(BaseModel):
-    code: Code270
+    code: Code355
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code356(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTopMoversGetResponse6(BaseModel):
+    code: Code356
+    message: str
+
+
+class Code357(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTopMoversGetResponse7(BaseModel):
+    code: Code357
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code358(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTopMoversGetResponse8(BaseModel):
+    code: Code358
+    message: str
 
 
 class ApiV2AnalyticsTopToolsByCallCountGetParametersQuery(BaseModel):
@@ -8422,21 +9433,21 @@ class ApiV2AnalyticsTopToolsByCallCountGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code271(StrEnum):
+class Code359(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTopToolsByCallCountGetResponse1(BaseModel):
-    code: Code271
+    code: Code359
     message: str
 
 
-class Code272(StrEnum):
+class Code360(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTopToolsByCallCountGetResponse2(BaseModel):
-    code: Code272
+    code: Code360
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8444,45 +9455,67 @@ class ApiV2AnalyticsTopToolsByCallCountGetResponse2(BaseModel):
     type: str
 
 
-class Code273(StrEnum):
+class Code361(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTopToolsByCallCountGetResponse3(BaseModel):
-    code: Code273
+    code: Code361
     message: str
 
 
-class Code274(StrEnum):
+class Code362(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTopToolsByCallCountGetResponse4(BaseModel):
-    code: Code274
+    code: Code362
     message: str
 
 
-class Code275(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code363(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTopToolsByCallCountGetResponse5(BaseModel):
-    code: Code275
-    message: str
-
-
-class Code276(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTopToolsByCallCountGetResponse6(BaseModel):
-    code: Code276
+    code: Code363
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code364(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTopToolsByCallCountGetResponse6(BaseModel):
+    code: Code364
+    message: str
+
+
+class Code365(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTopToolsByCallCountGetResponse7(BaseModel):
+    code: Code365
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code366(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTopToolsByCallCountGetResponse8(BaseModel):
+    code: Code366
+    message: str
 
 
 class ApiV2AnalyticsTraceCostDistributionGetParametersQuery(BaseModel):
@@ -8591,21 +9624,21 @@ class ApiV2AnalyticsTraceCostDistributionGetResponse(BaseModel):
     )
 
 
-class Code277(StrEnum):
+class Code367(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTraceCostDistributionGetResponse1(BaseModel):
-    code: Code277
+    code: Code367
     message: str
 
 
-class Code278(StrEnum):
+class Code368(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTraceCostDistributionGetResponse2(BaseModel):
-    code: Code278
+    code: Code368
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8613,45 +9646,67 @@ class ApiV2AnalyticsTraceCostDistributionGetResponse2(BaseModel):
     type: str
 
 
-class Code279(StrEnum):
+class Code369(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTraceCostDistributionGetResponse3(BaseModel):
-    code: Code279
+    code: Code369
     message: str
 
 
-class Code280(StrEnum):
+class Code370(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTraceCostDistributionGetResponse4(BaseModel):
-    code: Code280
+    code: Code370
     message: str
 
 
-class Code281(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code371(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTraceCostDistributionGetResponse5(BaseModel):
-    code: Code281
-    message: str
-
-
-class Code282(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTraceCostDistributionGetResponse6(BaseModel):
-    code: Code282
+    code: Code371
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code372(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTraceCostDistributionGetResponse6(BaseModel):
+    code: Code372
+    message: str
+
+
+class Code373(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTraceCostDistributionGetResponse7(BaseModel):
+    code: Code373
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code374(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTraceCostDistributionGetResponse8(BaseModel):
+    code: Code374
+    message: str
 
 
 class ApiV2AnalyticsTransactionCountByTeamGetParametersQuery(BaseModel):
@@ -8761,21 +9816,21 @@ class ApiV2AnalyticsTransactionCountByTeamGetResponse(BaseModel):
     updated: Optional[AwareDatetime] = Field(..., description='Always null.')
 
 
-class Code283(StrEnum):
+class Code375(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2AnalyticsTransactionCountByTeamGetResponse1(BaseModel):
-    code: Code283
+    code: Code375
     message: str
 
 
-class Code284(StrEnum):
+class Code376(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2AnalyticsTransactionCountByTeamGetResponse2(BaseModel):
-    code: Code284
+    code: Code376
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8783,45 +9838,67 @@ class ApiV2AnalyticsTransactionCountByTeamGetResponse2(BaseModel):
     type: str
 
 
-class Code285(StrEnum):
+class Code377(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2AnalyticsTransactionCountByTeamGetResponse3(BaseModel):
-    code: Code285
+    code: Code377
     message: str
 
 
-class Code286(StrEnum):
+class Code378(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2AnalyticsTransactionCountByTeamGetResponse4(BaseModel):
-    code: Code286
+    code: Code378
     message: str
 
 
-class Code287(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code379(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2AnalyticsTransactionCountByTeamGetResponse5(BaseModel):
-    code: Code287
-    message: str
-
-
-class Code288(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2AnalyticsTransactionCountByTeamGetResponse6(BaseModel):
-    code: Code288
+    code: Code379
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code380(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2AnalyticsTransactionCountByTeamGetResponse6(BaseModel):
+    code: Code380
+    message: str
+
+
+class Code381(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2AnalyticsTransactionCountByTeamGetResponse7(BaseModel):
+    code: Code381
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code382(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2AnalyticsTransactionCountByTeamGetResponse8(BaseModel):
+    code: Code382
+    message: str
 
 
 class ApiV2InsightsFeedbackPostParametersQuery(BaseModel):
@@ -8917,22 +9994,22 @@ class ApiV2InsightsFeedbackPostResponse(BaseModel):
     runId: str = Field(..., description='The run the recommendation belongs to.')
 
 
-class Code289(StrEnum):
+class Code383(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2InsightsFeedbackPostResponse1(BaseModel):
-    code: Code289
+    code: Code383
     message: str
 
 
-class Code290(StrEnum):
+class Code384(StrEnum):
     INVALID_IDEMPOTENCY_KEY = 'INVALID_IDEMPOTENCY_KEY'
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2InsightsFeedbackPostResponse2(BaseModel):
-    code: Code290
+    code: Code384
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8940,31 +10017,31 @@ class ApiV2InsightsFeedbackPostResponse2(BaseModel):
     type: str
 
 
-class Code291(StrEnum):
+class Code385(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2InsightsFeedbackPostResponse3(BaseModel):
-    code: Code291
+    code: Code385
     message: str
 
 
-class Code292(StrEnum):
+class Code386(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2InsightsFeedbackPostResponse4(BaseModel):
-    code: Code292
+    code: Code386
     message: str
 
 
-class Code293(StrEnum):
+class Code387(StrEnum):
     NOT_FOUND = 'NOT_FOUND'
 
 
 class ApiV2InsightsFeedbackPostResponse5(BaseModel):
-    code: Code293
+    code: Code387
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8972,13 +10049,13 @@ class ApiV2InsightsFeedbackPostResponse5(BaseModel):
     type: str
 
 
-class Code294(StrEnum):
+class Code388(StrEnum):
     IDEMPOTENCY_KEY_CONFLICT = 'IDEMPOTENCY_KEY_CONFLICT'
     IDEMPOTENCY_REQUEST_IN_PROGRESS = 'IDEMPOTENCY_REQUEST_IN_PROGRESS'
 
 
 class ApiV2InsightsFeedbackPostResponse6(BaseModel):
-    code: Code294
+    code: Code388
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8986,12 +10063,12 @@ class ApiV2InsightsFeedbackPostResponse6(BaseModel):
     type: str
 
 
-class Code295(StrEnum):
+class Code389(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2InsightsFeedbackPostResponse7(BaseModel):
-    code: Code295
+    code: Code389
     detail: str
     instance: Optional[str] = None
     status: float
@@ -8999,21 +10076,21 @@ class ApiV2InsightsFeedbackPostResponse7(BaseModel):
     type: str
 
 
-class Code296(StrEnum):
+class Code390(StrEnum):
     INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
 
 
 class ApiV2InsightsFeedbackPostResponse8(BaseModel):
-    code: Code296
+    code: Code390
     message: str
 
 
-class Code297(StrEnum):
+class Code391(StrEnum):
     INTERNAL_ERROR = 'INTERNAL_ERROR'
 
 
 class ApiV2InsightsFeedbackPostResponse9(BaseModel):
-    code: Code297
+    code: Code391
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9021,12 +10098,21 @@ class ApiV2InsightsFeedbackPostResponse9(BaseModel):
     type: str
 
 
-class Code298(StrEnum):
-    IDEMPOTENCY_BACKEND_UNAVAILABLE = 'IDEMPOTENCY_BACKEND_UNAVAILABLE'
+class Code392(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
 
 
 class ApiV2InsightsFeedbackPostResponse10(BaseModel):
-    code: Code298
+    code: Code392
+    message: str
+
+
+class Code393(StrEnum):
+    IDEMPOTENCY_BACKEND_UNAVAILABLE = 'IDEMPOTENCY_BACKEND_UNAVAILABLE'
+
+
+class ApiV2InsightsFeedbackPostResponse11(BaseModel):
+    code: Code393
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9047,7 +10133,8 @@ class ApiV2InsightsInvestigatorsGetResponseItem(BaseModel):
         description='The kind of finding the investigator reports, such as `retry_waste` or `outdated_model`.',
     )
     displayName: str = Field(
-        ..., description='Human-readable name of the investigator.'
+        ...,
+        description='Human-readable name of the investigator. The wording can differ from the name shown on the Insights page, so match a check by its `id`, which is the stable identifier.',
     )
     id: str = Field(
         ...,
@@ -9062,21 +10149,21 @@ class ApiV2InsightsInvestigatorsGetResponse(
     root: list[ApiV2InsightsInvestigatorsGetResponseItem]
 
 
-class Code299(StrEnum):
+class Code394(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2InsightsInvestigatorsGetResponse1(BaseModel):
-    code: Code299
+    code: Code394
     message: str
 
 
-class Code300(StrEnum):
+class Code395(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2InsightsInvestigatorsGetResponse2(BaseModel):
-    code: Code300
+    code: Code395
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9084,31 +10171,31 @@ class ApiV2InsightsInvestigatorsGetResponse2(BaseModel):
     type: str
 
 
-class Code301(StrEnum):
+class Code396(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2InsightsInvestigatorsGetResponse3(BaseModel):
-    code: Code301
+    code: Code396
     message: str
 
 
-class Code302(StrEnum):
+class Code397(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2InsightsInvestigatorsGetResponse4(BaseModel):
-    code: Code302
+    code: Code397
     message: str
 
 
-class Code303(StrEnum):
+class Code398(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2InsightsInvestigatorsGetResponse5(BaseModel):
-    code: Code303
+    code: Code398
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9116,26 +10203,35 @@ class ApiV2InsightsInvestigatorsGetResponse5(BaseModel):
     type: str
 
 
-class Code304(StrEnum):
+class Code399(StrEnum):
     INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
 
 
 class ApiV2InsightsInvestigatorsGetResponse6(BaseModel):
-    code: Code304
+    code: Code399
     message: str
 
 
-class Code305(StrEnum):
+class Code400(StrEnum):
     INTERNAL_ERROR = 'INTERNAL_ERROR'
 
 
 class ApiV2InsightsInvestigatorsGetResponse7(BaseModel):
-    code: Code305
+    code: Code400
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code401(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2InsightsInvestigatorsGetResponse8(BaseModel):
+    code: Code401
+    message: str
 
 
 class Status4(StrEnum):
@@ -9231,21 +10327,21 @@ class ApiV2InsightsRunsGetResponse(BaseModel):
     )
 
 
-class Code306(StrEnum):
+class Code402(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2InsightsRunsGetResponse1(BaseModel):
-    code: Code306
+    code: Code402
     message: str
 
 
-class Code307(StrEnum):
+class Code403(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2InsightsRunsGetResponse2(BaseModel):
-    code: Code307
+    code: Code403
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9253,31 +10349,31 @@ class ApiV2InsightsRunsGetResponse2(BaseModel):
     type: str
 
 
-class Code308(StrEnum):
+class Code404(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2InsightsRunsGetResponse3(BaseModel):
-    code: Code308
+    code: Code404
     message: str
 
 
-class Code309(StrEnum):
+class Code405(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2InsightsRunsGetResponse4(BaseModel):
-    code: Code309
+    code: Code405
     message: str
 
 
-class Code310(StrEnum):
+class Code406(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2InsightsRunsGetResponse5(BaseModel):
-    code: Code310
+    code: Code406
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9285,26 +10381,35 @@ class ApiV2InsightsRunsGetResponse5(BaseModel):
     type: str
 
 
-class Code311(StrEnum):
+class Code407(StrEnum):
     INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
 
 
 class ApiV2InsightsRunsGetResponse6(BaseModel):
-    code: Code311
+    code: Code407
     message: str
 
 
-class Code312(StrEnum):
+class Code408(StrEnum):
     INTERNAL_ERROR = 'INTERNAL_ERROR'
 
 
 class ApiV2InsightsRunsGetResponse7(BaseModel):
-    code: Code312
+    code: Code408
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code409(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2InsightsRunsGetResponse8(BaseModel):
+    code: Code409
+    message: str
 
 
 class ApiV2InsightsRunsPostParametersQuery(BaseModel):
@@ -9335,12 +10440,12 @@ class ApiV2InsightsRunsPostRequest(BaseModel):
         description='Analyze only this environment. Defaults to an empty string, which means all environments.',
     )
     filterIncludeCodingAssistants: Optional[bool] = Field(
-        True,
-        description='Whether to include coding-assistant usage in the analysis. Defaults to true.',
+        False,
+        description="Accepted for compatibility and ignored. Insights covers app and agent spend; coding-assistant savings are on Priorities and each assistant's page.",
     )
     filterIncludeCodingAssistantsForCostDetectors: Optional[bool] = Field(
         False,
-        description="Accepted for compatibility and ignored. Which coding-assistant spend the cost checks include follows the team's coding-assistant pricing policy.",
+        description='Accepted for compatibility and ignored. Insights leaves coding-assistant spend out, except assistant calls billed per call through a cloud provider.',
     )
     filterIncludeDescendants: Optional[bool] = Field(
         True,
@@ -9384,23 +10489,23 @@ class ApiV2InsightsRunsPostResponse(BaseModel):
     )
 
 
-class Code313(StrEnum):
+class Code410(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2InsightsRunsPostResponse1(BaseModel):
-    code: Code313
+    code: Code410
     message: str
 
 
-class Code314(StrEnum):
+class Code411(StrEnum):
     INVALID_IDEMPOTENCY_KEY = 'INVALID_IDEMPOTENCY_KEY'
     INVALID_INPUT = 'INVALID_INPUT'
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2InsightsRunsPostResponse2(BaseModel):
-    code: Code314
+    code: Code411
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9408,33 +10513,33 @@ class ApiV2InsightsRunsPostResponse2(BaseModel):
     type: str
 
 
-class Code315(StrEnum):
+class Code412(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2InsightsRunsPostResponse3(BaseModel):
-    code: Code315
+    code: Code412
     message: str
 
 
-class Code316(StrEnum):
+class Code413(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2InsightsRunsPostResponse4(BaseModel):
-    code: Code316
+    code: Code413
     message: str
 
 
-class Code317(StrEnum):
+class Code414(StrEnum):
     IDEMPOTENCY_KEY_CONFLICT = 'IDEMPOTENCY_KEY_CONFLICT'
     IDEMPOTENCY_REQUEST_IN_PROGRESS = 'IDEMPOTENCY_REQUEST_IN_PROGRESS'
     RUN_IN_PROGRESS = 'RUN_IN_PROGRESS'
 
 
 class ApiV2InsightsRunsPostResponse5(BaseModel):
-    code: Code317
+    code: Code414
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9442,12 +10547,12 @@ class ApiV2InsightsRunsPostResponse5(BaseModel):
     type: str
 
 
-class Code318(StrEnum):
+class Code415(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2InsightsRunsPostResponse6(BaseModel):
-    code: Code318
+    code: Code415
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9455,23 +10560,23 @@ class ApiV2InsightsRunsPostResponse6(BaseModel):
     type: str
 
 
-class Code319(StrEnum):
+class Code416(StrEnum):
     INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
 
 
 class ApiV2InsightsRunsPostResponse7(BaseModel):
-    code: Code319
+    code: Code416
     message: str
 
 
-class Code320(StrEnum):
+class Code417(StrEnum):
     ANALYSIS_UNAVAILABLE = 'ANALYSIS_UNAVAILABLE'
     INTERNAL_ERROR = 'INTERNAL_ERROR'
     MISSING_CONFIG = 'MISSING_CONFIG'
 
 
 class ApiV2InsightsRunsPostResponse8(BaseModel):
-    code: Code320
+    code: Code417
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9479,12 +10584,21 @@ class ApiV2InsightsRunsPostResponse8(BaseModel):
     type: str
 
 
-class Code321(StrEnum):
-    IDEMPOTENCY_BACKEND_UNAVAILABLE = 'IDEMPOTENCY_BACKEND_UNAVAILABLE'
+class Code418(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
 
 
 class ApiV2InsightsRunsPostResponse9(BaseModel):
-    code: Code321
+    code: Code418
+    message: str
+
+
+class Code419(StrEnum):
+    IDEMPOTENCY_BACKEND_UNAVAILABLE = 'IDEMPOTENCY_BACKEND_UNAVAILABLE'
+
+
+class ApiV2InsightsRunsPostResponse10(BaseModel):
+    code: Code419
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9553,6 +10667,31 @@ class FeedbackItem(BaseModel):
         ..., description='The recommendation the feedback is about.'
     )
     runId: str = Field(..., description='The run the recommendation belongs to.')
+
+
+class Status6(StrEnum):
+    """
+    How the investigator ended. `completed`: it finished. `timeout`: it ran out of time, either the time the run allows each investigator or a time limit on one of its queries, and the run went on without its results. `failed`: it stopped on an error. `skipped`: it did not run because the run was limited to a department and the investigator cannot be limited that way.
+    """
+
+    completed = 'completed'
+    failed = 'failed'
+    timeout = 'timeout'
+    skipped = 'skipped'
+
+
+class InvestigatorOutcome(BaseModel):
+    durationMs: float = Field(
+        ...,
+        description='Milliseconds from the start of the investigator until the run recorded how it ended.',
+    )
+    investigatorId: str = Field(
+        ..., description='ID of the investigator, as listed in `failedInvestigators`.'
+    )
+    status: Status6 = Field(
+        ...,
+        description='How the investigator ended. `completed`: it finished. `timeout`: it ran out of time, either the time the run allows each investigator or a time limit on one of its queries, and the run went on without its results. `failed`: it stopped on an error. `skipped`: it did not run because the run was limited to a department and the investigator cannot be limited that way.',
+    )
 
 
 class Category2(StrEnum):
@@ -9737,7 +10876,7 @@ class RecommendationsSummaryItem(BaseModel):
     title: str = Field(..., description='Short title of the recommendation.')
 
 
-class Status6(StrEnum):
+class Status7(StrEnum):
     """
     Run status. `running`: analysis is in progress. `completed`: every investigator finished. `partial`: the run finished but some investigators failed (see `failedInvestigators`). `failed`: the run did not produce results. `cancelled`: the run was stopped before it finished.
     """
@@ -9798,7 +10937,7 @@ class ApiV2InsightsRunsRunIdGetResponse(BaseModel):
     )
     filterIncludeCodingAssistantsForCostDetectors: float = Field(
         ...,
-        description='A 1 or 0 flag, not an amount in USD. Recorded for compatibility: the cost checks follow your coding-assistant pricing policy regardless of its value.',
+        description='A 1 or 0 flag, not an amount in USD. Recorded for compatibility and ignored. Runs from release 2.30.0 on leave coding-assistant spend out, except assistant calls billed per call through a cloud provider; older runs followed your coding-assistant pricing policy.',
     )
     filterIncludeDescendants: Optional[float] = Field(
         1,
@@ -9827,6 +10966,11 @@ class ApiV2InsightsRunsRunIdGetResponse(BaseModel):
         description='True if the findings were capped before the recommendations were written. See `findingsConsideredCount`.',
     )
     id: str = Field(..., description='Unique identifier of the run.')
+    investigatorOutcomes: Optional[list[InvestigatorOutcome]] = Field(
+        [],
+        description='How each investigator that took part in the run ended, and how long it ran. Empty for runs recorded before this field existed, for runs that ran no investigator, and for runs that stopped on an error after the investigators ran.',
+        validate_default=True,
+    )
     meteredOnlyInvestigatorIds: list[str] = Field(
         ...,
         description='IDs of investigators that looked only at metered API usage, even when coding assistants were included.',
@@ -9855,7 +10999,7 @@ class ApiV2InsightsRunsRunIdGetResponse(BaseModel):
     recommendationsSummary: Optional[list[RecommendationsSummaryItem]] = Field(
         None, description='Slim mode only: a short list of the recommendations, ranked.'
     )
-    status: Status6 = Field(
+    status: Status7 = Field(
         ...,
         description='Run status. `running`: analysis is in progress. `completed`: every investigator finished. `partial`: the run finished but some investigators failed (see `failedInvestigators`). `failed`: the run did not produce results. `cancelled`: the run was stopped before it finished.',
     )
@@ -9881,21 +11025,21 @@ class ApiV2InsightsRunsRunIdGetResponse(BaseModel):
     )
 
 
-class Code322(StrEnum):
+class Code420(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2InsightsRunsRunIdGetResponse1(BaseModel):
-    code: Code322
+    code: Code420
     message: str
 
 
-class Code323(StrEnum):
+class Code421(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2InsightsRunsRunIdGetResponse2(BaseModel):
-    code: Code323
+    code: Code421
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9903,31 +11047,31 @@ class ApiV2InsightsRunsRunIdGetResponse2(BaseModel):
     type: str
 
 
-class Code324(StrEnum):
+class Code422(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2InsightsRunsRunIdGetResponse3(BaseModel):
-    code: Code324
+    code: Code422
     message: str
 
 
-class Code325(StrEnum):
+class Code423(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2InsightsRunsRunIdGetResponse4(BaseModel):
-    code: Code325
+    code: Code423
     message: str
 
 
-class Code326(StrEnum):
+class Code424(StrEnum):
     NOT_FOUND = 'NOT_FOUND'
 
 
 class ApiV2InsightsRunsRunIdGetResponse5(BaseModel):
-    code: Code326
+    code: Code424
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9935,12 +11079,12 @@ class ApiV2InsightsRunsRunIdGetResponse5(BaseModel):
     type: str
 
 
-class Code327(StrEnum):
+class Code425(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2InsightsRunsRunIdGetResponse6(BaseModel):
-    code: Code327
+    code: Code425
     detail: str
     instance: Optional[str] = None
     status: float
@@ -9948,26 +11092,35 @@ class ApiV2InsightsRunsRunIdGetResponse6(BaseModel):
     type: str
 
 
-class Code328(StrEnum):
+class Code426(StrEnum):
     INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
 
 
 class ApiV2InsightsRunsRunIdGetResponse7(BaseModel):
-    code: Code328
+    code: Code426
     message: str
 
 
-class Code329(StrEnum):
+class Code427(StrEnum):
     INTERNAL_ERROR = 'INTERNAL_ERROR'
 
 
 class ApiV2InsightsRunsRunIdGetResponse8(BaseModel):
-    code: Code329
+    code: Code427
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code428(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2InsightsRunsRunIdGetResponse9(BaseModel):
+    code: Code428
+    message: str
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetParametersQuery(BaseModel):
@@ -10026,21 +11179,21 @@ class ApiV2InsightsRunsRunIdFeedbackGetResponse(
     root: list[ApiV2InsightsRunsRunIdFeedbackGetResponseItem]
 
 
-class Code330(StrEnum):
+class Code429(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse1(BaseModel):
-    code: Code330
+    code: Code429
     message: str
 
 
-class Code331(StrEnum):
+class Code430(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse2(BaseModel):
-    code: Code331
+    code: Code430
     detail: str
     instance: Optional[str] = None
     status: float
@@ -10048,31 +11201,31 @@ class ApiV2InsightsRunsRunIdFeedbackGetResponse2(BaseModel):
     type: str
 
 
-class Code332(StrEnum):
+class Code431(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse3(BaseModel):
-    code: Code332
+    code: Code431
     message: str
 
 
-class Code333(StrEnum):
+class Code432(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse4(BaseModel):
-    code: Code333
+    code: Code432
     message: str
 
 
-class Code334(StrEnum):
+class Code433(StrEnum):
     RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse5(BaseModel):
-    code: Code334
+    code: Code433
     detail: str
     instance: Optional[str] = None
     status: float
@@ -10080,26 +11233,35 @@ class ApiV2InsightsRunsRunIdFeedbackGetResponse5(BaseModel):
     type: str
 
 
-class Code335(StrEnum):
+class Code434(StrEnum):
     INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse6(BaseModel):
-    code: Code335
+    code: Code434
     message: str
 
 
-class Code336(StrEnum):
+class Code435(StrEnum):
     INTERNAL_ERROR = 'INTERNAL_ERROR'
 
 
 class ApiV2InsightsRunsRunIdFeedbackGetResponse7(BaseModel):
-    code: Code336
+    code: Code435
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code436(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2InsightsRunsRunIdFeedbackGetResponse8(BaseModel):
+    code: Code436
+    message: str
 
 
 class ApiV2StatusConnectionGetParametersQuery(BaseModel):
@@ -10126,21 +11288,21 @@ class ApiV2StatusConnectionGetResponse(BaseModel):
     )
 
 
-class Code337(StrEnum):
+class Code437(StrEnum):
     INVALID_TEAM_ID = 'INVALID_TEAM_ID'
 
 
 class ApiV2StatusConnectionGetResponse1(BaseModel):
-    code: Code337
+    code: Code437
     message: str
 
 
-class Code338(StrEnum):
+class Code438(StrEnum):
     VALIDATION_ERROR = 'VALIDATION_ERROR'
 
 
 class ApiV2StatusConnectionGetResponse2(BaseModel):
-    code: Code338
+    code: Code438
     detail: str
     instance: Optional[str] = None
     status: float
@@ -10148,42 +11310,64 @@ class ApiV2StatusConnectionGetResponse2(BaseModel):
     type: str
 
 
-class Code339(StrEnum):
+class Code439(StrEnum):
     UNAUTHORIZED = 'UNAUTHORIZED'
 
 
 class ApiV2StatusConnectionGetResponse3(BaseModel):
-    code: Code339
+    code: Code439
     message: str
 
 
-class Code340(StrEnum):
+class Code440(StrEnum):
     FORBIDDEN = 'FORBIDDEN'
     TEAM_NOT_IN_MEMBERSHIP = 'TEAM_NOT_IN_MEMBERSHIP'
 
 
 class ApiV2StatusConnectionGetResponse4(BaseModel):
-    code: Code340
+    code: Code440
     message: str
 
 
-class Code341(StrEnum):
-    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+class Code441(StrEnum):
+    RATE_LIMITED = 'RATE_LIMITED'
 
 
 class ApiV2StatusConnectionGetResponse5(BaseModel):
-    code: Code341
-    message: str
-
-
-class Code342(StrEnum):
-    INTERNAL_ERROR = 'INTERNAL_ERROR'
-
-
-class ApiV2StatusConnectionGetResponse6(BaseModel):
-    code: Code342
+    code: Code441
     detail: str
     instance: Optional[str] = None
     status: float
     title: str
     type: str
+
+
+class Code442(StrEnum):
+    INTERNAL_SERVER_ERROR = 'INTERNAL_SERVER_ERROR'
+
+
+class ApiV2StatusConnectionGetResponse6(BaseModel):
+    code: Code442
+    message: str
+
+
+class Code443(StrEnum):
+    INTERNAL_ERROR = 'INTERNAL_ERROR'
+
+
+class ApiV2StatusConnectionGetResponse7(BaseModel):
+    code: Code443
+    detail: str
+    instance: Optional[str] = None
+    status: float
+    title: str
+    type: str
+
+
+class Code444(StrEnum):
+    SERVICE_UNAVAILABLE = 'SERVICE_UNAVAILABLE'
+
+
+class ApiV2StatusConnectionGetResponse8(BaseModel):
+    code: Code444
+    message: str

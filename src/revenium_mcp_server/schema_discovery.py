@@ -12,18 +12,17 @@ from .models import (  # REMOVED: SourceStatus - API doesn't support status fiel
     AggregationType,
     BillingPeriod,
     Currency,
-    MetricType,
     PlanType,
     RatingAggregationType,
     SourceType,
     TrialPeriod,
-    UserRole,
 )
 from .alert_metrics import (
     QUALITY_RATE,
     QUALITY_RATE_PREREQUISITES,
     QUALITY_RATE_SUMMARY,
     bucket_metrics,
+    quick_reference_metrics,
 )
 from .alert_operators import (
     ACCEPTED_OPERATORS,
@@ -31,6 +30,15 @@ from .alert_operators import (
     COMPARISON_OPERATORS,
     FILTER_IN_OPERATOR_NOTE,
     FILTER_OPERATORS,
+)
+from .alerts.update_fidelity import advertised_metric_types, tool_metric_guidance
+from .common.customer_fields import (
+    CUSTOMER_BUSINESS_RULES,
+    CUSTOMER_TYPES,
+    ORGANIZATION_TYPES,
+    SUBSCRIBER_ROLES,
+    USER_ROLES,
+    customer_create_schema,
 )
 from .common.subscription_create_fields import (
     OPTIONAL_SUBSCRIPTION_CREATE_FIELDS,
@@ -199,12 +207,7 @@ class SchemaDiscoveryEngine:
             "resource_type": resource_type,
             "quick_reference": {
                 "alert_types": caps.get("alert_types", []),
-                "available_metrics": {
-                    "cost": caps["metrics"]["cost_metrics"],
-                    "tokens": caps["metrics"]["token_metrics"],
-                    "performance": caps["metrics"]["performance_metrics"],
-                    "quality": caps["metrics"]["quality_metrics"],
-                },
+                "available_metrics": quick_reference_metrics(caps["metrics"]),
                 "operators": {
                     "threshold": caps["operators"]["threshold_operators"],
                     "relative_change": caps["operators"]["relative_change_operators"],
@@ -305,13 +308,13 @@ class SchemaDiscoveryEngine:
     def _build_dynamic_patterns(self, caps: Dict[str, Any]) -> Dict[str, Any]:
         """Build dynamic patterns using MetricType enum."""
         # Get metrics dynamically
-        all_metrics = caps.get("metrics", {}).get("all", [metric.value for metric in MetricType])
+        all_metrics = caps.get("metrics", {}).get("all", advertised_metric_types())
         buckets = bucket_metrics(all_metrics)
         cost_metrics = buckets["cost_metrics"]
         token_metrics = buckets["token_metrics"]
         performance_metrics = buckets["performance_metrics"]
 
-        return {
+        patterns: Dict[str, Any] = {
             "cost_monitoring": {
                 "metrics": cost_metrics,
                 "operators": ["GREATER_THAN", "GREATER_THAN_OR_EQUAL_TO"],
@@ -335,11 +338,18 @@ class SchemaDiscoveryEngine:
                 "description": "Monitor cumulative usage over calendar periods",
             },
         }
+        tool_guidance = tool_metric_guidance()
+        if tool_guidance:
+            patterns["tool_usage_monitoring"] = {
+                **tool_guidance.usage_pattern,
+                "metrics": buckets["tool_metrics"],
+            }
+        return patterns
 
     def _build_capabilities(self) -> Dict[str, Any]:
         """Build comprehensive capabilities schema using single source of truth."""
         # Get metrics from single source of truth (MetricType enum)
-        all_metrics = [metric.value for metric in MetricType]
+        all_metrics = advertised_metric_types()
 
         # Grouped by the explicit mapping in revenium_mcp_server.alert_metrics
         # (BACK-3103), not by substring.
@@ -1453,251 +1463,117 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
         """Get customer creation examples and templates."""
         return self.get_examples("customers", example_type)
 
-    def validate_customer_configuration(
-        self, config_data: Dict[str, Any], resource_type: str = "users", dry_run: bool = True
-    ) -> Dict[str, Any]:
-        """Validate customer configuration with detailed feedback."""
-        logger.info(f"Validating {resource_type} configuration (dry_run: {dry_run})")
+    def customer_create_advice(
+        self, config_data: Dict[str, Any], resource_type: str
+    ) -> Dict[str, List[str]]:
+        """The warnings and next steps for customer create data, with no verdict on it.
 
-        # Basic validation for customer configuration
-        validation_result: Dict[str, Any] = {
-            "valid": True,
-            "errors": [],
-            "warnings": [],
-            "suggestions": [],
-            "dry_run": dry_run,
-            "resource_type": resource_type,
+        Whether the data may be created is ``checked_customer_create``'s answer in the
+        customers tool, which this module cannot import, so nothing here calls data valid.
+        """
+        warnings: List[str] = []
+        email = config_data.get("email") if resource_type in ("users", "subscribers") else None
+        if isinstance(email, str) and ("@" not in email or "." not in email):
+            warnings.append(
+                f"Email '{email}' may not be valid - ensure it follows standard email format"
+            )
+
+        return {
+            "warnings": warnings,
+            "next_steps": [
+                f"Use 'create' action to create this {resource_type[:-1]}",
+                f"Consider adding optional fields for better {resource_type} management",
+                f"Review {resource_type} permissions and access controls",
+            ],
         }
-
-        # Resource-specific validation (VERIFIED API CAPABILITIES ONLY)
-        if resource_type == "users":
-            required_fields = ["email"]
-            # REMOVED: status_enum = UserStatus - NOT FOUND in actual API
-        elif resource_type == "subscribers":
-            required_fields = ["email"]
-            # REMOVED: status_enum = SubscriberStatus - NOT VERIFIED in actual API
-        elif resource_type == "organizations":
-            required_fields = ["name"]
-            # REMOVED: status_enum = OrganizationStatus - NOT FOUND in actual API
-        elif resource_type == "teams":
-            required_fields = ["name", "organization_id"]
-            # REMOVED: status_enum = TeamStatus - NOT VERIFIED in actual API
-        else:
-            validation_result["valid"] = False
-            validation_result["errors"].append(
-                {
-                    "field": "resource_type",
-                    "error": f"Unknown resource type: {resource_type}",
-                    "valid_values": ["users", "subscribers", "organizations", "teams"],
-                    "suggestion": "Use one of the supported resource types",
-                }
-            )
-            return validation_result
-
-        # Check required fields
-        for field in required_fields:
-            if field not in config_data:
-                validation_result["valid"] = False
-                validation_result["errors"].append(
-                    {
-                        "field": field,
-                        "error": f"Required field '{field}' is missing",
-                        "suggestion": f"Add '{field}' field to your configuration",
-                    }
-                )
-
-        # REMOVED: Status validation - status enums NOT FOUND in actual Revenium API responses
-        # REMOVED: Organization type validation - only CONSUMER type found in actual API
-
-        # Resource-specific validation (VERIFIED API CAPABILITIES ONLY)
-        if resource_type == "organizations" and "type" in config_data:
-            # Only CONSUMER type confirmed to exist in actual API
-            valid_types = ["CONSUMER"]
-            if config_data["type"] not in valid_types:
-                validation_result["valid"] = False
-                validation_result["errors"].append(
-                    {
-                        "field": "type",
-                        "error": f"Invalid organization type: {config_data['type']}",
-                        "valid_values": valid_types,
-                        "suggestion": f"Use one of: {', '.join(valid_types)} (only CONSUMER type confirmed in API)",
-                    }
-                )
-
-        # Email validation for users and subscribers
-        if resource_type in ["users", "subscribers"] and "email" in config_data:
-            email = config_data["email"]
-            if "@" not in email or "." not in email:
-                validation_result["warnings"].append(
-                    f"Email '{email}' may not be valid - ensure it follows standard email format"
-                )
-
-        # Add suggestions for improvement
-        if validation_result["valid"]:
-            validation_result["suggestions"].append(
-                {
-                    "type": "success",
-                    "message": f"{resource_type.title()} configuration is valid and ready for creation",
-                    "next_steps": [
-                        f"Use 'create' action to create this {resource_type[:-1]}",
-                        f"Consider adding optional fields for better {resource_type} management",
-                        f"Review {resource_type} permissions and access controls",
-                    ],
-                }
-            )
-
-        return validation_result
 
     def _build_customer_capabilities(self) -> Dict[str, Any]:
         """Build comprehensive customer capabilities schema."""
         return {
-            "resource_types": ["users", "subscribers", "organizations", "teams"],
-            "user_roles": [role.value for role in UserRole],
-            # REMOVED: user_statuses - NOT FOUND in actual API responses
-            # REMOVED: subscriber_statuses - NOT VERIFIED in actual API
-            # REMOVED: organization_statuses - NOT FOUND in actual API responses
-            # REMOVED: team_statuses - NOT VERIFIED in actual API
-            # REMOVED: team_roles - NOT FOUND in actual API responses
-            "organization_types": ["CONSUMER"],  # CONFIRMED: Only CONSUMER type found in actual API
+            "resource_types": list(CUSTOMER_TYPES),
+            "user_roles": list(USER_ROLES),
+            "organization_types": list(ORGANIZATION_TYPES),
             "schemas": {
                 "users": {
-                    "required": ["email"],
-                    "optional": [
-                        "firstName",
-                        "lastName",
-                        "full_name",
-                        "status",
-                        "organization_id",
-                        "team_id",
-                        "roles",
-                        "permissions",
-                        "metadata",
-                        "canAuthorReports",
-                    ],
+                    **customer_create_schema("users"),
                     "field_types": {
                         "email": "string (email format)",
                         "firstName": "string",
                         "lastName": "string",
-                        "full_name": "string",
-                        # REMOVED: "status": "enum (UserStatus)" - NOT FOUND in actual API
-                        "organization_id": "string (UUID)",
-                        "team_id": "string (UUID)",
-                        "roles": f"array of strings ({', '.join(role.value for role in UserRole)})",
-                        "permissions": "array of strings",
-                        "metadata": "object",
+                        "roles": f"array of strings ({', '.join(USER_ROLES)})",
+                        "phoneNumber": "string",
+                        "teamIds": "array of team ids",
+                        "homepagePreference": "string (the user's homepage, for example PRODUCTS)",
+                        "primaryUser": "boolean (whether this is the primary user of the account)",
+                        "subscriberId": "string (the ID of the subscriber)",
                         "canAuthorReports": "boolean (whether a ROLE_READ_ONLY user may author saved reports)",
                     },
                 },
                 "subscribers": {
-                    "required": ["email"],
-                    "optional": [
-                        "user_id",
-                        "name",
-                        "status",
-                        "subscription_ids",
-                        "organization_id",
-                        "billing_address",
-                        "payment_method",
-                        "trial_end_date",
-                        "metadata",
-                    ],
+                    **customer_create_schema("subscribers"),
                     "field_types": {
                         "email": "string (email format)",
-                        "user_id": "string (UUID)",
-                        "name": "string",
-                        # REMOVED: "status": "enum (SubscriberStatus)" - NOT VERIFIED in actual API
-                        "subscription_ids": "array of strings (UUIDs)",
-                        "organization_id": "string (UUID)",
-                        "billing_address": "object",
-                        "payment_method": "object",
-                        "trial_end_date": "string (ISO date)",
-                        "metadata": "object",
+                        "firstName": "string",
+                        "lastName": "string",
+                        "organizationIds": "array of organization ids",
+                        "roles": f"array of strings ({', '.join(SUBSCRIBER_ROLES)})",
+                        "phoneNumber": "string",
+                        "subscriberId": "string (your own id for the subscriber)",
                     },
                 },
                 "organizations": {
-                    "required": ["name"],
-                    "optional": [
-                        "display_name",
-                        "description",
-                        "type",
-                        "status",
-                        "parent_organization_id",
-                        "website",
-                        "industry",
-                        "size",
-                        "address",
-                        "contact_info",
-                        "billing_info",
-                        "tags",
-                        "metadata",
-                    ],
+                    **customer_create_schema("organizations"),
                     "field_types": {
                         "name": "string",
-                        "display_name": "string",
-                        "description": "string",
-                        "type": "enum (only CONSUMER confirmed in API)",
-                        # REMOVED: "status": "enum (OrganizationStatus)" - NOT FOUND in actual API
-                        "parent_organization_id": "string (UUID)",
-                        "website": "string (URL)",
-                        "industry": "string",
-                        "size": "string (e.g., '1-10', '11-50')",
-                        "address": "object",
-                        "contact_info": "object",
-                        "billing_info": "object",
-                        "tags": "array of strings",
+                        "externalId": "string",
+                        "billingEmail": "string (email format)",
+                        "billingPhoneNumber": "string",
+                        "emailAddress": "string (email format)",
+                        "phoneNumber": "string",
+                        "address1": "string",
+                        "address2": "string",
+                        "city": "string",
+                        "state": "string",
+                        "postalCode": "string",
+                        "country": "string",
+                        "url": "string (URL)",
+                        "logo": "string (URL of the logo image)",
+                        "currency": "string (e.g. USD)",
+                        "remittanceInstructions": "string",
+                        "domainAliases": "array of domain names",
+                        "parentId": "string (organization id)",
+                        "types": f"array of strings ({', '.join(ORGANIZATION_TYPES)})",
                         "metadata": "string of name=value pairs separated by commas",
+                        "sourceAutoDiscoveryEnabled": "boolean (discover API sources automatically)",
+                        "elementDefinitionAutoDiscoveryEnabled": (
+                            "boolean (discover metering element definitions automatically; "
+                            "auto_generate sets true when omitted)"
+                        ),
                     },
                 },
                 "teams": {
-                    "required": ["name", "organization_id"],
-                    "optional": [
-                        "display_name",
-                        "description",
-                        "status",
-                        "parent_team_id",
-                        "owner_id",
-                        "members",
-                        "permissions",
-                        "settings",
-                        "tags",
-                        "metadata",
-                    ],
+                    **customer_create_schema("teams"),
                     "field_types": {
                         "name": "string",
-                        "display_name": "string",
-                        "description": "string",
-                        # REMOVED: "status": "enum (TeamStatus)" - NOT VERIFIED in actual API
-                        "organization_id": "string (UUID)",
-                        "parent_team_id": "string (UUID)",
-                        "owner_id": "string (UUID)",
-                        "members": "array of TeamMember objects",
-                        "permissions": "array of strings",
-                        "settings": "object",
-                        "tags": "array of strings",
+                        "billingEmail": "string (email format)",
+                        "emailAddress": "string (email format)",
+                        "phoneNumber": "string",
+                        "url": "string (URL)",
+                        "currency": "string (e.g. USD)",
+                        "parentId": "string (team id)",
                         "metadata": "string of name=value pairs separated by commas",
                     },
                 },
             },
             "field_constraints": {
-                "email": {"format": "email", "required": True},
+                "email": {"format": "email"},
                 "name": {"min_length": 1, "max_length": 255},
-                "description": {"max_length": 1000},
-                "website": {"format": "url"},
-                "organization_id": {"format": "uuid", "required_for": ["teams"]},
-                "user_id": {"format": "uuid"},
             },
-            "business_rules": [
-                "Email addresses must be unique within the system",
-                "Organization names should be unique within the team",
-                "When created, subscribers should use the parent_organization_id of the organization they belong to properly associate users to their parent organization",
-                "Users can belong to multiple teams within an organization",
-                "Organizations can have hierarchical structures with parent-child relationships",
-                "Teams can have hierarchical structures within a Revenium tenant (Enterprise accounts only)",
-            ],
+            "business_rules": list(CUSTOMER_BUSINESS_RULES),
         }
 
     def _build_customer_examples(self) -> List[Dict[str, Any]]:
-        """Build comprehensive customer examples and templates."""
+        """Build customer examples whose templates carry only fields the resource has."""
         return [
             {
                 "name": "Basic User Account",
@@ -1709,10 +1585,7 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
                     "email": "john.doe@company.com",
                     "firstName": "John",
                     "lastName": "Doe",
-                    "full_name": "John Doe",
-                    # REMOVED: "status": "active" - NOT FOUND in actual API
                     "roles": ["ROLE_API_CONSUMER"],
-                    "metadata": {"department": "engineering", "hire_date": "2024-01-15"},
                 },
             },
             {
@@ -1725,55 +1598,36 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
                     "email": "admin@company.com",
                     "firstName": "Jane",
                     "lastName": "Smith",
-                    "full_name": "Jane Smith",
-                    # REMOVED: "status": "active" - NOT FOUND in actual API
-                    "organization_id": "org_12345678-1234-1234-1234-123456789012",
                     "roles": ["ROLE_TENANT_ADMIN"],
-                    "permissions": [
-                        "user_management",
-                        "billing_access",
-                        "organization_settings",
-                        "team_management",
-                    ],
-                    "metadata": {"department": "operations", "access_level": "full"},
                 },
             },
             {
-                "name": "Active Subscriber",
-                "type": "subscriber_active",
-                "description": "Active subscription holder with billing info",
-                "use_case": "Create a subscriber with active subscription",
+                "name": "Subscriber",
+                "type": "subscriber_basic",
+                "description": "Subscriber in one organization",
+                "use_case": "Create a subscriber that usage and billing are attributed to",
                 "resource_type": "subscribers",
                 "template": {
-                    "user_id": "user_12345678-1234-1234-1234-123456789012",
                     "email": "subscriber@company.com",
-                    "name": "Premium Subscriber",
-                    # REMOVED: "status": "active" - NOT VERIFIED in actual API
-                    "subscription_ids": ["sub_12345678-1234-1234-1234-123456789012"],
-                    "organization_id": "org_12345678-1234-1234-1234-123456789012",
-                    "billing_address": {
-                        "street": "123 Business St",
-                        "city": "San Francisco",
-                        "state": "CA",
-                        "postal_code": "94105",
-                        "country": "US",
-                    },
-                    "payment_method": {"type": "card", "last_four": "4242", "brand": "visa"},
-                    "metadata": {"subscription_tier": "premium", "billing_cycle": "monthly"},
+                    "firstName": "Pat",
+                    "lastName": "Lee",
+                    "organizationIds": ["<organization id>"],
+                    "roles": ["ROLE_API_CONSUMER"],
                 },
             },
             {
-                "name": "Trial Subscriber",
-                "type": "subscriber_trial",
-                "description": "Subscriber in trial period",
-                "use_case": "Create a trial subscriber without payment method",
+                "name": "Subscriber With Your Own Id",
+                "type": "subscriber_external_id",
+                "description": "Subscriber carrying the id your own system knows it by",
+                "use_case": "Create a subscriber you can look up by your CRM id",
                 "resource_type": "subscribers",
                 "template": {
                     "email": "trial@startup.com",
-                    "name": "Trial User",
-                    # REMOVED: "status": "trial" - NOT VERIFIED in actual API
-                    "trial_end_date": "2024-02-01T23:59:59Z",
-                    "metadata": {"trial_type": "14_day_free", "conversion_target": "premium_plan"},
+                    "firstName": "Sam",
+                    "lastName": "Rivera",
+                    "subscriberId": "crm-4821",
+                    "organizationIds": ["<organization id>"],
+                    "roles": ["ROLE_API_CONSUMER"],
                 },
             },
             {
@@ -1824,40 +1678,11 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
                 "name": "Development Team",
                 "type": "team_development",
                 "description": "Software development team",
-                "use_case": "Create a development team within an organization",
+                "use_case": "Create a development team",
                 "resource_type": "teams",
                 "template": {
                     "name": "Backend Development",
-                    "display_name": "Backend Dev Team",
-                    "description": "Responsible for backend services and APIs",
-                    # REMOVED: "status": "active" - NOT VERIFIED in actual API
-                    "organization_id": "org_12345678-1234-1234-1234-123456789012",
-                    "owner_id": "user_12345678-1234-1234-1234-123456789012",
-                    "members": [
-                        {
-                            "user_id": "user_12345678-1234-1234-1234-123456789012",
-                            "email": "lead@company.com",
-                            "name": "Tech Lead",
-                            "role": "owner",
-                        },
-                        {
-                            "user_id": "user_87654321-4321-4321-4321-210987654321",
-                            "email": "dev1@company.com",
-                            "name": "Senior Developer",
-                            "role": "admin",
-                        },
-                    ],
-                    "permissions": ["code_review", "deployment_staging", "database_read"],
-                    "settings": {
-                        "notification_preferences": "slack",
-                        "code_review_required": True,
-                        "deployment_approval": "lead_only",
-                    },
-                    "tags": ["development", "backend", "api"],
-                    "metadata": {
-                        "tech_stack": ["python", "postgresql", "redis"],
-                        "sprint_length": "2_weeks",
-                    },
+                    "metadata": "stack=python, sprint_length=2_weeks",
                 },
             },
         ]
@@ -1866,116 +1691,27 @@ class CustomerSchemaDiscovery(SchemaDiscoveryEngine):
         """Build customer-specific validation rules."""
         return {
             "users": {
-                "required": ["email"],
-                "optional": [
-                    "firstName",
-                    "lastName",
-                    "full_name",
-                    "status",
-                    "organization_id",
-                    "team_id",
-                    "roles",
-                    "permissions",
-                    "metadata",
-                ],
+                **customer_create_schema("users"),
                 "field_validation": {
                     "email": {"format": "email", "unique": True},
-                    # REMOVED: status enum - NOT FOUND in actual API
-                    "organization_id": {"format": "uuid"},
-                    "team_id": {"format": "uuid"},
-                    "permissions": {"type": "array", "items": "string"},
                 },
             },
             "subscribers": {
-                "required": ["email"],
-                "optional": [
-                    "user_id",
-                    "name",
-                    "status",
-                    "subscription_ids",
-                    "organization_id",
-                    "billing_address",
-                    "payment_method",
-                    "trial_end_date",
-                    "metadata",
-                ],
+                **customer_create_schema("subscribers"),
                 "field_validation": {
                     "email": {"format": "email", "unique": True},
-                    # REMOVED: status enum - NOT VERIFIED in actual API
-                    "user_id": {"format": "uuid"},
-                    "organization_id": {"format": "uuid"},
-                    "subscription_ids": {"type": "array", "items": "uuid"},
                 },
             },
             "organizations": {
-                "required": ["name"],
-                "optional": [
-                    "display_name",
-                    "description",
-                    "type",
-                    "status",
-                    "parent_organization_id",
-                    "website",
-                    "industry",
-                    "size",
-                    "address",
-                    "contact_info",
-                    "billing_info",
-                    "tags",
-                    "metadata",
-                ],
+                **customer_create_schema("organizations"),
                 "field_validation": {
                     "name": {"min_length": 1, "max_length": 255},
-                    "type": {
-                        "enum": ["CONSUMER"]
-                    },  # CONFIRMED: Only CONSUMER type found in actual API
-                    # REMOVED: status enum - NOT FOUND in actual API
-                    "parent_organization_id": {"format": "uuid"},
-                    "website": {"format": "url"},
                 },
             },
             "teams": {
-                "required": ["name", "organization_id"],
-                "optional": [
-                    "display_name",
-                    "description",
-                    "status",
-                    "parent_team_id",
-                    "owner_id",
-                    "members",
-                    "permissions",
-                    "settings",
-                    "tags",
-                    "metadata",
-                ],
+                **customer_create_schema("teams"),
                 "field_validation": {
                     "name": {"min_length": 1, "max_length": 255},
-                    # REMOVED: status enum - NOT VERIFIED in actual API
-                    "organization_id": {"format": "uuid", "required": True},
-                    "parent_team_id": {"format": "uuid"},
-                    "owner_id": {"format": "uuid"},
                 },
-            },
-            "business_rules": {
-                "users": [
-                    "Email must be unique across all users",
-                    "Users can belong to one organization and multiple teams",
-                    "Admin users require appropriate permissions",
-                ],
-                "subscribers": [
-                    "Email must be unique across all subscribers",
-                    "Active subscribers require billing information",
-                    "Trial subscribers have limited access duration",
-                ],
-                "organizations": [
-                    "Organization names should be unique within team",
-                    "Parent organizations must exist before creating child organizations",
-                    "Enterprise organizations can have complex hierarchies",
-                ],
-                "teams": [
-                    "Team names must be unique within organization",
-                    "Teams must belong to an existing organization",
-                    "Team owners must be valid users within the organization",
-                ],
             },
         }

@@ -19,7 +19,16 @@ from ..alert_operators import (
     REJECTED_OPERATOR_GUIDANCE,
     REJECTED_OPERATORS,
 )
+from ..alerts.update_fidelity import advertised_metric_types
 from ..client import ReveniumClient
+from ..common.customer_fields import (
+    CUSTOMER_BUSINESS_RULES,
+    CUSTOMER_TYPES,
+    ORGANIZATION_TYPES,
+    SUBSCRIBER_ROLES,
+    USER_ROLES,
+    customer_create_schema,
+)
 from ..common.subscription_create_fields import (
     OPTIONAL_SUBSCRIPTION_CREATE_FIELDS,
     REQUIRED_SUBSCRIPTION_CREATE_FIELDS,
@@ -37,12 +46,10 @@ from ..constants import (
 from ..models import (
     AggregationType,
     BillingPeriod,
-    MetricType,
     PaymentSource,
     PlanType,
     RatingAggregationType,
     TrialPeriod,
-    UserRole,
 )
 from ..plan_contract import platform_plan_currencies
 from ..tool_configuration.profiles import PROFILE_DEFINITIONS, PROFILE_TOOL_COUNTS
@@ -50,7 +57,6 @@ from ..tool_configuration.profiles import PROFILE_DEFINITIONS, PROFILE_TOOL_COUN
 logger = logging.getLogger(__name__)
 
 FALLBACK_SUBSCRIPTION_TYPES = ("monthly", "yearly")
-_USER_ROLES = tuple(role.value for role in UserRole)
 METERING_REQUIRED_FIELDS = ("model", "provider", "input_tokens", "output_tokens", "duration_ms")
 METERING_OPTIONAL_FIELDS = (
     "organization_name",
@@ -293,86 +299,35 @@ class CapabilityDiscovery:
         }
 
     async def _discover_customer_capabilities(self) -> Dict[str, Any]:
-        """Discover customer-related capabilities from actual API validation."""
-        # VALIDATED AGAINST ACTUAL REVENIUM API - 2025-06-15
+        """The customer capability answer, its create schemas read from common/customer_fields.py."""
         return {
-            "resource_types": ["users", "subscribers", "organizations", "teams"],
-            "user_roles": list(_USER_ROLES),
-            "organization_types": ["CONSUMER"],  # VERIFIED: Only type found in actual API
+            "resource_types": list(CUSTOMER_TYPES),
+            "user_roles": list(USER_ROLES),
+            "organization_types": list(ORGANIZATION_TYPES),
             "schemas": {
-                "users": {
-                    "required": [
-                        "email",
-                        "firstName",
-                        "lastName",
-                    ],  # VERIFIED: All present in API responses
-                    "optional": [
-                        "phoneNumber",
-                        "homepagePreference",
-                        "roles",
-                        "primaryUser",
-                        "subscriberId",
-                        "canAuthorReports",
-                    ],  # VERIFIED: From API; canAuthorReports from platform release v2.29.0
-                },
-                "organizations": {
-                    "required": ["name"],  # VERIFIED: Only name is required by API
-                    "optional": [
-                        "externalId",
-                        "logo",
-                        "address1",
-                        "address2",
-                        "city",
-                        "state",
-                        "country",
-                        "postalCode",
-                        "billingPhoneNumber",
-                        "phoneNumber",
-                        "emailAddress",
-                        "remittanceInstructions",
-                        "url",
-                        "currency",
-                        "metadata",
-                        "domainAliases",
-                        "types",
-                        "billingEmail",
-                        "sourceAutoDiscoveryEnabled",
-                        "elementDefinitionAutoDiscoveryEnabled",
-                    ],  # VERIFIED: All optional fields from actual API response
-                },
-                "subscribers": {
-                    "required": ["email"],  # VERIFIED: Based on API structure
-                    "optional": [
-                        "firstName",
-                        "lastName",
-                        "metadata",
-                        "organization_id",
-                    ],  # VERIFIED: From API patterns
-                },
+                resource_type: customer_create_schema(resource_type)
+                for resource_type in CUSTOMER_TYPES
             },
             "validation_rules": {
                 "email": {"type": "string", "format": "email"},
                 "firstName": {"type": "string", "min_length": 1},
                 "lastName": {"type": "string", "min_length": 1},
                 "name": {"type": "string", "min_length": 1, "max_length": 255},
-                "roles": {"enum": list(_USER_ROLES)},
-                "types": {"enum": ["CONSUMER"]},  # VERIFIED: Only valid organization type
-                "currency": {"enum": ["USD"]},  # VERIFIED: From actual API responses
+                "roles": {
+                    "enum_by_resource_type": {
+                        "users": list(USER_ROLES),
+                        "subscribers": list(SUBSCRIBER_ROLES),
+                    }
+                },
+                "types": {"enum": list(ORGANIZATION_TYPES)},
             },
-            "business_rules": [
-                "Email addresses must be unique within the system",
-                "Organization names should be unique within the team",
-                "Users require firstName and lastName for proper identification",
-                "Organizations default to CONSUMER type",
-                "Currency defaults to USD for organizations",
-                "Teams are automatically created with organizations",
-            ],
+            "business_rules": list(CUSTOMER_BUSINESS_RULES),
         }
 
     async def _discover_alert_capabilities(self) -> Dict[str, Any]:
         """Discover alert-related capabilities using single source of truth."""
         # Get metrics from single source of truth (MetricType enum)
-        all_metrics = [metric.value for metric in MetricType]
+        all_metrics = advertised_metric_types()
 
         # Group them by the explicit mapping in revenium_mcp_server.alert_metrics.
         # Substring bucketing used to decide this, which listed ERROR_RATE as both a

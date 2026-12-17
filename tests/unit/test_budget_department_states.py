@@ -110,7 +110,7 @@ async def test_an_empty_department_shows_its_notice_beside_the_zero_figures(tool
     row = _budget(currentValue=0, percentUsed=0.0, notice=NO_MEMBERS, departmentFilter=_department("Design"))
     line = _line(await _portfolio(tools, client, [row]))
     assert line == (
-        "- Engineering Q4 (`d1`) · metric TOTAL_COST · department Design · 0/1000 · 0% used"
+        "- Engineering Q4 (`d1`) · metric TOTAL_COST · department Design · $0.00/$1,000.00 · 0% used"
         " · note: No one is assigned to this department."
     )
 
@@ -121,7 +121,7 @@ async def test_a_budget_on_a_department_and_its_sub_departments_says_so(tools, c
     line = _line(await _portfolio(tools, client, [row]))
     assert line == (
         "- Engineering Q4 (`d1`) · metric TOTAL_COST · department Engineering"
-        " (including sub-departments) · 250/1000 · 25% used"
+        " (including sub-departments) · $250.00/$1,000.00 · 25% used"
     )
 
 
@@ -191,7 +191,7 @@ async def test_an_over_long_department_name_is_cut_with_an_ellipsis(tools, clien
     printed = line.split(" · department ")[1].split(" · ")[0]
     assert printed.endswith("...")
     assert len(printed) <= 256
-    assert line.endswith(" · 250/1000 · 25% used")
+    assert line.endswith(" · $250.00/$1,000.00 · 25% used")
 
 
 @pytest.mark.asyncio
@@ -227,7 +227,7 @@ async def test_no_stale_figure_or_percent_is_printed_beside_an_unavailable_budge
 @pytest.mark.asyncio
 async def test_fields_absent_renders_exactly_as_before(tools, client):
     healthy = _line(await _portfolio(tools, client, [_budget()]))
-    assert healthy == "- Engineering Q4 (`d1`) · metric TOTAL_COST · 250/1000 · 25% used"
+    assert healthy == "- Engineering Q4 (`d1`) · metric TOTAL_COST · $250.00/$1,000.00 · 25% used"
     blank = _budget(currentValue=None, percentUsed=None)
     assert _line(await _portfolio(tools, client, [blank])) == (
         "- Engineering Q4 (`d1`) — TOTAL_COST: state unavailable. "
@@ -239,7 +239,7 @@ async def test_fields_absent_renders_exactly_as_before(tools, client):
 async def test_null_new_fields_render_as_absent(tools, client):
     row = _budget(unavailable=None, notice=None, departmentFilter=None)
     assert _line(await _portfolio(tools, client, [row])) == (
-        "- Engineering Q4 (`d1`) · metric TOTAL_COST · 250/1000 · 25% used"
+        "- Engineering Q4 (`d1`) · metric TOTAL_COST · $250.00/$1,000.00 · 25% used"
     )
 
 
@@ -277,7 +277,7 @@ async def test_single_progress_for_an_empty_department_carries_the_notice(tools,
     detail.pop("alertId")
     client.get_anomaly_budget_progress = AsyncMock(return_value=detail)
     text = (await tools._handle_get_budget_progress(client, {"anomaly_id": "d1"}))[0].text
-    assert "0/1000 · 0% used · note: No one is assigned to this department." in text
+    assert "$0.00/$1,000.00 · 0% used · note: No one is assigned to this department." in text
 
 
 def _refusal(code, message):

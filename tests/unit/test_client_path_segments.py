@@ -25,7 +25,7 @@ from src.revenium_mcp_server.capability_manager.integration_service import (
 )
 from src.revenium_mcp_server.client import ReveniumClient
 from src.revenium_mcp_server.common.tool_execution import standardized_tool_execution
-from src.revenium_mcp_server.tools_decomposed.tool_registry import _get_tool_class
+from src.revenium_mcp_server.tools_decomposed.tool_registry import get_tool_class
 
 API = "/profitstream/v2/api"
 REDIRECTING_ID = "../users/U1"
@@ -760,7 +760,7 @@ async def test_a_tool_delete_with_a_redirecting_id_reaches_only_the_named_record
         tool_name=tool_name,
         action="delete",
         arguments={"action": "delete", **args},
-        tool_class=_get_tool_class(tool_name),
+        tool_class=get_tool_class(tool_name),
     )
 
     assert [call for call in platform if call[0] == "DELETE"] == [

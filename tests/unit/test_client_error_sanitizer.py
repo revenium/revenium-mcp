@@ -187,6 +187,30 @@ class TestStripInternalClassNames:
         once = _strip_internal_class_names(_SPRING_TYPE_CONVERSION_400)
         assert _strip_internal_class_names(once) == once
 
+    @pytest.mark.parametrize(
+        "address",
+        [
+            "jane.doe.Smith@acme.com",
+            "jane.doe.Smith+billing@acme.com",
+            "Jane.doe.smith.Smith@acme.com",
+            "jane@mail.corp.acme.Example.com",
+            "jane.doe.O'Connor@acme.com",
+            "jane.doe.Smith!billing@acme.com",
+            "jane.doe.Smith#ops/eu=1@acme.com",
+        ],
+    )
+    def test_keeps_an_email_address_whole(self, address):
+        text = f"No spend is recorded under '{address}'. Send confirmPerson with this value."
+        assert _sanitize_error_text(text) == text
+
+    def test_still_shortens_a_class_name_beside_an_email_address(self):
+        text = "io.hypercurrent.model.entity.ExecutionStatus refused for jane.doe.Smith@acme.com"
+        assert _strip_internal_class_names(text) == "ExecutionStatus refused for jane.doe.Smith@acme.com"
+
+    def test_still_shortens_a_java_object_identity(self):
+        text = "Cannot serialize io.hypercurrent.model.entity.Anomaly@6d06d69c."
+        assert _strip_internal_class_names(text) == "Cannot serialize Anomaly@6d06d69c."
+
 
 class TestEnhanceBadRequestError:
     """BACK-2941: a 400 that does reach the caller is guidance, not a raw body."""

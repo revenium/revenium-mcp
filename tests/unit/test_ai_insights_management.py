@@ -984,6 +984,19 @@ async def test_get_examples_documents_the_department_scoped_run():
 
 IGNORED_COST_DETECTOR_ARGUMENT = "filter_include_coding_assistants_for_cost_detectors"
 IGNORED_COST_DETECTOR_FIELD = "filterIncludeCodingAssistantsForCostDetectors"
+IGNORED_SWITCH_ARGUMENT = "filter_include_coding_assistants"
+IGNORED_SWITCH_FIELD = "filterIncludeCodingAssistants"
+
+
+def _assert_names_the_platform_rule(text: str) -> None:
+    """The refusal quotes the snapshot's descriptions of the two ignored run fields."""
+    assert f"Field '{IGNORED_SWITCH_ARGUMENT}' has no effect on trigger_run" in text
+    assert "accepts filterIncludeCodingAssistants for compatibility and ignores it" in text
+    assert "From platform release 2.30.0, Insights covers app and agent spend" in text
+    assert "except assistant calls billed per call through a cloud provider" in text
+    assert "coding-assistant savings are on Priorities and each assistant's page" in text
+    assert "Nothing was sent or changed." in text
+    assert "filter_include_descendants" not in text
 
 
 def _recording_client(monkeypatch, captured: dict):
@@ -1035,30 +1048,47 @@ async def test_trigger_run_never_sends_the_ignored_cost_detector_filter(monkeypa
         })
 
     assert IGNORED_COST_DETECTOR_FIELD not in captured["body"]
-    assert captured["body"]["filterIncludeCodingAssistants"] is True
 
 
 @pytest.mark.asyncio
-async def test_trigger_run_still_forwards_the_honoured_coding_assistant_filter():
+@pytest.mark.parametrize("omitted", [{}, {IGNORED_SWITCH_ARGUMENT: None}, {IGNORED_SWITCH_ARGUMENT: "  "}])
+async def test_trigger_run_without_the_switch_sends_no_coding_assistant_field(monkeypatch, omitted):
+    """BACK-7588: the platform ignores filterIncludeCodingAssistants from 2.30.0, so the body omits it."""
     from src.revenium_mcp_server.tools_decomposed.ai_insights_management import (
         AIInsightsManagement,
     )
 
+    captured: dict = {}
     tool = AIInsightsManagement()
+    client = _recording_client(monkeypatch, captured)
+    with patch.object(tool, "get_client", new=AsyncMock(return_value=client)):
+        result = await tool.handle_action("trigger_run", {**_RUN_PERIOD, **omitted})
+
+    assert "Analysis run triggered: r1" in result[0].text
+    assert IGNORED_SWITCH_FIELD not in captured["body"]
+    assert IGNORED_COST_DETECTOR_FIELD not in captured["body"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, False, "false", "maybe"])
+async def test_trigger_run_refuses_the_ignored_switch_with_the_platform_rule(value):
+    from src.revenium_mcp_server.tools_decomposed.ai_insights_management import (
+        AIInsightsManagement,
+    )
+
     mock = AsyncMock(return_value={"runId": "r1", "status": "running"})
     with patch(
         "src.revenium_mcp_server.client.ReveniumClient.trigger_recommendation_run",
         new=mock,
     ):
-        await tool.handle_action("trigger_run", {
-            "period_start": "2026-01-01T00:00:00Z",
-            "period_end":   "2026-01-31T23:59:59Z",
-            "filter_include_coding_assistants": False,
-        })
+        with pytest.raises(ToolError) as refusal:
+            await AIInsightsManagement().handle_action(
+                "trigger_run", {**_RUN_PERIOD, IGNORED_SWITCH_ARGUMENT: value}
+            )
 
-    call_kwargs = mock.await_args.kwargs
-    assert call_kwargs["filter_include_coding_assistants"] is False
-    assert IGNORED_COST_DETECTOR_ARGUMENT not in call_kwargs
+    _assert_names_the_platform_rule(refusal.value.message)
+    assert refusal.value.field == IGNORED_SWITCH_ARGUMENT
+    mock.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1069,7 +1099,27 @@ async def test_input_schema_does_not_offer_the_ignored_cost_detector_filter():
 
     props = (await AIInsightsManagement()._get_input_schema())["properties"]
     assert IGNORED_COST_DETECTOR_ARGUMENT not in props
-    assert props["filter_include_coding_assistants"]["type"] == "boolean"
+
+
+@pytest.mark.asyncio
+async def test_capabilities_neither_offer_the_ignored_switch_nor_hide_what_a_run_covers():
+    from src.revenium_mcp_server.tools_decomposed.ai_insights_management import (
+        AIInsightsManagement,
+    )
+
+    tool = AIInsightsManagement()
+    props = (await tool._get_input_schema())["properties"]
+    *answer, parameter_reference = await tool.handle_action("get_capabilities", {})
+    capabilities = "\n".join(item.text for item in answer)
+    examples = (await tool.handle_action("get_examples", {}))[0].text
+
+    assert IGNORED_SWITCH_ARGUMENT not in props
+    assert IGNORED_SWITCH_ARGUMENT not in parameter_reference.text
+    assert IGNORED_SWITCH_ARGUMENT not in examples
+    assert f'"{IGNORED_SWITCH_ARGUMENT}": "Refused by trigger_run: the platform accepts' in capabilities
+    for text in (capabilities, examples):
+        assert "except assistant calls billed per call through a cloud provider" in text
+        assert "coding-assistant savings are on Priorities and each assistant's page" in text
 
 
 async def _registered_insights_server():
@@ -1102,7 +1152,70 @@ async def test_registered_tool_does_not_accept_the_ignored_cost_detector_filter(
     properties = tools["manage_ai_insights"].parameters["properties"]
 
     assert IGNORED_COST_DETECTOR_ARGUMENT not in properties
-    assert "filter_include_coding_assistants" in properties
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {**_RUN_PERIOD, IGNORED_SWITCH_ARGUMENT: True},
+        {**_RUN_PERIOD, IGNORED_SWITCH_ARGUMENT: False},
+        {"params": {**_RUN_PERIOD, IGNORED_SWITCH_ARGUMENT: True}},
+        {"params": {**_RUN_PERIOD, IGNORED_SWITCH_ARGUMENT: "false"}},
+    ],
+    ids=["top-level-true", "top-level-false", "params-true", "params-false-text"],
+)
+async def test_registered_tool_refuses_the_ignored_switch_with_the_platform_rule(arguments):
+    """BACK-7588: a caller who still sends the switch learns why, not just that the name is unknown."""
+    from fastmcp import Client
+    from fastmcp.exceptions import ToolError as FastMCPToolError
+
+    mcp = await _registered_insights_server()
+    mock = AsyncMock(return_value={"runId": "r1", "status": "running"})
+    with patch(
+        "src.revenium_mcp_server.client.ReveniumClient.trigger_recommendation_run",
+        new=mock,
+    ):
+        async with Client(mcp) as client:
+            with pytest.raises(FastMCPToolError) as refusal:
+                await client.call_tool("manage_ai_insights", {"action": "trigger_run", **arguments})
+
+    _assert_names_the_platform_rule(str(refusal.value))
+    mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_listed_tool_descriptions_say_what_a_run_covers():
+    """BACK-7588: a client choosing from list_tools learns a run leaves coding-assistant spend out."""
+    mcp = await _registered_insights_server()
+    tools = {tool.name: tool for tool in await mcp.list_tools(run_middleware=False)}
+
+    for name in ("manage_ai_insights", "get_ai_insights"):
+        description = tools[name].description
+        assert "From platform release 2.30.0, Insights covers app and agent spend" in description, name
+        assert "except assistant calls billed per call through a cloud provider" in description, name
+        assert "coding-assistant savings are on Priorities and each assistant's page" in description, name
+
+
+@pytest.mark.asyncio
+async def test_reading_a_run_still_tolerates_the_ignored_switch():
+    """Only trigger_run ever took the switch; the read actions keep ignoring it as before."""
+    from fastmcp import Client
+
+    mcp = await _registered_insights_server()
+    mock = AsyncMock(return_value={"id": "r1", "recommendationsSummary": []})
+    with patch(
+        "src.revenium_mcp_server.client.ReveniumClient.get_recommendation_run",
+        new=mock,
+    ):
+        async with Client(mcp) as client:
+            result = await client.call_tool("get_ai_insights", {
+                "action": "get_run",
+                "params": {"run_id": "r1", IGNORED_SWITCH_ARGUMENT: True},
+            })
+
+    assert not result.is_error
+    mock.assert_awaited_once_with("r1", slim=True)
 
 
 @pytest.mark.asyncio
@@ -1198,12 +1311,10 @@ async def test_yes_no_text_inside_params_reaches_the_run_body_as_booleans(
                 "params": {
                     **_RUN_PERIOD,
                     "filter_include_descendants": text,
-                    "filter_include_coding_assistants": text,
                 },
             })
 
     assert captured["body"]["filterIncludeDescendants"] is expected
-    assert captured["body"]["filterIncludeCodingAssistants"] is expected
 
 
 @pytest.mark.asyncio

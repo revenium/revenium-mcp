@@ -50,7 +50,7 @@ class AuthLoggingOIDCProxy(OIDCProxy):
         NOTE: This overrides a FastMCP-internal method
         (``OAuthProxy._uses_alternate_verification``) and relies on FastMCP
         calling it to decide whether to swap the validated AccessToken back to
-        the upstream access token. Verified against fastmcp 3.2.0 through 4.0.10;
+        the upstream access token. Verified against fastmcp 3.2.0 through 4.2.5;
         revisit on FastMCP upgrades — if this method is renamed/removed/inverted,
         ID-token forwarding breaks silently.
 
@@ -72,7 +72,7 @@ class AuthLoggingOIDCProxy(OIDCProxy):
         (``OAuthProxy._handle_idp_callback``, bound as the endpoint for the
         proxy's redirect path in ``get_routes``) and relies on FastMCP not
         reading the ``iss`` authorization-response parameter itself. Verified
-        against fastmcp 3.2.0 through 4.0.10; revisit on FastMCP upgrades — if the
+        against fastmcp 3.2.0 through 4.2.5; revisit on FastMCP upgrades — if the
         handler is renamed, or if FastMCP grows its own RFC 9207 support, this
         wrapper becomes dead code or a double check.
 
@@ -145,7 +145,7 @@ class AuthLoggingOIDCProxy(OIDCProxy):
         """Revoke a proxy-issued access or refresh token held by ``client``.
 
         NOTE: Reads FastMCP-internal state (``jwt_issuer`` and
-        ``_jti_mapping_store``). Verified against fastmcp 4.0.10.
+        ``_jti_mapping_store``). Verified against fastmcp 4.0.10 and 4.2.5.
 
         The SDK handler hands ``revoke_token`` the validated upstream identity,
         whose ``client_id`` is the Clerk application rather than the

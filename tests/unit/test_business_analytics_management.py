@@ -2254,6 +2254,41 @@ class TestCoverageRatio:
         )
         assert text.count("may still be restated") == 1
 
+    @pytest.mark.asyncio
+    async def test_usage_value_is_printed_beside_metered_and_billed(self, analytics_tool):
+        """BACK-7506: seat-plan usage billed at 0 still carries the provider's value."""
+        payload = {
+            "state": "VALID",
+            "aggregateRatio": 1.0,
+            "hiddenSpend": 0,
+            "byProvider": [
+                {"provider": "ANTHROPIC", "label": "Claude Enterprise", "state": "active",
+                 "ratio": None, "metered": 0, "billing": 0, "usageValue": 412.75},
+                {"provider": "OPENAI", "state": "active", "ratio": 1.0,
+                 "metered": 4.0, "billing": 4.0},
+            ],
+        }
+        text = await self._render(analytics_tool, payload)
+        lines = text.split("\n")
+        enterprise = next(line for line in lines if line.startswith("- Claude Enterprise"))
+        openai = next(line for line in lines if line.startswith("- OPENAI"))
+        assert "metered=0 billed=0 usage value=412.75" in enterprise
+        assert "metered/billed ratio=n/a" in enterprise
+        assert "usage value" not in openai
+        assert (
+            "usage a seat plan includes is billed at 0 and keeps its value here" in text
+        )
+        assert "Hidden spend (billed but not metered): 0\n" in text
+
+    @pytest.mark.asyncio
+    async def test_absent_usage_value_prints_no_usage_value_and_no_note(
+        self, analytics_tool
+    ):
+        """Absence is the normal case (no value reported, no-overlap row): no n/a, no 0."""
+        text = await self._render(analytics_tool)
+        assert "usage value" not in text
+        assert "seat plan" not in text
+
     def test_removed_cost_field_is_referenced_nowhere_in_src(self):
         """BACK-2776 acceptance: the release replaced the cost field with a flag."""
         import pathlib
@@ -4035,6 +4070,222 @@ class TestPrHealthDepartmentScope:
         boolean_block = source.split("boolean_params = [", 1)[1].split("]", 1)[0]
         assert '"include_descendants"' in boolean_block
         assert '"assisted_only"' in boolean_block
+
+
+ATTRIBUTION_COVERAGE = {
+    "coverageStart": "2026-11-08T00:00:00Z",
+    "coverageEnd": "2026-12-07T10:00:00Z",
+    "counts": {
+        "total": 14,
+        "named": 7,
+        "assistedUnnamed": 2,
+        "matchedNothing": 3,
+        "undetermined": 2,
+        "byAssistant": {"ClaudeCode": 3, "ClaudeCowork": 0, "CursorIde": 2},
+    },
+    "repositoryCount": 42,
+    "countsAvailableFrom": "2026-11-08T00:00:00Z",
+    "lines": [
+        {"code": "STILL_LOADING", "credentialId": 1052, "at": "2026-12-07T10:00:00Z"},
+        {"code": "STARTS_AFTER_RANGE_START", "credentialId": None, "at": None},
+    ],
+    "hoverNotes": ["TEAM_CUTOFF_DATE", "EXCLUDED_REPOSITORIES"],
+}
+
+NOTHING_COUNTED_COVERAGE = {
+    "coverageStart": None,
+    "coverageEnd": None,
+    "counts": None,
+    "repositoryCount": None,
+    "countsAvailableFrom": None,
+    "lines": [{"code": "GITHUB_NOT_CONNECTED", "credentialId": None, "at": None}],
+    "hoverNotes": [],
+}
+
+
+class TestPrHealthAttributionCoverage:
+    """BACK-7514: get_pr_health asks for attributionCoverage only when told to, and only for GitHub."""
+
+    @staticmethod
+    async def _report(tool, coverage=None, **args):
+        payload = {**PR_HEALTH_PAYLOAD}
+        if coverage is not None:
+            payload["attributionCoverage"] = coverage
+        client = _vcs_client(get_vcs_pr_health=payload)
+        text = await _call(tool, "get_pr_health", {**WINDOW, **args}, client)
+        return text, client
+
+    @staticmethod
+    def _section(text):
+        return text.split("**Coding-assistant attribution of merged pull requests**", 1)[1].split("\n\n", 1)[0]
+
+    @pytest.mark.asyncio
+    async def test_the_flag_reaches_the_client_only_when_asked(self, analytics_tool):
+        _, asked = await self._report(analytics_tool, ATTRIBUTION_COVERAGE, include_attribution_coverage=True)
+        _, declined = await self._report(analytics_tool, include_attribution_coverage=False)
+        _, omitted = await self._report(analytics_tool)
+        assert asked.get_vcs_pr_health.await_args.kwargs == {"include_attribution_coverage": True}
+        assert declined.get_vcs_pr_health.await_args.kwargs == {}
+        assert omitted.get_vcs_pr_health.await_args.kwargs == {}
+
+    @pytest.mark.asyncio
+    async def test_the_flag_travels_beside_the_department_scope(self, analytics_tool):
+        _, client = await self._report(
+            analytics_tool, ATTRIBUTION_COVERAGE, department_id=7, include_attribution_coverage=True
+        )
+        assert client.get_vcs_pr_health.await_args.kwargs == {
+            "department_id": 7,
+            "include_attribution_coverage": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_gitlab_is_refused_before_the_call(self, analytics_tool):
+        client = _vcs_client(get_vcs_pr_health=PR_HEALTH_PAYLOAD)
+        with pytest.raises(ToolError) as exc:
+            await _call(
+                analytics_tool,
+                "get_pr_health",
+                {**WINDOW, "source": "gitlab", "include_attribution_coverage": True},
+                client,
+            )
+        assert exc.value.field == "include_attribution_coverage"
+        assert "only when it is true and source is github" in exc.value.message
+        client.get_vcs_pr_health.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_gitlab_without_the_flag_is_unchanged(self, analytics_tool):
+        client = _vcs_client(get_vcs_pr_health=PR_HEALTH_PAYLOAD)
+        text = await _call(
+            analytics_tool,
+            "get_pr_health",
+            {**WINDOW, "source": "gitlab", "include_attribution_coverage": False},
+            client,
+        )
+        assert client.get_vcs_pr_health.await_args.kwargs == {}
+        assert "Coding-assistant attribution" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_non_boolean_flag_is_refused(self, analytics_tool):
+        with pytest.raises(ToolError) as exc:
+            await analytics_tool.handle_action(
+                "get_pr_health", {**WINDOW, "include_attribution_coverage": "sometimes"}
+            )
+        assert exc.value.field == "include_attribution_coverage"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action, extra",
+        [
+            ("get_pr_health_engineers", {}),
+            ("get_pr_health_prs", {"author": "alice"}),
+            ("get_pr_health_pull_requests", {}),
+            ("get_pr_health_breakdown", {"group_by": "repo"}),
+            ("get_pr_health_queue", {"start_date": None, "end_date": None}),
+            ("get_pr_health_trend", {"start_date": None, "end_date": None}),
+            ("get_pr_health_follow_through", {}),
+            ("get_pr_health_repositories", {"start_date": None, "end_date": None}),
+        ],
+    )
+    async def test_every_other_pr_health_read_refuses_the_flag(self, analytics_tool, action, extra):
+        args = {key: value for key, value in {**WINDOW, **extra}.items() if value is not None}
+        client = _vcs_client()
+        with pytest.raises(ToolError) as exc:
+            await _call(analytics_tool, action, {**args, "include_attribution_coverage": True}, client)
+        assert exc.value.field == "include_attribution_coverage"
+        assert f"{action} does not accept include_attribution_coverage" in exc.value.message
+        assert any("get_pr_health," in suggestion for suggestion in exc.value.suggestions)
+        assert client.method_calls == []
+
+    @pytest.mark.asyncio
+    async def test_the_block_prints_period_counts_assistants_and_platform_codes(self, analytics_tool):
+        text, _ = await self._report(analytics_tool, ATTRIBUTION_COVERAGE, include_attribution_coverage=True)
+        section = self._section(text)
+        assert (
+            "- Counted period: 2026-11-08T00:00:00Z (inclusive) to 2026-12-07T10:00:00Z (exclusive). "
+            "The counts cover only this period, which can be shorter than start_date to end_date"
+        ) in section
+        assert "- Merged pull requests counted (bots and automation excluded): 14" in section
+        assert "- Name at least one coding assistant: 7" in section
+        assert "- Marked AI-assisted, name no coding assistant: 2" in section
+        assert "- Checked, matched no coding assistant: 3" in section
+        assert "- Could not be checked, so no verdict exists: 2" in section
+        assert "  - ClaudeCode: 3\n  - ClaudeCowork: 0\n  - CursorIde: 2" in section
+        assert "(including any the team excluded): 42" in section
+        assert "- Countable from: 2026-11-08T00:00:00Z" in section
+        assert "  - STILL_LOADING (credential 1052, at 2026-12-07T10:00:00Z)" in section
+        assert "  - STARTS_AFTER_RANGE_START\n" in section
+        assert "  - TEAM_CUTOFF_DATE\n  - EXCLUDED_REPOSITORIES" in section
+
+    @pytest.mark.asyncio
+    async def test_nothing_counted_prints_unavailable_never_zero(self, analytics_tool):
+        text, _ = await self._report(
+            analytics_tool, NOTHING_COUNTED_COVERAGE, include_attribution_coverage=True
+        )
+        section = self._section(text)
+        assert "- Counted period: unavailable (inclusive) to unavailable (exclusive)" in section
+        assert "- Counts: unavailable (the platform sends no counts, never zeros" in section
+        assert "(including any the team excluded): unavailable" in section
+        assert "- Countable from: none yet (no GitHub connection can be counted yet)" in section
+        assert "  - GITHUB_NOT_CONNECTED" in section
+        assert "- Team settings that narrow the counts: none reported" in section
+        assert ": 0" not in section
+
+    @pytest.mark.asyncio
+    async def test_a_missing_count_inside_the_counts_is_unavailable(self, analytics_tool):
+        coverage = {**ATTRIBUTION_COVERAGE, "counts": {"total": 5, "named": None}}
+        text, _ = await self._report(analytics_tool, coverage, include_attribution_coverage=True)
+        section = self._section(text)
+        assert "- Name at least one coding assistant: unavailable" in section
+        assert "- By coding assistant: unavailable" in section
+
+    @pytest.mark.asyncio
+    async def test_asked_but_not_returned_says_so(self, analytics_tool):
+        text, _ = await self._report(analytics_tool, include_attribution_coverage=True)
+        assert (
+            "**Coding-assistant attribution of merged pull requests**: the platform did not return "
+            "attributionCoverage for this request."
+        ) in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "returned_coverage",
+        [ATTRIBUTION_COVERAGE, None],
+        ids=["full-block-returned", "key-present-null-as-on-dev"],
+    )
+    async def test_not_asked_prints_no_attribution_section(self, analytics_tool, returned_coverage):
+        client = _vcs_client(
+            get_vcs_pr_health={**PR_HEALTH_PAYLOAD, "attributionCoverage": returned_coverage}
+        )
+        text = await _call(analytics_tool, "get_pr_health", WINDOW, client)
+        assert "Coding-assistant attribution" not in text
+
+    @pytest.mark.asyncio
+    async def test_the_flag_is_advertised_on_the_report_only(self, analytics_tool):
+        capabilities = await analytics_tool._get_tool_capabilities()
+        report = next(c for c in capabilities if "get_pr_health" in c.parameters)
+        assert "include_attribution_coverage" in report.parameters["get_pr_health"]
+        drill_downs = [c for c in capabilities if "get_pr_health_engineers" in c.parameters]
+        assert all(
+            "include_attribution_coverage" not in params
+            for c in drill_downs
+            for params in c.parameters.values()
+        )
+        properties = (await analytics_tool._get_input_schema())["properties"]
+        assert properties["include_attribution_coverage"]["type"] == "boolean"
+        assert "source github only" in properties["include_attribution_coverage"]["description"]
+
+    def test_registry_declares_and_preprocesses_the_flag(self):
+        import inspect
+
+        from src.revenium_mcp_server.tool_configuration import registry as registry_module
+
+        source = inspect.getsource(
+            registry_module.ToolConfigurationRegistry._register_business_analytics_management
+        )
+        assert "include_attribution_coverage: Optional[Union[bool, str]] = None" in source
+        assert '"include_attribution_coverage": include_attribution_coverage' in source
+        boolean_block = source.split("boolean_params = [", 1)[1].split("]", 1)[0]
+        assert '"include_attribution_coverage"' in boolean_block
 
 
 class TestPrHealthAppliedSettingsRendering:

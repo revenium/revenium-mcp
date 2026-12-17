@@ -44,7 +44,7 @@ from src.revenium_mcp_server.tool_configuration.config import ToolConfig
 from src.revenium_mcp_server.tool_configuration.registry import (
     ToolConfigurationRegistry,
 )
-from src.revenium_mcp_server.tools_decomposed.tool_registry import _get_tool_class
+from src.revenium_mcp_server.tools_decomposed.tool_registry import get_tool_class
 from src.revenium_mcp_server.tools_decomposed.workflow_management import WorkflowManager
 from src.revenium_mcp_server.auth.tenant_scope import LOCAL_TENANT_SCOPE
 
@@ -133,7 +133,7 @@ async def _execute(tool_name: str, action: str, args: Dict[str, Any], dry_run: A
         tool_name=tool_name,
         action=action,
         arguments=arguments,
-        tool_class=_get_tool_class(tool_name),
+        tool_class=get_tool_class(tool_name),
     )
 
 
@@ -444,7 +444,7 @@ PREVIEW_ARGUMENTS: Dict[Tuple[str, str], Dict[str, Any]] = {
     },
     ("manage_customers", "validate"): {
         "resource_type": "subscribers",
-        "subscriber_data": {"email": "vq@example.com"},
+        "subscriber_data": {"email": "vq@example.com", "organizationIds": ["o1"]},
     },
     ("manage_subscriptions", "validate"): {
         "subscription_data": {"product_id": "p1", "name": "vq"}
@@ -589,7 +589,7 @@ async def test_a_preview_that_works_today_still_answers_without_writing(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", sorted(DRY_RUN_PREVIEW_ACTIONS))
 async def test_every_preview_action_is_one_its_tool_routes(tool_name):
-    supported = await _get_tool_class(tool_name)()._get_supported_actions()
+    supported = await get_tool_class(tool_name)()._get_supported_actions()
 
     assert DRY_RUN_PREVIEW_ACTIONS[tool_name] <= set(supported)
 
@@ -678,7 +678,7 @@ async def _execute_without_top_level_flag(
         tool_name=tool_name,
         action=action,
         arguments={"action": action, **args},
-        tool_class=_get_tool_class(tool_name),
+        tool_class=get_tool_class(tool_name),
     )
 
 

@@ -22,12 +22,14 @@ import pytest
 
 from revenium_mcp_server.common.error_handling import ToolError
 from revenium_mcp_server.alert_metrics import (
+    BUCKETED_METRICS,
     METRIC_BUCKETS,
     QUALITY_RATE,
     QUALITY_RATE_METRIC_KEY,
     bucket_for_metric,
     bucket_metrics,
     check_metric_rules,
+    quick_reference_metrics,
 )
 from revenium_mcp_server.exceptions import ValidationError
 
@@ -67,6 +69,15 @@ class TestMetricBuckets:
 
     def test_every_bucket_key_is_always_present(self):
         assert set(bucket_metrics([])) == set(METRIC_BUCKETS)
+
+    def test_the_quick_reference_shows_every_bucket(self):
+        """A bucket without a quick-reference name would drop out of the agent summaries."""
+        quick = quick_reference_metrics(bucket_metrics(BUCKETED_METRICS))
+
+        assert len(quick) == len(METRIC_BUCKETS)
+        assert sorted(metric for metrics in quick.values() for metric in metrics) == sorted(
+            BUCKETED_METRICS
+        )
 
     def test_an_unknown_metric_still_lands_somewhere(self):
         """A metric the platform adds tomorrow must not vanish from the capability list."""

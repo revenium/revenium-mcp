@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from ..common.split_tool_guidance import sibling_sentence
 from ..common.tool_surface import domain_for
 from ..common.unknown_arguments import unrecognized_parameter_message
+from ..common.usage_submission import nothing_runs_sentence, without_refused_metering_writes
 
 logger = logging.getLogger(__name__)
 
@@ -249,7 +250,9 @@ def _missing_field_message(field: str, tool_name: str) -> str:
         return head
     if tool_name != domain.write_name:
         return head
-    actions = sorted(domain.write_actions)
+    actions = sorted(without_refused_metering_writes(tool_name, domain.write_actions))
+    if not actions:
+        return f"{head} {nothing_runs_sentence(tool_name)} {sibling_sentence(tool_name)}"
     example = "create" if "create" in actions else actions[0]
     return (
         f"{head} {tool_name} runs: {', '.join(actions)}. For example {tool_name}(action='{example}', ...). "

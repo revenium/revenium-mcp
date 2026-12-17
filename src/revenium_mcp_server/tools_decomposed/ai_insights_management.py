@@ -30,8 +30,11 @@ from ..common.error_handling import (
     ErrorCodes,
     ToolError,
     create_structured_validation_error,
+    raise_refusal,
 )
+from ..common.insights_run_scope import INSIGHTS_RUN_SCOPE
 from ..common.tool_surface import public_tool_for, tool_call
+from ..common.unknown_arguments import NOTHING_SENT
 from ..common.validation import preprocess_boolean_parameters
 from ..introspection.metadata import ToolType
 from .unified_tool_base import ToolBase
@@ -97,6 +100,19 @@ INCLUDE_DESCENDANTS_DESCRIPTION = (
     "the department's own rows. Ignored when filter_department_id is omitted."
 )
 
+IGNORED_CODING_ASSISTANT_SWITCH = "filter_include_coding_assistants"
+
+IGNORED_CODING_ASSISTANT_SWITCH_REASON = (
+    "the platform accepts filterIncludeCodingAssistants for compatibility and ignores it. "
+    f"{INSIGHTS_RUN_SCOPE}"
+)
+
+IGNORED_CODING_ASSISTANT_SWITCH_REFUSAL = (
+    f"Field '{IGNORED_CODING_ASSISTANT_SWITCH}' has no effect on trigger_run: "
+    f"{IGNORED_CODING_ASSISTANT_SWITCH_REASON} Remove {IGNORED_CODING_ASSISTANT_SWITCH} "
+    f"and call trigger_run again.\n\n{NOTHING_SENT}"
+)
+
 
 class AIInsightsManagement(ToolBase):
     """MCP tool wrapping AI Insights public API endpoints."""
@@ -107,7 +123,7 @@ class AIInsightsManagement(ToolBase):
         "Actions: trigger_run (async, returns runId; poll get_run for status), "
         "get_run (slim summary by default; pass slim=False for raw findings), "
         "list_runs (auto-paginated, filterable), submit_feedback, list_feedback, "
-        "list_investigators. Use get_examples() for usage patterns."
+        f"list_investigators. Use get_examples() for usage patterns. {INSIGHTS_RUN_SCOPE}"
     )
     business_category = "AI Cost Intelligence and Recommendations"
     tool_type = ToolType.ANALYTICS
@@ -236,6 +252,19 @@ class AIInsightsManagement(ToolBase):
             value=value,
             suggestions=[f"Pass {field}=true or {field}=false, or omit it"],
             examples={"correct_usage": {field: default}},
+        )
+
+    @staticmethod
+    def _refuse_the_ignored_coding_assistant_switch(arguments: Dict[str, Any]) -> None:
+        """Refuse a run given the switch the platform ignores; None or blank text counts as omitted."""
+        value = arguments.get(IGNORED_CODING_ASSISTANT_SWITCH)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return
+        raise_refusal(
+            IGNORED_CODING_ASSISTANT_SWITCH_REFUSAL,
+            error_code=ErrorCodes.INVALID_PARAMETER,
+            field=IGNORED_CODING_ASSISTANT_SWITCH,
+            value=value,
         )
 
     @staticmethod
@@ -606,6 +635,7 @@ class AIInsightsManagement(ToolBase):
         *,
         ctx: Optional["TenantContext"] = None,
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
+        self._refuse_the_ignored_coding_assistant_switch(arguments)
         period_start = arguments.get("period_start")
         period_end = arguments.get("period_end")
         for field, value in (("period_start", period_start), ("period_end", period_end)):
@@ -620,9 +650,6 @@ class AIInsightsManagement(ToolBase):
         self._refuse_more_days_than_a_run_covers(period_start, period_end)
 
         include_descendants = self._read_yes_no(arguments, "filter_include_descendants", True)
-        include_coding_assistants = self._read_yes_no(
-            arguments, "filter_include_coding_assistants", True
-        )
 
         client = await self.get_client(ctx=ctx)
         result = await client.trigger_recommendation_run(
@@ -635,7 +662,6 @@ class AIInsightsManagement(ToolBase):
             filter_environment=arguments.get("filter_environment", ""),
             filter_department_id=arguments.get("filter_department_id", ""),
             filter_include_descendants=include_descendants,
-            filter_include_coding_assistants=include_coding_assistants,
             exclude_investigator_ids=arguments.get("exclude_investigator_ids"),
         )
         run_id = result.get("runId")
@@ -715,6 +741,11 @@ class AIInsightsManagement(ToolBase):
                 "default_max_results": self.DEFAULT_MAX_RESULTS,
                 "hard_cap_max_results": self.HARD_CAP_MAX_RESULTS,
                 "default_slim_on_get_run": True,
+                "refused_arguments": {
+                    IGNORED_CODING_ASSISTANT_SWITCH: (
+                        f"Refused by trigger_run: {IGNORED_CODING_ASSISTANT_SWITCH_REASON}"
+                    ),
+                },
             },
             action="get_capabilities",
         )
@@ -734,7 +765,7 @@ class AIInsightsManagement(ToolBase):
             "`action=trigger_run`, `period_start=2026-01-01T00:00:00Z`, "
             "`period_end=2026-01-31T23:59:59Z`. Returns immediately with `runId` and "
             "`status=running`. Poll `get_run` until status is one of "
-            "`completed | partial | failed | cancelled`.\n\n"
+            f"`completed | partial | failed | cancelled`. {INSIGHTS_RUN_SCOPE}\n\n"
             f"## Scope a run to one department with {public_tool_for(self.tool_name, 'trigger_run')}\n"
             "`action=trigger_run`, `period_start=...`, `period_end=...`, "
             "`filter_department_id=\"173\"` — a string, per the schema; resolve the id with "
@@ -828,7 +859,6 @@ class AIInsightsManagement(ToolBase):
                     "type": "boolean",
                     "description": INCLUDE_DESCENDANTS_DESCRIPTION,
                 },
-                "filter_include_coding_assistants": {"type": "boolean"},
                 "exclude_investigator_ids": {"type": "array", "items": {"type": "string"}},
                 "slim": {"type": "boolean"},
                 "max_results": {"type": "integer", "minimum": 1, "maximum": 1000},

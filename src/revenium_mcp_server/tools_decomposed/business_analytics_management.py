@@ -161,6 +161,17 @@ AGGREGATION_VALUES = ("TOTAL", "MEAN", "MAXIMUM", "MINIMUM")
 TASK_AGGREGATION_VALUES = ("timeseries", "aggregated")
 
 
+# Decision (BACK-7508): GET /v2/api/billing/monthly-spend, the stored monthly spend
+# ledger, is not adopted yet. This is a deferral, not a refusal.
+#
+# Metered cost for a calendar month is answered today by CALENDAR_RANGE_ACTIONS with
+# start_date/end_date (get_team_costs among them). The ledger would add what metering
+# cannot: provider bills and seat plans inside a month's figure, whether a month is
+# closed or provisional, and adjustments made after the close. Adoption waits until
+# the ledger is in use and its contract has been exercised. Indexed under
+# `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml, where the pin
+# carries a review_after date and the condition for adopting it.
+
 #: The cost actions that take start_date/end_date in place of period.
 CALENDAR_RANGE_ACTIONS = (
     "get_provider_costs",
@@ -698,6 +709,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
    - Thresholds come from the team settings and are echoed in the report; the same settings also hold the cutoff date, excluded repositories, automation patterns and assisted-only default. Read them with get_customers get_pr_health_settings and change them with manage_customers update_pr_health_settings
    - The report lists at most 50 engineers; page through all of them with get_pr_health_engineers
    - Optional department_id narrows every figure to one department (include_descendants=true adds its subtree)
+   - Optional include_attribution_coverage=true (source github only) adds how many merged pull requests name a coding assistant, per assistant, over the period from coverageStart to coverageEnd only, which can be shorter than the requested dates
    - The header echoes the cutoff date and excluded repositories the team settings applied, and the date counts start from (countsSince) when the platform sends it
    - The sync scope is stated when the platform sends it: no VCS credential, or a repository filter that syncs only some repositories, in which case the PR counts cover those repositories while avgCostPerMergedPr still divides the whole team's spend, so it and the estimates read higher
 
@@ -1350,7 +1362,7 @@ window on every page.
 **Parameters** (all required):
 - `source`: `github` or `gitlab`
 - `start_date` / `end_date`: ISO `yyyy-MM-dd`; the window must span fewer than 366 days and `start_date` must not be after `end_date`
-**Optional**: `department_id` narrows every figure to one department of your organization (404 for any other); `include_descendants=true` adds its descendant departments and needs `department_id`.
+**Optional**: `department_id` narrows every figure to one department of your organization (404 for any other); `include_descendants=true` adds its descendant departments and needs `department_id`. `include_attribution_coverage=true` (with `source='github'` only; refused with `gitlab`, and by every other PR-health read) adds the attribution coverage block: how many merged pull requests name a coding assistant, per assistant.
 **Scope**: the team your credentials resolve to, which the server sends with the read — you do not pass one. The PR-health settings are team-addressed and are read with `get_customers` (`get_pr_health_settings`) and changed with `manage_customers` (`update_pr_health_settings`): the `agingDays` and `rottingDays` thresholds (the report echoes the pair it used) plus `cutoffDate` and `excludedRepos`, which narrow which pull requests the figures count at all; `automationPatterns`, which put matching pull requests in the automation bucket; and `assistedOnly`, the team's default view for pricing and listing AI-assisted pull requests only (not a filter on what the report counts).
 **Paging**: the report lists at most 50 engineers. Use `get_pr_health_engineers` for every engineer, `get_pr_health_prs` for one engineer's pull requests and `get_pr_health_pull_requests` for the whole bucketed list.
 **Reading the numbers**:
@@ -1360,6 +1372,7 @@ window on every page.
 - `avgCostPerMergedPr` is the platform's cost basis (the organization's coding-assistant cost divided by every pull request in the window); every dollar figure is a client-side ESTIMATE in USD (priced count x that average, the priced count being the AI-assisted pull requests opened on or after the report's `Priced since`) and is labelled as one
 - the sync scope (`syncScope`) is stated when sent: no VCS credential means zero counts are no data, and a repository filter (or a GitHub App installed on selected repositories) means the counts cover only the synced repositories while `avgCostPerMergedPr` still divides the whole team's spend, so it reads higher
 - the window scopes the closed/merged counts and the cost basis; the open-PR figures reflect the current synced state
+- attribution coverage counts only merges from `coverageStart` to `coverageEnd`, the period every counted GitHub connection has read in full, which can be shorter than `start_date` to `end_date`, so the period is printed beside the counts. The counts are null, never zero, when nothing can be counted, and print as `unavailable`. `byAssistant` lists every assistant present, zero included, and a pull request naming two assistants counts under both. Each entry of what the counts leave out (`lines`) and of the team settings that narrow them (`hoverNotes`) is printed with the platform's own code
 
 ### get_pr_health_engineers
 ```json
@@ -1517,6 +1530,7 @@ window on every page.
 - `trend` is a signed PERCENTAGE-POINT delta against the previous window (current ratio minus previous), so `0.0 pp` means coverage held steady and is a real answer; only a null means there was no prior period
 - each `byProvider` row is named by its `label` (for example `Anthropic Console` or `Claude Enterprise`), or by `provider` when the platform sends no label; `credentialNames` lists the billing credentials the row reports
 - each `byProvider` row's ratio is that row's Revenium-metered spend divided by its billed spend (the same measure as the aggregate, per row); a row `state` of `no-data` means it reported nothing to compare
+- a `byProvider` row's `usage value` (`usageValue`) is what the provider values that row's usage at over the row's comparison period, whether or not it billed for it: usage a seat plan includes is billed at 0 and keeps its value here. It is not part of the metered/billed ratio or `hiddenSpend`, and a row without one prints none (the platform omits it when the provider reports no such value and on a no-overlap row)
 - the aggregate ratio and `hiddenSpend` cover only rows that have a billing credential. A row labelled like "Anthropic API usage, no Console key" is metered usage with no invoice to compare against; connect the key in Revenium's Manage Connections to bring it in
 - no amount carries a currency code: the report does not send one, so figures print bare rather than under an invented denomination
 - coding-assistant usage is a yes/no PRESENCE FLAG, never a dollar figure; `no` does not prove there was none. When the platform sets `codingAssistantUsageUnknown` (the check could not complete), the report or row renders `unknown` instead; an older platform build without that field reports an incomplete check as `no`
@@ -3813,6 +3827,26 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
 - Use `get_capabilities()` to check current status ({action} is listed there)
 """, error_code=ErrorCodes.API_ERROR)
 
+    # Decision (BACK-7515): the skills endpoints built for the Skills page are not
+    # wrapped beside list_skills and get_skill.
+    #
+    # GET /v2/api/skills/has-data and POST /v2/api/skills/telemetry-status, providers,
+    # marketplaces and subscribers are built to drive the page's controls rather than to
+    # answer a question a person asks. has-data is the page's empty-state gate; providers,
+    # marketplaces and subscribers fill its filter dropdowns, and subscribers would also
+    # list people's emails in bulk; telemetry-status answers a boolean of which, in the
+    # spec's words, "False proves nothing: telemetry may be on with no such skill run in
+    # the window". BACK-3092 left the filter-picker dimension lists out the same way.
+    #
+    # POST /v2/api/skills/facts waits instead, a deferral rather than a refusal. It adds
+    # answers list_skills and get_skill cannot give: the share of developers using
+    # skills, active developers, session cost and count, and how skill calls were
+    # started, with department, people and assistant filters. But its figures come from a
+    # different store than list_skills, so the two actions would disagree until that is
+    # understood, and adoption waits until the endpoint's contract has settled.
+    #
+    # Indexed under `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml;
+    # the facts entry carries a review_after date and the condition for adopting it.
     async def _handle_list_skills(
         self, arguments: Dict[str, Any], ctx: Optional["TenantContext"] = None
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
@@ -4132,6 +4166,23 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         "get_pr_health_queue",
         "get_pr_health_follow_through",
     ]
+    # Only the report declares includeAttributionCoverage, and the platform
+    # fills attributionCoverage only when source is github.
+    _PR_HEALTH_ATTRIBUTION_COVERAGE_ACTION: ClassVar[str] = "get_pr_health"
+    _PR_HEALTH_ATTRIBUTION_COVERAGE_SOURCE: ClassVar[str] = "github"
+    _PR_HEALTH_ATTRIBUTION_COVERAGE_USAGE: ClassVar[str] = (
+        "get_pr_health(source='github', start_date='2026-05-17', end_date='2026-08-17', "
+        "include_attribution_coverage=True)"
+    )
+    _PR_HEALTH_ATTRIBUTION_TITLE: ClassVar[str] = "**Coding-assistant attribution of merged pull requests**"
+    _PR_HEALTH_ATTRIBUTION_COUNT_LABELS: ClassVar[List[Tuple[str, str]]] = [
+        ("total", "Merged pull requests counted (bots and automation excluded)"),
+        ("named", "Name at least one coding assistant"),
+        ("assistedUnnamed", "Marked AI-assisted, name no coding assistant"),
+        ("matchedNothing", "Checked, matched no coding assistant"),
+        ("undetermined", "Could not be checked, so no verdict exists"),
+    ]
+    _PR_HEALTH_ATTRIBUTION_UNAVAILABLE: ClassVar[str] = "unavailable"
     # Upstream cap on the repository list; excluded repositories are appended past it.
     _PR_HEALTH_MAX_REPOSITORIES: ClassVar[int] = 2000
     # departmentId is an int64 upstream.
@@ -4303,7 +4354,43 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
                 ],
                 examples={"usage": self._VCS_ACTION_USAGE[action]},
             )
+        if action != self._PR_HEALTH_ATTRIBUTION_COVERAGE_ACTION:
+            self._reject_attribution_coverage_argument(arguments, action)
         return {name: value for name, value in scope.items() if value is not None}
+
+    def _reject_attribution_coverage_argument(self, arguments: Dict[str, Any], action: str) -> None:
+        value = arguments.get("include_attribution_coverage")
+        if value is None:
+            return
+        raise create_structured_validation_error(
+            message=f"{action} does not accept include_attribution_coverage",
+            field="include_attribution_coverage",
+            value=value,
+            suggestions=[
+                f"Use include_attribution_coverage on {self._PR_HEALTH_ATTRIBUTION_COVERAGE_ACTION}, "
+                "the only PR-health read that returns attribution coverage",
+            ],
+            examples={"usage": self._PR_HEALTH_ATTRIBUTION_COVERAGE_USAGE},
+        )
+
+    def _validate_attribution_coverage_request(self, arguments: Dict[str, Any], source: str) -> bool:
+        """Whether get_pr_health asks for attributionCoverage; refused where it cannot come back."""
+        requested = self._validate_optional_bool(arguments, "include_attribution_coverage")
+        if requested and source != self._PR_HEALTH_ATTRIBUTION_COVERAGE_SOURCE:
+            raise create_structured_validation_error(
+                message=(
+                    f"include_attribution_coverage needs source='{self._PR_HEALTH_ATTRIBUTION_COVERAGE_SOURCE}': "
+                    "the platform returns attribution coverage only when it is true and source is github"
+                ),
+                field="include_attribution_coverage",
+                value=requested,
+                suggestions=[
+                    "Pass source='github' to read attribution coverage",
+                    f"Drop include_attribution_coverage for the {source} report",
+                ],
+                examples={"usage": self._PR_HEALTH_ATTRIBUTION_COVERAGE_USAGE},
+            )
+        return requested is True
 
     def _validate_vcs_choice(
         self, arguments: Dict[str, Any], field: str, choices: List[str], action: str
@@ -4576,6 +4663,7 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         start_date: str,
         end_date: str,
         scope: Optional[Dict[str, Any]] = None,
+        attribution_requested: bool = False,
     ) -> List[str]:
         raw_totals = report.get("totals")
         totals: Dict[str, Any] = raw_totals if isinstance(raw_totals, dict) else {}
@@ -4583,6 +4671,8 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         lines.extend(self._render_pr_health_sync_scope(report.get("syncScope"), report.get("source") or source))
         lines.extend(["", *self._render_pr_health_totals(totals, self._render_priced_since(report))])
         lines.extend(self._render_pr_health_causes(report.get("causes")))
+        if attribution_requested:
+            lines.extend(["", *self._render_attribution_coverage(report.get("attributionCoverage"))])
         lines.extend([
             "",
             *self._render_pr_health_engineers_section(report, source, start_date, end_date, scope),
@@ -4619,6 +4709,82 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
             for row in rows
         )
         return lines
+
+    def _render_attribution_coverage(self, coverage: Any) -> List[str]:
+        if not isinstance(coverage, dict):
+            return [
+                f"{self._PR_HEALTH_ATTRIBUTION_TITLE}: the platform did not return attributionCoverage "
+                "for this request."
+            ]
+        return [
+            self._PR_HEALTH_ATTRIBUTION_TITLE,
+            self._render_attribution_period(coverage),
+            *self._render_attribution_counts(coverage.get("counts")),
+            f"- Repositories the counted connections cover (including any the team excluded): "
+            f"{self._render_attribution_count(coverage.get('repositoryCount'))}",
+            f"- Countable from: {coverage.get('countsAvailableFrom') or 'none yet (no GitHub connection can be counted yet)'}",
+            *self._render_attribution_entries(
+                "What the counts leave out", coverage.get("lines"), self._render_attribution_line
+            ),
+            *self._render_attribution_entries(
+                "Team settings that narrow the counts", coverage.get("hoverNotes"), str
+            ),
+        ]
+
+    def _render_attribution_period(self, coverage: Dict[str, Any]) -> str:
+        unavailable = self._PR_HEALTH_ATTRIBUTION_UNAVAILABLE
+        return (
+            f"- Counted period: {coverage.get('coverageStart') or unavailable} (inclusive) to "
+            f"{coverage.get('coverageEnd') or unavailable} (exclusive). The counts cover only this "
+            "period, which can be shorter than start_date to end_date"
+        )
+
+    def _render_attribution_counts(self, counts: Any) -> List[str]:
+        if not isinstance(counts, dict):
+            return [
+                f"- Counts: {self._PR_HEALTH_ATTRIBUTION_UNAVAILABLE} (the platform sends no counts, "
+                "never zeros, when nothing is counted or the period is empty)"
+            ]
+        lines = [
+            f"- {label}: {self._render_attribution_count(counts.get(field))}"
+            for field, label in self._PR_HEALTH_ATTRIBUTION_COUNT_LABELS
+        ]
+        by_assistant = counts.get("byAssistant")
+        if not isinstance(by_assistant, dict):
+            lines.append(f"- By coding assistant: {self._PR_HEALTH_ATTRIBUTION_UNAVAILABLE}")
+            return lines
+        lines.append("- By coding assistant (a pull request naming two assistants counts under both):")
+        lines.extend(
+            f"  - {assistant}: {self._render_attribution_count(count)}"
+            for assistant, count in by_assistant.items()
+        )
+        return lines
+
+    def _render_attribution_count(self, value: Any) -> str:
+        if isinstance(value, bool) or not isinstance(value, int):
+            return self._PR_HEALTH_ATTRIBUTION_UNAVAILABLE
+        return str(value)
+
+    @staticmethod
+    def _render_attribution_entries(
+        heading: str, entries: Any, render: Callable[[Any], str]
+    ) -> List[str]:
+        rows = entries if isinstance(entries, list) else []
+        if not rows:
+            return [f"- {heading}: none reported"]
+        return [f"- {heading}:", *(f"  - {render(entry)}" for entry in rows)]
+
+    @staticmethod
+    def _render_attribution_line(line: Any) -> str:
+        if not isinstance(line, dict):
+            return str(line)
+        details = [
+            f"credential {line['credentialId']}" if line.get("credentialId") is not None else None,
+            f"at {line['at']}" if line.get("at") else None,
+        ]
+        detail_text = ", ".join(detail for detail in details if detail)
+        code = line.get("code") or "unknown"
+        return f"{code} ({detail_text})" if detail_text else str(code)
 
     def _render_assisted_share(self, totals: Dict[str, Any], key: str) -> str:
         """The AI-assisted subset of one total, or nothing when the platform did not send it."""
@@ -4746,12 +4912,18 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle get_pr_health — aging/rotting open PRs and closed-unmerged waste."""
         source, start_date, end_date, scope = self._validate_pr_health_request(arguments)
+        attribution_requested = self._validate_attribution_coverage_request(arguments, source)
+        attribution_arg = {"include_attribution_coverage": True} if attribution_requested else {}
         return await self._run_vcs_read(
             "get_pr_health",
             "PR Health",
             self._PR_HEALTH_RULES,
-            lambda client: client.get_vcs_pr_health(source, start_date, end_date, **scope),
-            lambda report: self._render_pr_health_report(report, source, start_date, end_date, scope),
+            lambda client: client.get_vcs_pr_health(
+                source, start_date, end_date, **scope, **attribution_arg
+            ),
+            lambda report: self._render_pr_health_report(
+                report, source, start_date, end_date, scope, attribution_requested
+            ),
             ctx,
         )
 
@@ -5072,6 +5244,7 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         """Handle get_pr_health_repositories — the repositories PR Health can see or exclude."""
         action = "get_pr_health_repositories"
         source = self._validate_vcs_source(arguments, action)
+        self._reject_attribution_coverage_argument(arguments, action)
         return await self._run_vcs_read(
             action,
             "PR Health Repositories",
@@ -6039,6 +6212,12 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         "spend outside the comparison. To compare it with an invoice, connect that "
         "provider's key in Revenium's Manage Connections."
     )
+    _COVERAGE_USAGE_VALUE_NOTE: ClassVar[str] = (
+        "A row's usage value is what the provider values that row's usage at over the "
+        "row's comparison period, whether or not it billed for it: usage a seat plan "
+        "includes is billed at 0 and keeps its value here. It is not part of the "
+        "metered/billed ratio or of hidden spend."
+    )
     # transform is a comma-separated list of what reshaped the metered row sums
     # before they were reported. Printing the bare tokens would hide a reshaped
     # figure behind a word the reader cannot decode, so each one is spelled out.
@@ -6585,6 +6764,7 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
             # Set by any rendered row that reports no billing credential, so the
             # explanation is printed only where a reader can see the label.
             uncredentialed_row_seen = False
+            usage_value_row_seen = False
             lines.extend(["", "**By provider**"])
             if not rows:
                 # The row ratio note explains columns that are not about to be printed.
@@ -6605,6 +6785,10 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
                     f"metered={self._render_coverage_amount(row.get('metered'))}",
                     f"billed={self._render_coverage_amount(row.get('billing'))}",
                 ]
+                usage_value = row.get("usageValue")
+                if usage_value is not None:
+                    parts.append(f"usage value={self._render_coverage_amount(usage_value)}")
+                    usage_value_row_seen = True
                 if self._reports_coding_assistant_check(row):
                     parts.append(
                         f"coding-assistant usage: {self._render_coding_assistant_presence(row)}"
@@ -6633,6 +6817,8 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
                 )
             if uncredentialed_row_seen:
                 lines.append(self._COVERAGE_NO_CREDENTIAL_NOTE)
+            if usage_value_row_seen:
+                lines.append(self._COVERAGE_USAGE_VALUE_NOTE)
 
             return [TextContent(type="text", text="\n".join(lines))]
 
@@ -8233,6 +8419,10 @@ If you're seeing this error, please report it as it indicates a reliability issu
                     "type": "boolean",
                     "description": "Keep only AI-assisted pull requests on get_pr_health_engineers, get_pr_health_prs, get_pr_health_pull_requests, get_pr_health_breakdown, get_pr_health_queue and get_pr_health_follow_through",
                 },
+                "include_attribution_coverage": {
+                    "type": "boolean",
+                    "description": "get_pr_health with source github only: also return how many merged pull requests name a coding assistant, per assistant, over the period from coverageStart to coverageEnd only, which can be shorter than the requested dates",
+                },
                 "granularity": {
                     "type": "string",
                     "enum": ["window", "day", "week", "month"],
@@ -8628,11 +8818,16 @@ If you're seeing this error, please report it as it indicates a reliability issu
                         "start_date": "str (required, yyyy-MM-dd)",
                         "end_date": "str (required, yyyy-MM-dd)",
                         **self._PR_HEALTH_DEPARTMENT_CAPABILITY_PARAMS,
+                        "include_attribution_coverage": (
+                            "bool (optional, source github only; adds how many merged pull requests "
+                            "name a coding assistant, per assistant)"
+                        ),
                     },
                 },
                 examples=[
                     "get_pr_health(source='github', start_date='2026-05-17', end_date='2026-08-17')",
                     "get_pr_health(source='gitlab', start_date='2026-08-01', end_date='2026-08-26')",
+                    self._PR_HEALTH_ATTRIBUTION_COVERAGE_USAGE,
                 ],
                 limitations=[
                     "Covers the team the caller's credentials resolve to, sent with the read; the caller does not pass one",

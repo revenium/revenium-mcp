@@ -17,11 +17,12 @@ except ImportError:
 
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
+from ..alert_metrics import format_alert_value
 from ..alert_operators import OPERATOR_LABELS, threshold_is_percentage
 from ..analytics_window import CalendarRangeError, utc_instant_bounds
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.error_handling import ErrorCodes, ToolError
-from ..common.money import is_finite_number, render_rounded_amount, render_rounded_dollars
+from ..common.money import is_finite_number, render_rounded_amount
 from ..common.unapplied_filter import unapplied_filter_note
 from ..common.validation import apply_filter_allowlist, sent_text_filter
 from ..date_parser import DEFAULT_WINDOW_DAYS, DateRangeParser
@@ -149,21 +150,6 @@ except ImportError:
             raise ValidationError("Invalid alert ID", field="alert_id", value=alert_id)
         return str(alert_id.strip())
 
-
-
-def format_alert_value(value: float, metric_type: str) -> str:
-    """One alert value: a cost metric through render_rounded_dollars (cents from a dollar up,
-    six decimals below); anything else through render_rounded_amount (six decimals, or two
-    significant digits when smaller) with thousands separators.
-
-    No K or M shortening: a $1,023.49 overshoot of a $1,000 limit must not
-    read 1.0K beside "> 1.0K".
-    """
-    if "COST" in metric_type:
-        return render_rounded_dollars(value)
-    if float(value).is_integer():
-        return f"{int(value):,}"
-    return render_rounded_amount(value, min_decimals=0, grouped=True)
 
 
 def _window_line(start: Optional[str], end: Optional[str], note: str = "") -> str:

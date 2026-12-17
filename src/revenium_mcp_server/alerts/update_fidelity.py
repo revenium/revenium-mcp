@@ -18,7 +18,7 @@ from typing import (
     Tuple,
 )
 
-from ..alert_metrics import check_metric_rules, is_quality_rate
+from ..alert_metrics import METRIC_BUCKETS, check_metric_rules, is_quality_rate
 from ..alert_operators import (
     ACCEPTED_OPERATORS,
     CHANGE_OPERATORS,
@@ -31,8 +31,11 @@ from ..alert_operators import (
     normalize_filter_operator,
     rejected_operator_message,
 )
-from ..client import ReveniumClient
+from ..change_reason_contract import CHANGE_REASON_FIELD
+from ..client import ReveniumAPIError, ReveniumClient
 from ..common.error_handling import ErrorCodes, ToolError, create_structured_validation_error
+from ..common.person_confirmation import CONFIRM_PERSON_FIELD
+from ..models import MetricType
 
 # A flat `period` takes what periodDuration takes for that alert type and data source:
 # the budget periods of create_cumulative_usage_alert, the windows a threshold or
@@ -72,21 +75,91 @@ GROUP_BY_DIMENSIONS = (
     "TASK_TYPE", "TOOL", "WORKSPACE", "API_KEY", "MODEL_MAKER", "DEPARTMENT",
 )
 ALERT_FILTER_DIMENSIONS = GROUP_BY_DIMENSIONS
-# ToolAlertValidator.refuseToolScopeOnAiMetric (hypercurrent release/v2.29.0).
-TOOL_DIMENSION_METRICS = ("TOOL_COST", "TOOL_CALL_COUNT")
-_TOOL_METRICS = " or ".join(TOOL_DIMENSION_METRICS)
-TOOL_DIMENSION_SCOPE = f"only on a {_TOOL_METRICS} rule"
-TOOL_SCOPE_RULE = (
-    f"A TOOL grouping or filter works {TOOL_DIMENSION_SCOPE}; on any other metric it is "
-    "refused before the request."
-)
-_TOOL_METRICS_NOT_ACCEPTED = (
-    f"{' and '.join(TOOL_DIMENSION_METRICS)} are not in the metric list this server accepts yet"
-)
 
 
 def _either(names: Sequence[str]) -> str:
     return f"{', '.join(names[:-1])} or {names[-1]}" if len(names) > 1 else names[0]
+
+
+TOOL_DIMENSION_METRICS = METRIC_BUCKETS["tool_metrics"]
+# ToolAlertValidator.TOOL_ALERT_TYPES and EnforceableMetricType.TOOL_EVENT_SCOPES
+# (hypercurrent release/v2.29.0).
+TOOL_METRIC_ALERT_TYPES = ("THRESHOLD", "CUMULATIVE_USAGE")
+TOOL_METRIC_SCOPES = ("TOOL", "AGENT", "PRODUCT")
+_TOOL_METRICS = " or ".join(TOOL_DIMENSION_METRICS)
+# AlertFeatureFlags.TOOL_METRICS_ENABLED, and what ToolAlertValidator.requireFlagOn answers
+# (HTTP 422) when it is off for the organization.
+TOOL_METRICS_FLAG = "alert-tool-metrics-enabled"
+TOOL_METRICS_FLAG_REFUSAL = "Alerts on tool usage are not switched on for this organization"
+
+
+def refuses_tool_metrics_for_the_organization(error: Exception) -> bool:
+    """Whether ``error`` is the platform's refusal of a tool rule while the organization's switch is off.
+
+    That UnprocessableEntityException carries no code, so its message is all that
+    tells it apart from the other 422s an alert write can get.
+    """
+    return (
+        isinstance(error, ReveniumAPIError)
+        and error.status_code == 422
+        and error.platform_message.strip() == TOOL_METRICS_FLAG_REFUSAL
+    )
+
+
+_TOOL_METRICS_NOTE = (
+    f"{' and '.join(TOOL_DIMENSION_METRICS)} count tool events, not AI calls: TOOL_COST is the "
+    "charge of the tool calls in dollars, TOOL_CALL_COUNT how many there were. A rule on either "
+    f"takes only {_either(TOOL_METRIC_ALERT_TYPES)}, on metered data (dataSource SDK), and "
+    f"groups and filters only by {_either(TOOL_METRIC_SCOPES)}. Tool metrics are switched on "
+    f"per organization ({TOOL_METRICS_FLAG}): where they are off, creating a tool rule, "
+    "switching a rule to a tool metric or giving one its first TOOL filter is refused with "
+    f"HTTP 422 \"{TOOL_METRICS_FLAG_REFUSAL}\"; a tool rule the organization already has "
+    "can still be renamed, switched on or off, or have its threshold changed."
+)
+
+
+def _tool_scope_rule(tool_metrics: Sequence[str]) -> str:
+    return (
+        f"A TOOL grouping or filter works only on a {' or '.join(tool_metrics)} rule; on any "
+        "other metric it is refused before the request."
+    )
+
+
+TOOL_SCOPE_RULE = _tool_scope_rule(TOOL_DIMENSION_METRICS)
+_TOOL_METRICS_NOT_ACCEPTED = (
+    f"{' and '.join(TOOL_DIMENSION_METRICS)} are not in the metric list this server accepts yet"
+)
+_TOOL_METRIC_EXAMPLE = (
+    'create(anomaly_data={"name": "Web search spend", "alertType": "CUMULATIVE_USAGE", '
+    '"metricType": "TOOL_COST", "operatorType": "GREATER_THAN", "threshold": 50, '
+    '"periodDuration": "MONTHLY", "filters": [{"dimension": "TOOL", "operator": "IS", '
+    '"value": "web_search"}]})\n'
+    'create(anomaly_data={"name": "Tool calls per agent", "alertType": "THRESHOLD", '
+    '"metricType": "TOOL_CALL_COUNT", "operatorType": "GREATER_THAN", "threshold": 1000, '
+    '"periodDuration": "DAILY", "groupBy": "AGENT"})'
+)
+
+
+@dataclass(frozen=True)
+class ToolMetricGuidance:
+    """What the capabilities and the alert schema say about a rule on a tool metric."""
+
+    note: str
+    example: str
+    usage_pattern: Mapping[str, Any]
+
+
+_TOOL_METRIC_GUIDANCE = ToolMetricGuidance(
+    note=_TOOL_METRICS_NOTE,
+    example=_TOOL_METRIC_EXAMPLE,
+    usage_pattern={
+        "alert_types": list(TOOL_METRIC_ALERT_TYPES),
+        "group_by_and_filter_dimensions": list(TOOL_METRIC_SCOPES),
+        "operators": ["GREATER_THAN", "GREATER_THAN_OR_EQUAL_TO"],
+        "typical_values": "TOOL_COST in dollars, TOOL_CALL_COUNT in tool calls",
+        "description": _TOOL_METRICS_NOTE,
+    },
+)
 
 
 # MakerHostFilterRules (hypercurrent release/v2.29.0): a MODEL_MAKER row takes only
@@ -559,9 +632,28 @@ def _accepted_tool_metrics() -> List[str]:
     return [metric for metric in TOOL_DIMENSION_METRICS if metric in platform_metric_types()]
 
 
+def advertised_metrics(metrics: Iterable[str]) -> List[str]:
+    """``metrics`` in order, less any tool metric the metric list does not accept."""
+    accepted = _accepted_tool_metrics()
+    return [metric for metric in metrics if metric not in TOOL_DIMENSION_METRICS or metric in accepted]
+
+
+def advertised_metric_types() -> List[str]:
+    """The ``MetricType`` names a capability, schema or summary answer publishes."""
+    return advertised_metrics(metric.value for metric in MetricType)
+
+
+def tool_metric_guidance() -> Optional[ToolMetricGuidance]:
+    """The tool-rule guidance while every tool metric is accepted, else ``None``."""
+    if len(_accepted_tool_metrics()) == len(TOOL_DIMENSION_METRICS):
+        return _TOOL_METRIC_GUIDANCE
+    return None
+
+
 def tool_dimension_note() -> str:
-    if _accepted_tool_metrics():
-        return TOOL_SCOPE_RULE
+    usable = _accepted_tool_metrics()
+    if usable:
+        return _tool_scope_rule(usable)
     return (
         f"{TOOL_SCOPE_RULE} {_TOOL_METRICS_NOT_ACCEPTED}, so a TOOL rule can be neither "
         "created nor updated through the MCP."
@@ -593,6 +685,47 @@ def _check_tool_scope_on_ai_metric(alert: Mapping[str, Any], _stored: Any) -> Op
             (_tool_scope_remedy("Filter by TOOL", "send filters without it"),),
         )
     return None
+
+
+def _check_tool_metric_alert_type(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
+    alert_type = alert.get("alertType")
+    if not _counts_tool_events(alert) or alert_type is None or alert_type in TOOL_METRIC_ALERT_TYPES:
+        return None
+    return RuleBreach(
+        "alertType",
+        alert_type,
+        f"{alert['metricType']} supports only {' and '.join(TOOL_METRIC_ALERT_TYPES)} alerts",
+        (f"Use alertType {_either(TOOL_METRIC_ALERT_TYPES)} for a tool metric",),
+        accepted=TOOL_METRIC_ALERT_TYPES,
+    )
+
+
+def _check_tool_metric_filters(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
+    if not _counts_tool_events(alert):
+        return None
+    outside = next((name for name in _filter_dimensions(alert) if name not in TOOL_METRIC_SCOPES), None)
+    if outside is None:
+        return None
+    return RuleBreach(
+        "filters",
+        outside,
+        f"{alert['metricType']} alerts can filter only by {', '.join(TOOL_METRIC_SCOPES)}; got {outside}",
+        (f"Filter a tool metric on {_either(TOOL_METRIC_SCOPES)} only",),
+        accepted=TOOL_METRIC_SCOPES,
+    )
+
+
+def _check_tool_metric_group_by(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
+    group_by = alert.get("groupBy")
+    if not _counts_tool_events(alert) or group_by is None or group_by in TOOL_METRIC_SCOPES:
+        return None
+    return RuleBreach(
+        "groupBy",
+        group_by,
+        f"Alerts on tool usage support grouping only by {', '.join(TOOL_METRIC_SCOPES)}; got {group_by}",
+        (f"Group a tool metric by {_either(TOOL_METRIC_SCOPES)}, or leave groupBy out",),
+        accepted=TOOL_METRIC_SCOPES,
+    )
 
 
 def _check_quality_rate(alert: Mapping[str, Any], stored: Any) -> Optional[RuleBreach]:
@@ -768,6 +901,18 @@ PLATFORM_ALERT_RULES: Tuple[PlatformRule, ...] = (
         frozenset({"metricType", "groupBy", "filters"}), _check_tool_scope_on_ai_metric,
     ),
     PlatformRule(
+        "tool metric alert type", f"{_TOOL_VALIDATOR} TOOL_ALERT_TYPES",
+        frozenset({"metricType", "alertType"}), _check_tool_metric_alert_type,
+    ),
+    PlatformRule(
+        "tool metric filter dimension", f"{_TOOL_VALIDATOR} TOOL_EVENT_SCOPES",
+        frozenset({"metricType", "filters"}), _check_tool_metric_filters,
+    ),
+    PlatformRule(
+        "tool metric groupBy", f"{_REGISTRY} groupableDimensions (TOOL_EVENT_SCOPES)",
+        frozenset({"metricType", "groupBy"}), _check_tool_metric_group_by,
+    ),
+    PlatformRule(
         "QUALITY_RATE rule",
         f"{_SERVICE} validateQualityRateRule (minSampleCount off QUALITY_RATE: stricter than the platform)",
         frozenset({"metricType", "alertType", "groupBy", "filters", "minSampleCount"}), _check_quality_rate,
@@ -933,23 +1078,37 @@ def _is_empty(field: str, value: Any) -> bool:
     return _normalized(field, value) in (None, [])
 
 
+# Write-only on the platform's alert: never returned, so neither the update answer
+# nor a fresh read can confirm them, and no stored value can match them.
+WRITE_ONLY_ALERT_FIELDS = frozenset({CHANGE_REASON_FIELD, CONFIRM_PERSON_FIELD})
+
+# Read-only and worked out afresh for each answer: an echoed read carries values the
+# platform recomputes rather than stores, so no alert write sends them.
+RECOMPUTED_ALERT_FIELDS = frozenset({"billingData", "warnings"})
+
+
+def without_recomputed_fields(alert: Mapping[str, Any]) -> Dict[str, Any]:
+    """A copy of ``alert`` without the fields the platform recomputes on every answer."""
+    return {field: value for field, value in alert.items() if field not in RECOMPUTED_ALERT_FIELDS}
+
+
 # Sent fields the update cannot confirm from what the platform echoes back.
-UNVERIFIED_UPDATE_FIELDS = frozenset(
-    {
-        # The alert reads only count webhookConfigurations; whether the platform echoes
-        # the ids it was sent or resolved webhook objects has not been established.
-        "webhookConfigurations",
-        # Write-only on the platform's alert: never returned, so neither the update
-        # answer nor a fresh read can confirm it.
-        "changeReason",
-        # Stamped by the platform on every write, so a caller that echoes a read alert
-        # back sends values the platform replaces by design.
-        "createdAt",
-        "updatedAt",
-        "created",
-        "updated",
-        "_links",
-    }
+UNVERIFIED_UPDATE_FIELDS = (
+    WRITE_ONLY_ALERT_FIELDS
+    | frozenset(
+        {
+            # The alert reads only count webhookConfigurations; whether the platform echoes
+            # the ids it was sent or resolved webhook objects has not been established.
+            "webhookConfigurations",
+            # Stamped by the platform on every write, so a caller that echoes a read alert
+            # back sends values the platform replaces by design.
+            "createdAt",
+            "updatedAt",
+            "created",
+            "updated",
+            "_links",
+        }
+    )
 )
 
 # The platform's alert has no tags field.

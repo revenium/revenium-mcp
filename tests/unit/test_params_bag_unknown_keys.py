@@ -147,6 +147,12 @@ class TestSuggestion:
             == "input_tokens"
         )
 
+    def test_the_snake_case_spelling_wins_among_several_accepted_casings(self):
+        assert suggest_parameter("TaskType", ["tasktype", "task_type"]) == "task_type"
+
+    def test_another_casing_of_a_snake_case_name_is_named(self):
+        assert suggest_parameter("hard_limit", ["name", "hardLimit"]) == "hardLimit"
+
 
 @pytest.mark.asyncio
 class TestSubmitRefusesBeforeAnyRequest:

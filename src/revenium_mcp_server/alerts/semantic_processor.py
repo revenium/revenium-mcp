@@ -9,6 +9,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from loguru import logger
 
+from ..alert_metrics import is_money_metric
 from ..common.error_handling import create_structured_validation_error
 from ..config_store import default_notification_email
 
@@ -27,6 +28,15 @@ PER_SECOND_UNIT = re.compile(
 PER_SECOND_COUNTERPARTS = {
     "TOKENS_PER_MINUTE": "TOKENS_PER_SECOND",
     "REQUESTS_PER_MINUTE": "REQUESTS_PER_SECOND",
+}
+
+TOOL_METRIC_PHRASES: Dict[str, str] = {
+    "tool cost": "TOOL_COST",
+    "tool costs": "TOOL_COST",
+    "tool spend": "TOOL_COST",
+    "tool spending": "TOOL_COST",
+    "tool calls": "TOOL_CALL_COUNT",
+    "tool call count": "TOOL_CALL_COUNT",
 }
 
 
@@ -51,8 +61,6 @@ _MULTIPLIER = re.compile(rf"\s*({_MULTIPLIER_WORDS})\b", re.IGNORECASE)
 _PERCENT_SUFFIX = r"\s*(?:%|(?:percent|pct)\b)"
 _PERCENT_AFTER_NUMBER = re.compile(_PERCENT_SUFFIX, re.IGNORECASE)
 
-
-_MONEY_METRICS = frozenset({"TOTAL_COST", "COST_PER_TRANSACTION"})
 
 _STANDS_APART = r"(?!\w|-(?!dollar))"
 # Must stay the last deciding pattern so money, percent, comparison and count words keep priority.
@@ -258,6 +266,7 @@ class AlertSemanticProcessor:
             "input tokens": "INPUT_TOKEN_COUNT",
             "output tokens": "OUTPUT_TOKEN_COUNT",
             "cached tokens": "CACHED_TOKEN_COUNT",
+            **TOOL_METRIC_PHRASES,
             # Common variations - FIXED: Use uppercase API format
             "total spending": "TOTAL_COST",
             "total costs": "TOTAL_COST",
@@ -938,7 +947,7 @@ class AlertSemanticProcessor:
                 threshold = _plain_number(threshold)
             if alert_data.get("is_percentage"):
                 parts.append(f"{op_text} {threshold}%")
-            elif alert_data.get("metric") in _MONEY_METRICS:
+            elif is_money_metric(alert_data.get("metric")):
                 parts.append(f"{op_text} ${threshold}")
             else:
                 parts.append(f"{op_text} {threshold}")

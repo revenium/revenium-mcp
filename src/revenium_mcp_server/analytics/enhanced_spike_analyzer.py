@@ -56,6 +56,10 @@ API_KEY_CAP_NOTE = (
     f"the window and combines the rest as {ANALYTICS_API_KEY_ROLLUP_GROUP}, which is "
     f"not compared, so a new key outside the {ANALYTICS_API_KEY_CAP} is not reported"
 )
+OVERLAPPING_DIMENSIONS_NOTE = (
+    "The dimensions below are different cuts of the same calls, so their dollar "
+    "figures overlap and are not added together."
+)
 
 # New-entity detection compares the window with the period of the same length
 # just before it, but never with less than COMPARISON_FLOOR, so an agent idle
@@ -746,7 +750,6 @@ class EnhancedSpikeAnalyzer:
         # Group entities by type
         entities_by_type: Dict[str, Dict[str, Any]] = {}
         total_new_entities = len(new_entities)
-        total_cost_impact = sum(entity.total_cost_impact for entity in new_entities)
 
         for entity in sorted(new_entities, key=lambda item: item.total_cost_impact, reverse=True):
             entity_type = entity.entity_type
@@ -785,16 +788,15 @@ class EnhancedSpikeAnalyzer:
 
         all_types = [entity.introduction_type for entity in new_entities]
         new_count = all_types.count(NEW_ENTITY)
+        headline = f"Detected {_new_and_activated(all_types, 'cost source')}."
+        if len(entities_by_type) > 1:
+            headline = f"{headline} {OVERLAPPING_DIMENSIONS_NOTE}"
         return {
             "new_entities_detected": total_new_entities,
             "new_entities_new_count": new_count,
             "new_entities_activated_count": total_new_entities - new_count,
-            "new_entities_total_cost_impact": total_cost_impact,
             "new_entities_by_type": entities_by_type,
-            "new_entity_summary": (
-                f"Detected {_new_and_activated(all_types, 'cost source')} with "
-                f"{format_currency(total_cost_impact)} in the recent part"
-            ),
+            "new_entity_summary": headline,
         }
 
     def _generate_recommendations(

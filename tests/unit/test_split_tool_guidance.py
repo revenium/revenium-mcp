@@ -35,7 +35,7 @@ from src.revenium_mcp_server.tool_configuration.config import ToolConfig
 from src.revenium_mcp_server.tool_configuration.registry import (
     ToolConfigurationRegistry,
 )
-from src.revenium_mcp_server.tools_decomposed.tool_registry import _get_tool_class
+from src.revenium_mcp_server.tools_decomposed.tool_registry import get_tool_class
 from tests.unit._registered_tool_harness import answer_text, isolate_server_settings
 
 LOCAL_DEAD_PLATFORM = "http://127.0.0.1:9"
@@ -58,7 +58,7 @@ def _split_ids(domain: ToolDomain) -> str:
 
 async def _advertised(domain: ToolDomain) -> List[str]:
     return list(
-        await _get_tool_class(domain.key)(ucm_helper=None)._get_supported_actions()
+        await get_tool_class(domain.key)(ucm_helper=None)._get_supported_actions()
     )
 
 
@@ -215,7 +215,7 @@ async def test_tool_metadata_agent_summary_names_the_tool_asked_about(
     isolate_server_settings(monkeypatch, "env")
     domain = domain_for(public_name)
     await introspection_integration.register_tool_metadata(
-        domain.key, _get_tool_class(domain.key)
+        domain.key, get_tool_class(domain.key)
     )
 
     result = await tool_introspection_service._handle_get_tool_metadata(

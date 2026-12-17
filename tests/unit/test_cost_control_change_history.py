@@ -62,6 +62,7 @@ DECLARED_SAMPLES = {
     "control_data": {"name": "x"},
     "filters": {"query": "x"},
     "include_advisory": True,
+    "include_notify_only": True,
     "parent_department_id": 173,
     "parent_org_unit_id": 173,
 }

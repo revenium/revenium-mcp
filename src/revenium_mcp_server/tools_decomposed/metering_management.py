@@ -34,13 +34,21 @@ from loguru import logger
 
 from mcp.types import TextContent, ImageContent, EmbeddedResource
 
-from ..auth import AuthenticationError
+from ..auth import AuthenticationError, auth_mode
 from ..client import ReveniumAPIError, ReveniumClient
 from ..agent_friendly import UnifiedResponseFormatter
 from ..auth.tenant_scope import TenantScope, tenant_scope
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..common.tool_surface import public_tool_for, tool_call
 from ..common.tenant_scoped_store import TenantScopedStore
+from ..common.usage_submission import (
+    SEND_USAGE_INSTEAD,
+    SUBMISSION_UNAVAILABLE_NOTE,
+    nothing_runs_sentence,
+    refuse_metering_write_without_metering_key,
+    submission_text,
+    without_refused_metering_writes,
+)
 from ..common.validation import (
     MAX_PAGE_INDEX,
     refuse_arguments_the_action_ignores,
@@ -483,7 +491,10 @@ def _format_cost_estimate(
         text += f"- **Input**: {_format_price_per_1k_tokens(input_cost_per_token)}\n"
         text += f"- **Output**: {_format_price_per_1k_tokens(output_cost_per_token)}\n\n"
 
-    text += "**💡 Ready to submit**: Use `submit_ai_transaction()` with these parameters"
+    text += submission_text(
+        "**💡 Ready to submit**: Use `submit_ai_transaction()` with these parameters",
+        f"**To meter this usage**: {SEND_USAGE_INSTEAD}",
+    )
     return text
 
 
@@ -759,9 +770,10 @@ _RECENT_PAGE_SIZE_KEYS = ("recent_page_size", "page_size", "size")
 #     reaches for to answer "did my Claude Code data actually arrive?", which is
 #     exactly the moment a false negative is most expensive: a filtered view
 #     reports "no transactions" for data that landed perfectly well.
-#   - The insights path already includes them (ai_insights_management sends
-#     filterIncludeCodingAssistants=True), so the same server used to answer the
-#     same question two opposite ways depending on which tool was asked.
+#   - Insights runs are no reason to flip it: from platform release 2.30.0 they
+#     leave coding-assistant spend out whatever the request says (the platform
+#     ignores filterIncludeCodingAssistants, BACK-7588), and an analysis run is
+#     not where anyone checks that ingested records arrived.
 #   - Cost analytics in business_analytics is deliberately NOT changed by this.
 #     It queries different endpoints that exclude attributed coding-assistant
 #     cost from spend figures on purpose; that exclusion stays.
@@ -2899,9 +2911,7 @@ The subscriber data structure has been updated. The old individual fields are no
                 detailed_message += (
                     "• Use parse_natural_language(text='subscriber migration') for migration help\n"
                 )
-                detailed_message += (
-                    "• Check field compatibility with validate() before submit_ai_transaction()"
-                )
+                detailed_message += _validate_before_sending_hint()
 
                 return {"valid": False, "message": detailed_message}
 
@@ -3217,9 +3227,7 @@ The subscriber data structure has been updated. The old individual fields are no
                 detailed_message += (
                     "• Use parse_natural_language(text='subscriber migration') for migration help\n"
                 )
-                detailed_message += (
-                    "• Check field compatibility with validate() before submit_ai_transaction()"
-                )
+                detailed_message += _validate_before_sending_hint()
 
                 return {"valid": False, "message": detailed_message}
 
@@ -3867,7 +3875,8 @@ The subscriber data structure has been updated. The old individual fields are no
             return {
                 "transaction_id": transaction_id,
                 "found": False,
-                "message": "Transaction not found in this session",
+                "message": "Transaction not found in this session"
+                + submission_text("", f". {_session_only_status_note(transaction_id)}"),
             }
 
     def _validate_lookup_parameters(self, raw_transaction_ids: Any) -> List[str]:
@@ -4631,7 +4640,10 @@ class MeteringValidator:
                     "valid": True,
                     "errors": [],
                     "warnings": [],
-                    "message": "All transaction data is valid and ready for submission.",
+                    "message": submission_text(
+                        "All transaction data is valid and ready for submission.",
+                        f"All transaction data is valid. {SEND_USAGE_INSTEAD}",
+                    ),
                 }
             else:
                 return {
@@ -4678,6 +4690,199 @@ def _submitted_transaction_text(result: Dict[str, Any], unpriced_warning: str) -
     return text
 
 
+def _submission_capability() -> ToolCapability:
+    return ToolCapability(
+        name="AI Transaction Submission",
+        description="Submit AI transaction data to Revenium metering API",
+        parameters={
+            "model": "str (required) - AI model used",
+            "provider": "str (required) - AI provider",
+            "input_tokens": "int (required) - Input token count; includes the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models, excludes it for Anthropic",
+            "output_tokens": "int (required) - Output token count",
+            "duration_ms": "int (required) - Request duration",
+        },
+        examples=[
+            "submit_ai_transaction(model='<model>', provider='<provider>', input_tokens=1500, output_tokens=800, duration_ms=2500)",
+            "submit_ai_transaction(model='<model>', provider='<provider>', input_tokens=3000, output_tokens=1200, duration_ms=5000, organization_name='acme-corp')",
+        ],
+    )
+
+
+_VALIDATE_EXAMPLE = 'validate(model="<model>", provider="<provider>", input_tokens=3000, output_tokens=1200, duration_ms=5000)'
+
+_SUBMIT_QUICK_START = f"""### **Submit AI Usage**
+```bash
+submit_ai_transaction(model="<model>", provider="<provider>", input_tokens=1500, output_tokens=800, duration_ms=2500)
+{_VALIDATE_EXAMPLE}
+```"""
+
+_CHECK_QUICK_START = f"""### **Check AI Usage**
+{SUBMISSION_UNAVAILABLE_NOTE}
+```bash
+{_VALIDATE_EXAMPLE}
+```"""
+
+
+def _usage_quick_start() -> str:
+    return submission_text(_SUBMIT_QUICK_START, _CHECK_QUICK_START)
+
+
+def _first_next_step() -> str:
+    return submission_text(
+        "1. Use `submit_ai_transaction(...)` to track AI usage\n",
+        "1. Send AI usage from a Revenium SDK or middleware set up with a metering API key\n",
+    )
+
+
+def _validate_before_sending_hint() -> str:
+    return submission_text(
+        "• Check field compatibility with validate() before submit_ai_transaction()",
+        "• Check field compatibility with validate() before sending usage from a Revenium SDK or middleware",
+    )
+
+
+_EXPLICIT_TIMESTAMPS_PAYLOAD = (
+    '  "model": "claude-3-sonnet-20240229",\n'
+    '  "provider": "ANTHROPIC",\n'
+    '  "input_tokens": 2000,\n'
+    '  "output_tokens": 1200,\n'
+    '  "duration_ms": 3500,\n'
+    '  "request_time": "2025-03-02T15:30:45.123Z",\n'
+    '  "response_time": "2025-03-02T15:30:48.623Z",\n'
+    '  "completion_start_time": "2025-03-02T15:30:45.623Z",\n'
+    '  "time_to_first_token": 500\n'
+)
+
+_SUBMISSION_TIMESTAMP_GUIDE = (
+    "**TIMESTAMP FIELD GUIDANCE**\n\n"
+    "I detected you're asking about timestamp handling in AI metering transactions!\n\n"
+    "## **Two Usage Patterns**\n\n"
+    "### **Auto-Population (Recommended)**\n"
+    "**When to use**: Real-time AI usage tracking, most common scenarios\n"
+    "**How**: Don't provide any timestamp fields - system auto-generates them\n"
+    "```json\n"
+    "{\n"
+    '  "action": "submit_ai_transaction",\n'
+    '  "model": "gpt-4",\n'
+    '  "provider": "OPENAI",\n'
+    '  "input_tokens": 1500,\n'
+    '  "output_tokens": 800,\n'
+    '  "duration_ms": 2500\n'
+    "  // All timestamps auto-generated with current UTC time\n"
+    "}\n"
+    "```\n\n"
+    "### **Explicit Control (External Integration)**\n"
+    "**When to use**: External system integration, historical data import, testing\n"
+    "**How**: Provide timestamp fields in ISO UTC format\n"
+    "```json\n"
+    "{\n"
+    '  "action": "submit_ai_transaction",\n'
+    f"{_EXPLICIT_TIMESTAMPS_PAYLOAD}"
+    "}\n"
+    "```\n\n"
+    "## **Available Timestamp Fields**\n"
+    "- `request_time` - When AI request was made (auto-populated if not provided)\n"
+    "- `response_time` - When AI response was generated (auto-populated if not provided)\n"
+    "- `completion_start_time` - Streaming start time (auto-populated if not provided)\n"
+    "- `time_to_first_token` - Time to first token in ms (auto-calculated if not provided)\n\n"
+    "## **⚠️ Format Requirements**\n"
+    "- **Format**: ISO UTC with milliseconds\n"
+    '- **Example**: `"2025-03-02T15:30:45.123Z"`\n'
+    "- **Must end with 'Z'** for UTC timezone\n"
+    "- **Invalid formats** automatically fall back to auto-generation\n\n"
+    "## **Smart Validation**\n"
+    "- System validates provided timestamps\n"
+    "- Invalid formats trigger auto-population fallback\n"
+    "- Mix explicit and auto-populated fields as needed\n"
+    "- Logs show which timestamps were provided vs auto-generated\n\n"
+    "**Use `get_examples()` to see complete timestamp usage patterns!**"
+)
+
+
+def _payload_check_timestamp_guide() -> str:
+    validate = tool_call("manage_metering", "validate")
+    return (
+        "**TIMESTAMP FIELD GUIDANCE**\n\n"
+        "I detected you're asking about timestamp handling in AI metering transactions!\n\n"
+        "## **Two Usage Patterns**\n\n"
+        f"Both examples are payload checks: validate records nothing. {SEND_USAGE_INSTEAD}\n\n"
+        "### **Timestamps Left Out**\n"
+        "**Checks a payload for**: Real-time AI usage tracking, most common scenarios\n"
+        "**How**: Leave out every timestamp field - validate checks the rest of the payload "
+        "and generates no timestamps\n"
+        "```json\n"
+        "{\n"
+        '  "action": "validate",\n'
+        '  "model": "gpt-4",\n'
+        '  "provider": "OPENAI",\n'
+        '  "input_tokens": 1500,\n'
+        '  "output_tokens": 800,\n'
+        '  "duration_ms": 2500\n'
+        "}\n"
+        "```\n\n"
+        "### **Explicit Control (External Integration)**\n"
+        "**Checks a payload for**: External system integration, historical data import, testing\n"
+        "**How**: Provide timestamp fields in ISO UTC format\n"
+        "```json\n"
+        "{\n"
+        '  "action": "validate",\n'
+        f"{_EXPLICIT_TIMESTAMPS_PAYLOAD}"
+        "}\n"
+        "```\n\n"
+        "## **Available Timestamp Fields**\n"
+        "- `request_time` - When AI request was made\n"
+        "- `response_time` - When AI response was generated\n"
+        "- `completion_start_time` - Streaming start time\n"
+        "- `time_to_first_token` - Time to first token in ms\n\n"
+        "## **⚠️ Format Requirements**\n"
+        "- **Format**: ISO UTC with milliseconds\n"
+        '- **Example**: `"2025-03-02T15:30:45.123Z"`\n'
+        "- **Must end with 'Z'** for UTC timezone\n"
+        "- **Invalid formats** are reported as validation errors\n\n"
+        "## **What validate Checks**\n"
+        "- Each timestamp field you provide must be an ISO UTC string ending in 'Z'\n"
+        "- `time_to_first_token`, when provided, must be a whole number of milliseconds "
+        "from 0 to 60,000\n"
+        "- A timestamp field you leave out is neither checked nor filled in\n\n"
+        f"**Check your own payload, timestamp fields included, with `{validate}` before you "
+        "send it from a Revenium SDK or middleware.**"
+    )
+
+
+def _timestamp_guide() -> str:
+    return submission_text(_SUBMISSION_TIMESTAMP_GUIDE, _payload_check_timestamp_guide())
+
+
+def _session_only_status_note(transaction_id: str) -> str:
+    lookup = tool_call("manage_metering", "lookup_transactions", transaction_ids=[transaction_id])
+    return (
+        "get_transaction_status reads only the transactions this server submitted, and with "
+        f"your Revenium sign-in this server submits none; {lookup} finds a transaction sent "
+        "from a Revenium SDK or middleware."
+    )
+
+
+def _examples_without_submission() -> str:
+    validate = tool_call("manage_metering", "validate")
+    integration_code = tool_call("manage_metering", "get_examples", example_type="integration_code")
+    return (
+        "# **AI Metering Examples**\n\n"
+        f"{SUBMISSION_UNAVAILABLE_NOTE}\n\n"
+        f"- Check a transaction payload without sending it: `{validate}` with the "
+        "model, provider, input_tokens, output_tokens and duration_ms fields.\n"
+        f"- Code that sends usage with a metering API key: `{integration_code}`."
+    )
+
+
+_TOOL_DESCRIPTION_WITHOUT_SUBMISSION = (
+    "Look up AI transactions metered by Revenium and check a transaction payload with validate. "
+    "Receive guidance for writing new integrations to Revenium's AI metering API using python and typescript. "
+    "Key actions: lookup_transactions (requires transaction IDs), lookup_recent_transactions (browse without IDs), "
+    "get_integration_guide, list_ai_models, validate. Supports Python and JavaScript integration examples. "
+    f"{SUBMISSION_UNAVAILABLE_NOTE} Use get_capabilities() for full guidance."
+)
+
+
 class MeteringManagement(ToolBase):
     """Consolidated AI metering management tool with comprehensive capabilities."""
 
@@ -4692,6 +4897,14 @@ class MeteringManagement(ToolBase):
     business_category = "Metering and Analytics Tools"
     tool_type = ToolType.UTILITY
     tool_version = "2.0.0"
+
+    def _published_tool_description(self) -> str:
+        return submission_text(self.tool_description, _TOOL_DESCRIPTION_WITHOUT_SUBMISSION)
+
+    async def _get_quick_start_guide(self) -> List[str]:
+        if not await self._get_actions_of_called_tool():
+            return [nothing_runs_sentence(self.public_tool_name)]
+        return await super()._get_quick_start_guide()
 
     def __init__(self, ucm_helper: Any = None) -> None:
         """Initialize metering management tool.
@@ -4716,6 +4929,7 @@ class MeteringManagement(ToolBase):
         ctx: Optional["TenantContext"] = None,
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle metering management actions with response caching."""
+        refuse_metering_write_without_metering_key(self.tool_name, action)
         scope = tenant_scope(ctx)
         try:
             # Clear request-scoped caches for fresh request
@@ -5809,8 +6023,11 @@ class MeteringManagement(ToolBase):
                         + adjusted
                         + scope_note
                         + "\nThe reporting API returned no transactions for this page and "
-                        "filter set. Submit some test transactions first using "
-                        "`submit_ai_transaction()`."
+                        "filter set. "
+                        + submission_text(
+                            "Submit some test transactions first using `submit_ai_transaction()`.",
+                            SEND_USAGE_INSTEAD,
+                        )
                     ),
                 )
             ]
@@ -5978,11 +6195,7 @@ class MeteringManagement(ToolBase):
 
 ## **Quick Start Commands**
 
-### **Submit AI Usage**
-```bash
-submit_ai_transaction(model="<model>", provider="<provider>", input_tokens=1500, output_tokens=800, duration_ms=2500)
-validate(model="<model>", provider="<provider>", input_tokens=3000, output_tokens=1200, duration_ms=5000)
-```
+""" + _usage_quick_start() + """
 
 ### **Lookup & Track**
 ```bash
@@ -6063,7 +6276,7 @@ get_field_documentation()
             text += '- List all models: `get_metering(action="list_ai_models")`\n'
 
         text += "\n\n## **Next Steps**\n"
-        text += "1. Use `submit_ai_transaction(...)` to track AI usage\n"
+        text += _first_next_step()
         text += "2. Use `lookup_transactions()` to find specific transactions by ID\n"
         text += "3. Use `lookup_recent_transactions()` to browse recent transactions without IDs\n"
         text += "4. Use detailed capability actions above for specific guidance\n"
@@ -6163,11 +6376,7 @@ get_field_documentation()
 
 ## **Quick Start Submission Examples**
 
-### **Submit AI Usage**
-```bash
-submit_ai_transaction(model="<model>", provider="<provider>", input_tokens=1500, output_tokens=800, duration_ms=2500)
-validate(model="<model>", provider="<provider>", input_tokens=3000, output_tokens=1200, duration_ms=5000)
-```
+""" + _usage_quick_start() + """
 
 ### **Complete Example**
 ```json
@@ -6205,8 +6414,7 @@ validate(model="<model>", provider="<provider>", input_tokens=3000, output_token
 ```
 
 ## **Next Steps**
-1. Use `submit_ai_transaction(...)` to track AI usage
-2. Validate fields using `validate()` before submission
+""" + _first_next_step() + """2. Validate fields using `validate()` before submission
 3. Add customer attribution fields for enriched analytics or usage-based billing
 4. Review examples with `get_examples()`"""
 
@@ -7491,6 +7699,9 @@ Use `validate()` before submission."""
         if example_type == "integration_code":
             return await self._handle_integration_code_examples(language)
 
+        if not auth_mode.usage_submission_available():
+            return [TextContent(type="text", text=_examples_without_submission())]
+
         # Default examples (existing functionality)
         return [
             TextContent(
@@ -8469,11 +8680,16 @@ Use `validate()` before submission."""
                 type="text",
                 text="# **AI Transaction Metering Management**\n\n"
                 f"{self.public_tool_name} looks up previously submitted AI transactions, validates transaction data before submission, and gives the documentation for AI usage tracking and billing. "
-                f"Submitting an AI transaction to Revenium for metering is served by {public_tool_for(self.tool_name, 'submit_ai_transaction')}.\n\n"
-                "## **Capabilities Overview**\n\n"
+                + submission_text(
+                    f"Submitting an AI transaction to Revenium for metering is served by {public_tool_for(self.tool_name, 'submit_ai_transaction')}.\n\n",
+                    f"{SUBMISSION_UNAVAILABLE_NOTE}\n\n",
+                )
+                + "## **Capabilities Overview**\n\n"
                 "### **Core Operations**\n"
-                "• **Transaction Submission**: Submit AI usage data with comprehensive metadata for billing and attribution\n"
-                "• **Transaction Lookup**: Find and verify previously submitted transactions with flexible search options\n"
+                + submission_text(
+                    "• **Transaction Submission**: Submit AI usage data with comprehensive metadata for billing and attribution\n"
+                )
+                + "• **Transaction Lookup**: Find and verify previously submitted transactions with flexible search options\n"
                 "• **Data Validation**: Validate transaction data and model/provider combinations before submission\n\n"
                 "### **Discovery & Integration**\n"
                 "• **AI Models Discovery**: Search and validate supported AI models and providers\n"
@@ -8487,9 +8703,13 @@ Use `validate()` before submission."""
                 "```bash\n"
                 "# 1. Validate model/provider combination\n"
                 'validate_model_provider(model="gpt-4o", provider="openai")\n\n'
-                "# 2. Submit AI transaction\n"
-                'submit_ai_transaction(model="gpt-4o", provider="openai", input_tokens=1500, output_tokens=800, duration_ms=2500)\n\n'
-                "# 3. Lookup transaction\n"
+                + submission_text(
+                    "# 2. Submit AI transaction\n"
+                    'submit_ai_transaction(model="gpt-4o", provider="openai", input_tokens=1500, output_tokens=800, duration_ms=2500)\n\n',
+                    "# 2. Check a transaction payload\n"
+                    'validate(model="gpt-4o", provider="openai", input_tokens=1500, output_tokens=800, duration_ms=2500)\n\n',
+                )
+                + "# 3. Lookup transaction\n"
                 'lookup_transactions(transaction_ids=["tx_abc123"])\n'
                 "```\n\n"
                 "## **Detailed Capabilities**\n"
@@ -8550,61 +8770,7 @@ Use `validate()` before submission."""
         detected_old_format = any(indicator in query for indicator in old_format_indicators)
 
         if detected_timestamp_query:
-            return [
-                TextContent(
-                    type="text",
-                    text="**TIMESTAMP FIELD GUIDANCE**\n\n"
-                    "I detected you're asking about timestamp handling in AI metering transactions!\n\n"
-                    "## **Two Usage Patterns**\n\n"
-                    "### **Auto-Population (Recommended)**\n"
-                    "**When to use**: Real-time AI usage tracking, most common scenarios\n"
-                    "**How**: Don't provide any timestamp fields - system auto-generates them\n"
-                    "```json\n"
-                    "{\n"
-                    '  "action": "submit_ai_transaction",\n'
-                    '  "model": "gpt-4",\n'
-                    '  "provider": "OPENAI",\n'
-                    '  "input_tokens": 1500,\n'
-                    '  "output_tokens": 800,\n'
-                    '  "duration_ms": 2500\n'
-                    "  // All timestamps auto-generated with current UTC time\n"
-                    "}\n"
-                    "```\n\n"
-                    "### **Explicit Control (External Integration)**\n"
-                    "**When to use**: External system integration, historical data import, testing\n"
-                    "**How**: Provide timestamp fields in ISO UTC format\n"
-                    "```json\n"
-                    "{\n"
-                    '  "action": "submit_ai_transaction",\n'
-                    '  "model": "claude-3-sonnet-20240229",\n'
-                    '  "provider": "ANTHROPIC",\n'
-                    '  "input_tokens": 2000,\n'
-                    '  "output_tokens": 1200,\n'
-                    '  "duration_ms": 3500,\n'
-                    '  "request_time": "2025-03-02T15:30:45.123Z",\n'
-                    '  "response_time": "2025-03-02T15:30:48.623Z",\n'
-                    '  "completion_start_time": "2025-03-02T15:30:45.623Z",\n'
-                    '  "time_to_first_token": 500\n'
-                    "}\n"
-                    "```\n\n"
-                    "## **Available Timestamp Fields**\n"
-                    "- `request_time` - When AI request was made (auto-populated if not provided)\n"
-                    "- `response_time` - When AI response was generated (auto-populated if not provided)\n"
-                    "- `completion_start_time` - Streaming start time (auto-populated if not provided)\n"
-                    "- `time_to_first_token` - Time to first token in ms (auto-calculated if not provided)\n\n"
-                    "## **⚠️ Format Requirements**\n"
-                    "- **Format**: ISO UTC with milliseconds\n"
-                    '- **Example**: `"2025-03-02T15:30:45.123Z"`\n'
-                    "- **Must end with 'Z'** for UTC timezone\n"
-                    "- **Invalid formats** automatically fall back to auto-generation\n\n"
-                    "## **Smart Validation**\n"
-                    "- System validates provided timestamps\n"
-                    "- Invalid formats trigger auto-population fallback\n"
-                    "- Mix explicit and auto-populated fields as needed\n"
-                    "- Logs show which timestamps were provided vs auto-generated\n\n"
-                    "**Use `get_examples()` to see complete timestamp usage patterns!**",
-                )
-            ]
+            return [TextContent(type="text", text=_timestamp_guide())]
         elif detected_old_format:
             return [
                 TextContent(
@@ -8685,22 +8851,9 @@ Use `validate()` before submission."""
     # Metadata Provider Implementation
     async def _get_tool_capabilities(self) -> List[ToolCapability]:
         """Get metering tool capabilities."""
+        submission = [_submission_capability()] if auth_mode.usage_submission_available() else []
         return [
-            ToolCapability(
-                name="AI Transaction Submission",
-                description="Submit AI transaction data to Revenium metering API",
-                parameters={
-                    "model": "str (required) - AI model used",
-                    "provider": "str (required) - AI provider",
-                    "input_tokens": "int (required) - Input token count; includes the cache read for OpenAI, Azure OpenAI, xAI, Groq and Gemini models, excludes it for Anthropic",
-                    "output_tokens": "int (required) - Output token count",
-                    "duration_ms": "int (required) - Request duration",
-                },
-                examples=[
-                    "submit_ai_transaction(model='<model>', provider='<provider>', input_tokens=1500, output_tokens=800, duration_ms=2500)",
-                    "submit_ai_transaction(model='<model>', provider='<provider>', input_tokens=3000, output_tokens=1200, duration_ms=5000, organization_name='acme-corp')",
-                ],
-            ),
+            *submission,
             ToolCapability(
                 name="Transaction Lookup by ID",
                 description="Find specific transactions by their IDs. Requires transaction IDs and searches efficiently using session cache and API search.",
@@ -8768,7 +8921,7 @@ Use `validate()` before submission."""
 
     async def _get_supported_actions(self) -> List[str]:
         """Get supported actions."""
-        return [
+        return without_refused_metering_writes(self.tool_name, [
             "submit_ai_transaction",
             "lookup_transactions",
             "lookup_recent_transactions",
@@ -8799,7 +8952,7 @@ Use `validate()` before submission."""
             "get_validation_capabilities",
             "get_field_documentation",
             "get_business_rules",
-        ]
+        ])
 
     async def _get_input_schema(self) -> Dict[str, Any]:
         """Single source of truth for manage_metering schema."""
@@ -8809,7 +8962,10 @@ Use `validate()` before submission."""
                 "action": {
                     "type": "string",
                     "enum": await self._get_supported_actions(),
-                    "description": "Action to perform - submit_ai_transaction for basic usage, get_capabilities for full guidance",
+                    "description": submission_text(
+                        "Action to perform - submit_ai_transaction for basic usage, get_capabilities for full guidance",
+                        "Action to perform - get_capabilities for full guidance",
+                    ),
                 },
                 # Core Transaction Fields (required for submit_ai_transaction)
                 "model": {

@@ -80,13 +80,14 @@ Prefer to run the server yourself? Use any of the local options below.
 
 1. **Install uv:**
    ```bash
-   pip install uv
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   # Open a new terminal afterwards so uv is on your PATH. Windows and other methods: https://docs.astral.sh/uv/getting-started/installation/
    ```
 
 2. **Add to Claude Code:**
    ```bash
    claude mcp add revenium \
-     -e REVENIUM_API_KEY=hak_your_api_key_here \
+     -e REVENIUM_API_KEY=rev_sk_your_api_key_here \
      -- uvx revenium-mcp
    ```
 
@@ -96,13 +97,14 @@ Done! Claude Code will manage the configuration.
 
 1. **Install uv:**
    ```bash
-   pip install uv
+   curl -LsSf https://astral.sh/uv/install.sh | sh
+   # Open a new terminal afterwards so uv is on your PATH. Windows and other methods: https://docs.astral.sh/uv/getting-started/installation/
    ```
 
 2. **Create .env file:**
    ```bash
    cat > .env << EOF
-   REVENIUM_API_KEY=hak_your_api_key_here
+   REVENIUM_API_KEY=rev_sk_your_api_key_here
    TOOL_PROFILE=starter
    EOF
    ```
@@ -289,12 +291,13 @@ The MCP server uses environment variables for configuration. **The method you us
 
 **Option 1: Installation with uvx** (Recommended for local testing)
 ```bash
-# Install uv if you don't have it
-pip install uv
+# Install uv if you don't have it (Astral's installer)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Open a new terminal afterwards so uv is on your PATH. Windows and other methods: https://docs.astral.sh/uv/getting-started/installation/
 
 # Create .env file
 cat > .env << EOF
-REVENIUM_API_KEY=hak_your_api_key_here
+REVENIUM_API_KEY=rev_sk_your_api_key_here
 TOOL_PROFILE=starter
 EOF
 
@@ -315,7 +318,7 @@ pip install revenium-mcp
 
 # Create .env file for configuration
 cat > .env << EOF
-REVENIUM_API_KEY=hak_your_api_key_here
+REVENIUM_API_KEY=rev_sk_your_api_key_here
 TOOL_PROFILE=starter
 EOF
 
@@ -365,14 +368,14 @@ The server uses the **Starter** profile by default. To use the **Business** prof
 ```bash
 # Starter Profile (12 tools) - Cost monitoring, alerts, AI metering integration (default)
 cat > .env << EOF
-REVENIUM_API_KEY=hak_your_api_key_here
+REVENIUM_API_KEY=rev_sk_your_api_key_here
 TOOL_PROFILE=starter
 EOF
 uvx revenium-mcp
 
 # Business Profile (37 tools) - Usage-based billing & AI Analytics
 cat > .env << EOF
-REVENIUM_API_KEY=hak_your_api_key_here
+REVENIUM_API_KEY=rev_sk_your_api_key_here
 TOOL_PROFILE=business
 EOF
 uvx revenium-mcp
@@ -384,17 +387,18 @@ Choose one of the following integration methods. Both use the **Starter** profil
 
 **Option 1: Installation with uvx**
 ```bash
-# Install uv if you don't have it
-pip install uv
+# Install uv if you don't have it (Astral's installer)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Open a new terminal afterwards so uv is on your PATH. Windows and other methods: https://docs.astral.sh/uv/getting-started/installation/
 
 # Starter profile (default)
 claude mcp add revenium \
-  -e REVENIUM_API_KEY=hak_your_api_key_here \
+  -e REVENIUM_API_KEY=rev_sk_your_api_key_here \
   -- uvx revenium-mcp
 
 # Business profile (for advanced features)
 claude mcp add revenium \
-  -e REVENIUM_API_KEY=hak_your_api_key_here \
+  -e REVENIUM_API_KEY=rev_sk_your_api_key_here \
   -e TOOL_PROFILE=business \
   -- uvx revenium-mcp
 ```
@@ -414,12 +418,12 @@ pip install revenium-mcp
 
 # Add to Claude Code using venv python (starter profile - default)
 claude mcp add revenium \
-  -e REVENIUM_API_KEY=hak_your_api_key_here \
+  -e REVENIUM_API_KEY=rev_sk_your_api_key_here \
   -- "$HOME/.revenium-mcp-env/bin/python" -m revenium_mcp_server
 
 # For business profile, add the environment variable:
 claude mcp add revenium \
-  -e REVENIUM_API_KEY=hak_your_api_key_here \
+  -e REVENIUM_API_KEY=rev_sk_your_api_key_here \
   -e TOOL_PROFILE=business \
   -- "$HOME/.revenium-mcp-env/bin/python" -m revenium_mcp_server
 ```
@@ -432,32 +436,37 @@ py -m venv "$HOME\.revenium-mcp-env"
 
 # Add to Claude Code using venv python (starter profile - default)
 claude mcp add revenium `
-  -e REVENIUM_API_KEY=hak_your_api_key_here `
+  -e REVENIUM_API_KEY=rev_sk_your_api_key_here `
   -- "$HOME\.revenium-mcp-env\Scripts\python.exe" -m revenium_mcp_server
 
 # For business profile, add the environment variable:
 claude mcp add revenium `
-  -e REVENIUM_API_KEY=hak_your_api_key_here `
+  -e REVENIUM_API_KEY=rev_sk_your_api_key_here `
   -e TOOL_PROFILE=business `
   -- "$HOME\.revenium-mcp-env\Scripts\python.exe" -m revenium_mcp_server
 ```
 
-#### Claude Code Slash Commands
+#### Cost Skills
 
-Optional prompt shortcuts for Claude Code users. Copy the [slash commands](https://github.com/revenium/revenium-mcp/tree/HEAD/.claude/commands) to your project's `.claude/commands/` folder.
+The server comes with four skills: short guides that tell Claude which Revenium tool to call and what to show you.
 
-| Command | Description |
-|---------|-------------|
-| `/rm-summary-1h` | Spending summary (last hour) |
-| `/rm-summary-24h` | Spending summary (last 24 hours) |
-| `/rm-summary-7d` | Spending summary (last 7 days) |
-| `/rm-summary-30d` | Spending summary (last 30 days) |
-| `/rm-anomalies-24h [threshold]` | Detect cost anomalies (24h, default $50) |
-| `/rm-anomalies-7d [threshold]` | Detect cost anomalies (7d, default $50) |
-| `/rm-anomalies-30d [threshold]` | Detect cost anomalies (30d, default $50) |
-| `/rm-alert-budget-daily [threshold]` | Create daily budget alert (default $100) |
-| `/rm-alert-per-transaction [threshold]` | Create per-transaction alert (default $5) |
-| `/rm-customers-30d` | Top customers by cost (30 days) |
+| Skill | What it does |
+|-------|--------------|
+| `spend-summary` | What you spent on AI in the last hour, 24 hours, 7 days or 30 days, and which providers, models, customers and agents cost the most |
+| `find-cost-spikes` | Unusual jumps in spending over the last 24 hours, 7 days or 30 days, what caused them, and new sources of cost |
+| `set-spend-alert` | Creates an email alert for a daily budget or for the cost of one transaction. It always asks you for the amount first, and it notifies without blocking spending |
+| `spend-report` | A spend report to hand on, for last month or other dates: total spend and the top five models, providers, departments and agents by cost, each next to the period before, as a CSV table, a slide outline or a JSON lines feed for a BI tool. It asks for the period, the reader and the format if you leave them out, and it only reads |
+
+**Loaded automatically in Claude Code.** When you connect the server to Claude Code, the skills load with it and there is nothing to copy. This needs:
+
+- Claude Code v2.1.331 or later, in the terminal (JetBrains IDEs included), in a local session in the Claude Desktop app's Code tab, or in the VS Code extension, where it is rolling out
+- MCP skills turned on: they are on when you sign in with `/login` on a Pro, Max or Ultra plan. On a Team or Enterprise plan they stay off until your organization turns them on. With an API key or a Console login they are still rolling out
+- A Fable model, or Claude Opus 4.8, Sonnet 5, Haiku 5.5 or later
+- A direct connection to Anthropic: not through a cloud provider or a custom `ANTHROPIC_BASE_URL`, and not in an organization with HIPAA or zero data retention settings
+
+They do not load in cloud sessions, `claude -p`, GitHub Actions or the Agent SDK. Each skill shows up as `<server name>:<skill>`, where the server name is the name you gave the server when you added it. If you added it as `revenium`, type `/revenium:` to see the four, or just ask, for example "what did we spend in the last 7 days?". See [MCP skill availability](https://code.claude.com/docs/en/mcp) in the Claude Code docs for the details.
+
+**Everywhere else, copy the folder.** Skills from the server do not load in chats in the Claude Desktop app or on claude.ai, including when you connect Revenium there as a connector, or in any setup not listed above. There, copy the folders in [`src/revenium_mcp_server/skills`](https://github.com/revenium/revenium-mcp/tree/HEAD/src/revenium_mcp_server/skills) into your own skills folder (for Claude Code, `~/.claude/skills/` or your project's `.claude/skills/`; for the Claude apps, upload each folder as a skill). The tools work the same either way.
 
 ---
 
@@ -465,7 +474,8 @@ Optional prompt shortcuts for Claude Code users. Copy the [slash commands](https
 
 **Install uv:**
 ```bash
-pip install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
+# Open a new terminal afterwards so uv is on your PATH. Windows and other methods: https://docs.astral.sh/uv/getting-started/installation/
 ```
 
 **Configure MCP server:**
@@ -482,7 +492,7 @@ pip install uv
       "command": "uvx",
       "args": ["revenium-mcp"],
       "env": {
-        "REVENIUM_API_KEY": "hak_your_api_key_here"
+        "REVENIUM_API_KEY": "rev_sk_your_api_key_here"
       }
     }
   }
@@ -601,7 +611,7 @@ Track AI agent job execution, measure ROI, and report business outcomes. Jobs re
 **Key actions:**
 - `list_jobs` — List jobs with filtering and pagination
 - `get_job` — Retrieve a specific job by its `agenticJobId`
-- `get_job_transactions` — View transactions associated with a job
+- `get_job_transactions` — Read a job's transactions one page at a time (up to 1,000 per page, with the job's total); when `has_more` is true, call again with the `cursor` the answer gave
 - `get_job_roi` — Calculate return on investment for a job
 - `get_job_types` — List available job type classifications
 - `get_conversion_funnel` — Analyze conversion from job initiation through outcome
@@ -677,7 +687,7 @@ Register, manage, and analyze AI tools in the Revenium Tool Registry with pricin
 
 | Variable | Required | Description | Example |
 |----------|----------|-------------|---------|
-| `REVENIUM_API_KEY` | ✅ | Your account API key from the API Keys page in Revenium | `hak_1234567890abcdef` |
+| `REVENIUM_API_KEY` | ✅ | Your Revenium API key from the API Keys page. Key types: write (`rev_sk_`), read-only (`rev_rk_`) and metering (`rev_mk_`, not accepted by the MCP server). A write key permits write operations on the tools exposed by your `TOOL_PROFILE`; with a read-only key, the platform refuses requests that create or change things. An older `hak_` key also works; its access is the permission set on the key. | `rev_sk_1234567890abcdef` |
 
 ### Automatically Loaded Values
 
@@ -815,7 +825,7 @@ pip install -e ".[dev]"
 
 # Create .env file for development
 cat > .env << EOF
-REVENIUM_API_KEY=hak_your_api_key_here
+REVENIUM_API_KEY=rev_sk_your_api_key_here
 REVENIUM_TEAM_ID=your_team_id
 LOG_LEVEL=DEBUG
 EOF

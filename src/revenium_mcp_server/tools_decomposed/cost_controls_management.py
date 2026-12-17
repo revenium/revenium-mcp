@@ -83,6 +83,7 @@ from ..common.formatting import format_page_count_heading
 from ..common.money import is_finite_number
 from ..common.one_line import one_line
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
 from ..common.sample_coverage import platform_total
 from ..common.validation import (
     is_blank,
@@ -102,6 +103,8 @@ from .unified_tool_base import ToolBase
 # so those are deliberately NOT required here — only the fields a caller must
 # supply to define a guardrail are validated at the boundary.
 _CREATE_REQUIRED_FIELDS = ("name", "metricType", "hardLimit", "windowType", "action")
+
+COST_CONTROL_FIELDS = ResourceFields("a cost control", "CostControlResource")
 
 # CostControlResource (hypercurrent release/v2.29.0) documents the tool metrics, the
 # JOB_TYPE and TOOL dimensions and warnOnlyUntil; the server validates every one of them.
@@ -134,6 +137,107 @@ WARN_ONLY_UNTIL_NOTE = (
     "the action to anything else clears it, and the switch back is recorded in the change "
     "history as a system change. On create, only null or an omitted field is accepted."
 )
+
+PERIOD_ONLY_FIELD = "periodOnly"
+PERIOD_ONLY_VALUES = ("RESTORE_LIMIT", "RETURN_TO_SHARED_LIMIT", "PERMANENT")
+PERIOD_ONLY_VALUES_TEXT = ", ".join(PERIOD_ONLY_VALUES)
+
+PENDING_RETURN_FIELDS_NOTE = (
+    "A read shows a pending return as hardLimitUntil (the instant, ISO 8601 UTC, the "
+    "period-only raise ends), hardLimitAfter (the hardLimit it returns to) and periodEndAction "
+    "(RESTORE_LIMIT or RETURN_TO_SHARED_LIMIT); all three are null when the limit is permanent. "
+    "periodEndsAt is when the current windowType period ends, which is when a period-only raise "
+    "made now would return."
+)
+
+PERIOD_ONLY_NOTE = (
+    "Update only: create refuses it (400). Department Admins may send it on the budgets they may "
+    "write. One rule: what is scheduled happens unless PERMANENT is sent. Omitted or null, it "
+    "gives no instruction and changes nothing about a pending return, so this tool never fills "
+    "it in; the pending action is read from periodEndAction. RESTORE_LIMIT makes the hardLimit "
+    "sent in the same update last until the current windowType period ends (UTC, see "
+    "periodEndsAt), then puts back the limit the budget had before. A first RESTORE_LIMIT needs "
+    "a hardLimit above the current one in the same update (400), a budget that already has a "
+    "limit (422), and no windowType or metricType change (400). While a return is pending: a "
+    "different hardLimit, with RESTORE_LIMIT or with no instruction, changes the amount and "
+    "keeps hardLimitAfter and hardLimitUntil, and must stay above hardLimitAfter (400; it may "
+    "be below the current one); the current hardLimit alone changes nothing; hardLimit null and "
+    "a windowType or metricType change need PERMANENT (400). PERMANENT cancels a pending return, "
+    "keeping the current or the sent hardLimit for good, and unlocks those changes in the same "
+    "update; with nothing pending it changes nothing. RETURN_TO_SHARED_LIMIT is for a personal "
+    "limit (one Subscriber IS filter) carved from a team rule that leaves its person out by name "
+    "with the same metric, period and other filters (422 otherwise); it needs no hardLimit, may "
+    "not come with a groupBy or filter change (400, and while it is pending such a change needs "
+    "PERMANENT), and a Department Admin who may not change every matching team rule gets 403. A "
+    "hardLimit change with no instruction keeps a pending RETURN_TO_SHARED_LIMIT exactly as "
+    "stored, its approved rules included, and needs no such approval. When the period ends, the "
+    "person is put back under the matching rules approved with the request and the personal "
+    "limit is deleted; it is kept, and only the return dropped, when none of those rules is left "
+    "or another rule still leaves the person out. Between hardLimitUntil and the automatic "
+    "return (about a minute) a change of hardLimit, windowType, metricType, groupBy or any "
+    "filter, or any periodOnly, is refused with 409; other fields apply. A daily budget raised "
+    "at 23:59 UTC returns at midnight. The return is recorded in the change history as a system "
+    "change. Switching the budget off keeps the return; deleting it drops it. "
+    + PENDING_RETURN_FIELDS_NOTE
+)
+
+PERSON_NOTICE_KEPT_NOTE = (
+    "On create, omit it to leave it off. On update, omit it to keep the saved value, and send "
+    "false to turn it off; a saved value is kept through later edits. This tool never fills it in."
+)
+
+NOTIFY_MEASURED_PERSON_NOTE = (
+    "Tell the person this budget measures, by warning them before the limit stops them. The "
+    "choice is saved now; no message is sent yet. Sending true is accepted only on a blocking "
+    "budget (or one paused with a warn-only end date) split by person: grouped by SUBSCRIBER, or "
+    "limiting one named person with a single SUBSCRIBER IS filter, with a warning line "
+    "(warnThreshold) below its hard limit; otherwise the platform refuses it with a 422. "
+    + PERSON_NOTICE_KEPT_NOTE
+    + " Nothing is sent while the budget is not a blocking budget split by person with a "
+    "warning line below its hard limit, or while it is in shadow mode, switched off or paused."
+)
+
+COPY_DEPARTMENT_ADMINS_NOTE = (
+    "Send the person's department admins one daily summary of the warnings sent to people under "
+    "this budget, so it has nothing in it while notifyMeasuredPerson is off. The choice is saved "
+    "now; no message is sent yet. Accepted and kept under the same rules as "
+    "notifyMeasuredPerson, except that sending true does not need a warning line. "
+    + PERSON_NOTICE_KEPT_NOTE
+)
+
+OWN_NUMBERS_ONLY_NOTE = (
+    "ownNumbersOnly is present only when true: the budget gives each person their own number and "
+    "has no shared amount; a hardLimit or warnThreshold stored on it is not enforced."
+)
+
+PENDING_RETURN_LIST_FIELDS = ("hardLimitUntil", "hardLimitAfter", "periodEndAction")
+
+LIST_ENTRY_EXTRA_FIELDS_NOTE = (
+    "A list entry carries hardLimitUntil, hardLimitAfter and periodEndAction only while a "
+    "period-only raise is pending, and ownNumbersOnly only when true; get returns every field. "
+    + OWN_NUMBERS_ONLY_NOTE
+)
+
+
+EXAMPLES_PAYLOAD_KEYS = (
+    "examples",
+    "filter_notes",
+    "list_notes",
+    "enforcement_notes",
+    "change_history_notes",
+    "department_notes",
+)
+
+
+def _pending_return(control: Dict[str, Any]) -> Dict[str, Any]:
+    if all(control.get(field) is None for field in PENDING_RETURN_LIST_FIELDS):
+        return {}
+    return {field: control.get(field) for field in PENDING_RETURN_LIST_FIELDS}
+
+
+def _own_numbers_only(control: Dict[str, Any]) -> Dict[str, Any]:
+    return {"ownNumbersOnly": True} if control.get("ownNumbersOnly") is True else {}
+
 
 NOTIFICATION_EMAILS_MAX = 10
 
@@ -214,6 +318,24 @@ def _written_control_text(heading: str, control: Any) -> str:
 # set by the client, so query, sort and createdById (in the preview spec,
 # 2026-11-17, checked by creator_checked_filters, BACK-5958) are what a caller
 # may set; type is refused in _cost_control_list_filters.
+#
+# Decision (BACK-7510): the `person` query parameter is not sent, neither on this
+# list (GET /v2/api/ai/cost-controls) nor on get_enforcement_rules (GET
+# /v2/api/ai/enforcement-rules/{teamId}), so it is not a filter here.
+# check_limits with subscriber already answers the one-person question in one call,
+# from the coverage read: every rule that applies to the person, its limit, its
+# balance and why it applies, also for an address outside the directory. A person
+# read answers each budget as a Member sees it, without notificationEmails,
+# notificationChannelIds, aiAnomaly or any filter that names a colleague, and the
+# spec says never to build an update from such a row; update_cost_control sends the
+# caller's body as given, so an update built from one would change who the budget
+# covers. On the enforcement-rules read the spec ignores include=advisory when person
+# is sent, so the notify-only per-person budgets (alerts) would silently drop out.
+# No screen of the web app sends person.
+# Indexed under `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml,
+# scoped to the parameter so other drift on both operations stays reported.
+# Revisit when a caller needs the full budget objects for one person where Check
+# limits is not available.
 _COST_CONTROL_FILTER_MAP: Dict[str, str] = {
     "query": "query",
     "sort": "sort",
@@ -339,15 +461,22 @@ ENFORCEMENT_SUBREADS_UNPAGED_NOTE = (
 ENFORCEMENT_ROSTER_NOTE = (
     "get_enforcement_rule_roster needs a rule_id and pages one grouped rule's "
     "roster: who or which department it measures, each one's spend against the "
-    "rule's own threshold, and the whole-roster blockedCount, warnedCount and "
-    "underCount, which ignore search, band, page and size so pressing one band "
-    "cannot zero the other two. A pooled rule groups on nothing, has no roster "
+    "cap the row is measured against (limit: the rule's threshold, or the person's "
+    "own amount for a person with one, and 0 for a person at 0), and the "
+    "whole-roster blockedCount, warnedCount, underCount and notCheckedCount, which "
+    "ignore search, band, page and size so pressing one band cannot zero the "
+    "others. notCheckedCount counts the rows shown but never checked against the "
+    "cap: a person who has left the rule's department, or a deleted department; "
+    "their spend still counts toward the rule. Such a row has checked false, is "
+    "never blocked or warned and reads band UNDER whatever its spend; it is "
+    "counted in notCheckedCount, never in underCount, and band=UNDER leaves it "
+    "out while band=ALL lists it. A pooled rule groups on nothing, has no roster "
     "and answers 404. dimension is a guard, not a selector: one that disagrees "
     "with the rule's own grouping is refused rather than answered with the "
     "other kind of row."
 )
 
-# Verified on dev 2026-10-22: the notify-only rows include=advisory appends
+# Verified on dev 2026-10-22: the advisory rows include=advisory appends
 # carry this source; cost-control rows carry none.
 ADVISORY_ROW_SOURCE = "ANOMALY"
 
@@ -357,9 +486,31 @@ ENFORCEMENT_ADVISORY_ROWS_NOTE = (
     f"NOTIFY and whose source is {ADVISORY_ROW_SOURCE}. Such a row never blocks, even when "
     "breached; its readingAt says when the per-person figures in its "
     "groupBreakdown were last read, and is absent until the current window has "
-    "a reading. Off by default, so the answer is cost-control rows only. The "
-    "platform ignores it when rule_id is sent, so the two are refused together. "
-    "Notify-only budgets are created and edited with manage_alerts."
+    "a reading. Off by default, so the answer is cost-control rows only, and "
+    "without include_notify_only it also leaves out the budgets that only notify. "
+    "The platform ignores it when rule_id is sent, so the two are refused together, "
+    "and for a Member or Department Admin, whose answer carries no advisory rows. "
+    "These alerts are created and edited with manage_alerts."
+)
+
+NOTIFY_ONLY_INCLUDE_ARGUMENT = "include_notify_only"
+
+ENFORCEMENT_NOTIFY_ONLY_ROWS_NOTE = (
+    "include_notify_only=true also returns the budgets that only notify (action "
+    "WARN_ONLY, no end date, created after the notify-only opt-in), and the "
+    "department verdicts that name them; a request without it never sees them, "
+    "because released clients stop on any crossed rule. Such a rule carries "
+    "notifyOnly true and warns, never blocks. Off by default. Unlike "
+    "include_advisory it is honoured beside rule_id, and a rule_id that names a "
+    "budget that only notifies serves that budget even without it. It is also "
+    "honoured for a Member or Department Admin. With include_advisory both are "
+    "sent in one include value."
+)
+
+ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE = (
+    OWN_NUMBERS_ONLY_NOTE
+    + " On a get_enforcement_rules row threshold is then 0 and is not a limit, "
+    "warnThreshold and percentUsed are absent and breached is false."
 )
 
 BUDGET_HISTORY_ACTIONS = ("list_changes", "get_changes_summary")
@@ -574,6 +725,17 @@ DEPARTMENT_DIMENSION_SCOPE_NOTE = (
     "DEPARTMENT on any other alert, so combining it with other filters is cost-control-only."
 )
 
+COST_CONTROL_GROUP_BY_NOTE = (
+    "A cost control gets one budget per value only when grouped by SUBSCRIBER (one "
+    "budget per person, on total cost or alongside a DEPARTMENT filter) or "
+    "DEPARTMENT (one budget per department). Any other groupBy is one shared budget "
+    "that blocks every value at once when it is reached, not one budget per value, "
+    "and the platform refuses it on a new cost control with a 400 naming the "
+    "dimension once that check is deployed. To cap one value, drop groupBy and add "
+    "a filter on that value. To watch every value separately, set enforcement off "
+    "and create an alert with manage_alerts, which keeps per-value grouping."
+)
+
 # DEPARTMENT ids are raw numbers, not the hashids used for most Revenium
 # resources, and this tool has no listing of its own to resolve them.
 DEPARTMENT_ID_SOURCE_NOTE = (
@@ -616,6 +778,15 @@ CHECK_LIMITS_ACTION = "check_limits"
 
 BLOCKED_NOW_OFFSET_ARGUMENT = "blocked_now_offset"
 
+# Decision (BACK-7512): POST /v2/api/ai/enforcement-rules/{teamId}/blocked-people/search
+# is not wrapped. search_directory_people finds the person, and check_limits for that
+# person says whether they are blocked and by which rules. The search answers at most
+# 8 rows, and with them the name, email and department of people who are not blocked:
+# it is the typeahead of a screen. The list of everyone blocked now (GET
+# .../blocked-people) is not part of this decision; it is being adopted (BACK-7540).
+# Indexed under `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml.
+# Revisit when a caller needs blocked status for several partial-name matches in one
+# call.
 CHECK_LIMITS_NOTE = (
     "check_limits says whether one person (subscriber: an email or a subscriber id) or one "
     "department (department_id) is blocked now and by which rules, in enforcement order, from "
@@ -827,6 +998,43 @@ def _refuse_a_blank_name(control_data: Dict[str, Any]) -> None:
             "Pass a name with visible text, e.g. 'Monthly OpenAI cap'",
             "Or omit name to keep the current one",
         ],
+    )
+
+
+def _period_only_update_guidance(period_only: Any) -> Tuple[str, str]:
+    if period_only == "RESTORE_LIMIT":
+        return (
+            "then send periodOnly RESTORE_LIMIT on an update with the raised hardLimit",
+            "After the create, send update(control_id=..., control_data={'hardLimit': ..., "
+            "'periodOnly': 'RESTORE_LIMIT'})",
+        )
+    if period_only in PERIOD_ONLY_VALUES:
+        return (
+            f"then send periodOnly {period_only} on an update; it needs no hardLimit",
+            "After the create, send update(control_id=..., control_data="
+            f"{{'periodOnly': '{period_only}'}})",
+        )
+    return (
+        f"and on an update periodOnly takes one of {PERIOD_ONLY_VALUES_TEXT}",
+        f"On an update, send periodOnly as one of {PERIOD_ONLY_VALUES_TEXT}; see the "
+        "limitations for each value's rules",
+    )
+
+
+def _refuse_period_only_on_create(control_data: Dict[str, Any]) -> None:
+    period_only = control_data.get(PERIOD_ONLY_FIELD)
+    if period_only is None:
+        return
+    next_step, update_suggestion = _period_only_update_guidance(period_only)
+    raise ToolError(
+        message=(
+            "control_data.periodOnly is update only: the platform refuses it on create (400). "
+            f"Create the budget without it, {next_step}. Nothing was sent."
+        ),
+        error_code=ErrorCodes.VALIDATION_ERROR,
+        field=f"control_data.{PERIOD_ONLY_FIELD}",
+        value=period_only,
+        suggestions=["Remove periodOnly from the create", update_suggestion],
     )
 
 
@@ -1206,9 +1414,9 @@ def _rule_names_by_id(result: Any) -> Dict[str, Any]:
 
     Both department summaries resolve rule ids the same way, and the keys are
     stringified because the id maps' values and ``ruleId`` are not guaranteed
-    to share a JSON type. Notify-only rows are skipped: their ``ruleId`` is an
-    alert's id, which can equal a cost control's, and only a cost control can
-    block or warn anyone.
+    to share a JSON type. Advisory rows (notify-only per-person budgets from
+    alerts) are skipped: their ``ruleId`` is an alert's id, which can equal a
+    cost control's, and only a cost control can block or warn anyone.
     """
     rule_names: Dict[str, Any] = {}
     if not isinstance(result, dict):
@@ -1371,28 +1579,36 @@ def _narrowing_rule_id(arguments: Dict[str, Any]) -> Optional[Any]:
     return rule_id
 
 
-def _include_advisory_requested(arguments: Dict[str, Any]) -> bool:
-    """Read ``include_advisory`` as a strict boolean, refusing anything else.
+def _strict_boolean_argument(arguments: Dict[str, Any], name: str) -> bool:
+    """Read a boolean argument strictly, refusing anything else.
 
     The registry has already turned the usual string spellings into booleans,
     so a value still not boolean here is one the caller cannot have meant.
     """
-    raw = arguments.get("include_advisory")
+    raw = arguments.get(name)
     if raw is None:
         return False
     if isinstance(raw, bool):
         return raw
     raise ToolError(
-        message=f"include_advisory must be true or false, got {raw!r}",
+        message=f"{name} must be true or false, got {raw!r}",
         error_code=ErrorCodes.INVALID_PARAMETER,
-        field="include_advisory",
+        field=name,
         value=raw,
-        suggestions=["get_enforcement_rules(include_advisory=true)"],
+        suggestions=[f"get_enforcement_rules({name}=true)"],
     )
 
 
+def _include_advisory_requested(arguments: Dict[str, Any]) -> bool:
+    return _strict_boolean_argument(arguments, "include_advisory")
+
+
+def _include_notify_only_requested(arguments: Dict[str, Any]) -> bool:
+    return _strict_boolean_argument(arguments, NOTIFY_ONLY_INCLUDE_ARGUMENT)
+
+
 def _advisory_rows(result: Any) -> List[Dict[str, Any]]:
-    """Return the notify-only rows (``source`` ANOMALY) of a compiled ruleset."""
+    """Return the advisory rows (``source`` ANOMALY, from alerts) of a compiled ruleset."""
     if not isinstance(result, dict) or not isinstance(result.get("rules"), list):
         return []
     return [
@@ -1402,8 +1618,15 @@ def _advisory_rows(result: Any) -> List[Dict[str, Any]]:
     ]
 
 
+def _compiled_row_label(row: Dict[str, Any]) -> str:
+    """A compiled row's name as one header line, or ``rule <ruleId>`` when it has none."""
+    name = row.get("name")
+    label = _header_text(name) if isinstance(name, str) else ""
+    return label or f"rule {_header_text(row.get('ruleId'))}"
+
+
 def _summarize_advisory_rows(result: Any, requested: bool) -> Optional[str]:
-    """Name each notify-only row as one that never blocks, with its readingAt.
+    """Name each notify-only per-person budget (alert) as one that never blocks, with its readingAt.
 
     A NOTIFY row carries the same breached and groupBreakdown fields a BLOCK
     rule does, so without this line a reader counts it as spend being stopped.
@@ -1412,27 +1635,75 @@ def _summarize_advisory_rows(result: Any, requested: bool) -> Optional[str]:
     """
     advisory = _advisory_rows(result)
     if not advisory:
-        return "No notify-only budgets on this team." if requested else None
+        return "No notify-only per-person budgets (alerts) on this team." if requested else None
 
     lines: List[str] = []
     for row in advisory:
-        label = row.get("name") or f"rule {row.get('ruleId')}"
         reading_at = row.get("readingAt")
         reading = (
-            f"per-person figures read at {reading_at}"
+            f"per-person figures read at {_header_text(reading_at)}"
             if reading_at
             else "no reading yet for the current window"
         )
-        lines.append(f"- {label}: notify-only, never blocks; {reading}")
+        lines.append(f"- {_compiled_row_label(row)}: notify-only, never blocks; {reading}")
 
     if len(advisory) == 1:
-        subject = "row is a notify-only budget"
+        subject = "row is a notify-only per-person budget from an alert"
         verdict = "it alerts and never blocks, even when breached, so it is not an enforcement rule"
     else:
-        subject = "rows are notify-only budgets"
+        subject = "rows are notify-only per-person budgets from alerts"
         verdict = "they alert and never block, even when breached, so they are not enforcement rules"
     header = f"{len(advisory)} {subject} (action NOTIFY, source {ADVISORY_ROW_SOURCE}): {verdict}:"
     return "\n".join([header] + lines)
+
+
+def _notify_only_rows(result: Any) -> List[Dict[str, Any]]:
+    """Return the budgets that only notify (``notifyOnly`` true) of a compiled ruleset."""
+    if not isinstance(result, dict) or not isinstance(result.get("rules"), list):
+        return []
+    return [
+        rule
+        for rule in result["rules"]
+        if isinstance(rule, dict)
+        and rule.get("notifyOnly") is True
+        and rule.get("source") != ADVISORY_ROW_SOURCE
+    ]
+
+
+def _summarize_notify_only_rows(result: Any, requested: bool, narrowed: bool) -> Optional[str]:
+    """Name each budget that only notifies as one that warns and never blocks.
+
+    Such a row carries the same breached and warnBreached fields a BLOCK rule
+    does. A narrowed read that holds none says nothing: it shows one rule, not
+    the team.
+    """
+    rows = _notify_only_rows(result)
+    if not rows:
+        return "No budgets that only notify on this team." if requested and not narrowed else None
+
+    lines = [f"- {_compiled_row_label(row)}: only notifies, never blocks" for row in rows]
+    if len(rows) == 1:
+        subject = "row is a budget that only notifies"
+        verdict = "it warns and never blocks, even when crossed"
+    else:
+        subject = "rows are budgets that only notify"
+        verdict = "they warn and never block, even when crossed"
+    header = f"{len(rows)} {subject} (notifyOnly true, action WARN_ONLY): {verdict}:"
+    return "\n".join([header] + lines)
+
+
+def _count_compiled_rows(result: Any, rules: List[Any]) -> str:
+    """Count the rule rows apart from the two kinds that never block."""
+    advisory_count = len(_advisory_rows(result))
+    notify_only_count = len(_notify_only_rows(result))
+    kinds = [f"{len(rules) - advisory_count - notify_only_count} rules"]
+    if notify_only_count:
+        kinds.append(f"{notify_only_count} budgets that only notify")
+    if advisory_count:
+        kinds.append(f"{advisory_count} notify-only per-person budgets")
+    if len(kinds) == 1:
+        return kinds[0]
+    return ", ".join(kinds[:-1]) + " and " + kinds[-1]
 
 
 _PERSONAL_LIMIT_STILL_LEFT_OUT = "PERSONAL_LIMIT_STILL_LEFT_OUT"
@@ -1547,7 +1818,9 @@ class CostControlsManager:
     async def create_cost_control(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Create a new cost control.
 
-        Validates presence of the boundary-required write fields, then injects
+        Refuses a field a cost control does not have and a periodOnly, which only
+        an update takes, validates presence of the
+        boundary-required write fields, then injects
         teamId when the caller omits it. The `action` value is passed through
         without a client-side enum check — the accepted set differs across
         environments (THROTTLE on prod but removed on dev; denyMessage is
@@ -1567,6 +1840,8 @@ class CostControlsManager:
                     "required_fields": list(_CREATE_REQUIRED_FIELDS),
                 },
             )
+        COST_CONTROL_FIELDS.refuse_unknown(control_data, container="control_data")
+        _refuse_period_only_on_create(control_data)
         missing = [f for f in _CREATE_REQUIRED_FIELDS if control_data.get(f) is None]
         if missing:
             raise create_structured_missing_parameter_error(
@@ -1613,8 +1888,9 @@ class CostControlsManager:
         """Update an existing cost control.
 
         PATCH is a partial update server-side, so the body is sent unchanged,
-        never merged with the stored control. It is refused first when it sets a
-        blank name or would leave a BLOCK control without a hardLimit. The stored
+        never merged with the stored control. It is refused first when it names a
+        field a cost control does not have, sets a blank name or would leave a
+        BLOCK control without a hardLimit. The stored
         control is read, through get_cost_control, only when the body alone
         cannot decide the latter; a read that fails for any other reason than
         not found refuses the update, since the platform stores a BLOCK control
@@ -1635,6 +1911,7 @@ class CostControlsManager:
                 action="update cost control",
                 examples={"usage": "update(control_id='cc_123', control_data={'hardLimit': 2000})"},
             )
+        COST_CONTROL_FIELDS.refuse_unknown(control_data, container="control_data")
         if isinstance(control_data, dict):
             _refuse_a_blank_name(control_data)
             await self._refuse_a_block_control_without_a_cap(control_id, control_data)
@@ -1871,10 +2148,14 @@ class CostControlsManager:
         ``_summarize_department_blocks`` and ``_summarize_department_warnings`` are
         what turn them into readable prose at the action boundary.
 
-        ``include_advisory`` adds the notify-only budgets
+        ``include_advisory`` adds the notify-only per-person budgets (alerts)
         (``ENFORCEMENT_ADVISORY_ROWS_NOTE``). It is refused beside ``rule_id``
         because the platform drops advisory rows on a narrowed read, and an
         answer without them would read as a team that has none.
+
+        ``include_notify_only`` adds the budgets that only notify
+        (``ENFORCEMENT_NOTIFY_ONLY_ROWS_NOTE``). It is not refused beside
+        ``rule_id``: the platform honours it there.
         """
         rule_id = _narrowing_rule_id(arguments)
         include_advisory = _include_advisory_requested(arguments)
@@ -1882,19 +2163,24 @@ class CostControlsManager:
             raise ToolError(
                 message=(
                     "include_advisory cannot be combined with rule_id: the platform "
-                    "returns notify-only budgets only on the whole-team read"
+                    "returns notify-only per-person budgets (alerts) only on the "
+                    "whole-team read"
                 ),
                 error_code=ErrorCodes.INVALID_PARAMETER,
                 field="include_advisory",
                 value=True,
                 suggestions=[
-                    "get_enforcement_rules(include_advisory=true) to list every rule "
-                    "and notify-only budget",
-                    "get_enforcement_rules(rule_id='cc_123') to read one cost-control rule",
+                    "get_enforcement_rules(include_advisory=true, include_notify_only=true) "
+                    "to list every rule, budget that only notifies and notify-only "
+                    "per-person budget (alert)",
+                    "get_enforcement_rules(rule_id='cc_123') to read one rule; "
+                    "include_notify_only=true is honoured beside rule_id",
                 ],
             )
         return await self.client.get_enforcement_rules(
-            rule_id=rule_id, include_advisory=include_advisory
+            rule_id=rule_id,
+            include_advisory=include_advisory,
+            include_notify_only=_include_notify_only_requested(arguments),
         )
 
     async def check_limits(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -2109,6 +2395,8 @@ class CostControlsManagement(ToolBase):
         "a warn threshold and a hard limit over a spend window with an enforcement "
         "action taken when the limit is crossed; the enforcement surface exposes "
         "the events fired and the compiled rules evaluated. "
+        + COST_CONTROL_GROUP_BY_NOTE
+        + " "
         "Guardrails can be scoped per department with groupBy=DEPARTMENT, and "
         "preview_department_group reports the direct children of a parent department "
         "before a rule is written - note the created DEPARTMENT rule itself is "
@@ -2164,7 +2452,7 @@ class CostControlsManagement(ToolBase):
                         "Cost control data for create or update operations. "
                         "Required for create: name, metricType, hardLimit, windowType, action. "
                         "windowType values observed on dev: DAILY, WEEKLY, MONTHLY, QUARTERLY (server-validated; not enforced client-side). "
-                        + HISTORY_FIELDS_NOTE
+                        + HISTORY_FIELDS_NOTE + " " + UNKNOWN_FIELDS_NOTE
                     ),
                     "properties": {
                         "name": {
@@ -2196,7 +2484,9 @@ class CostControlsManagement(ToolBase):
                                 "Spend level that triggers the enforcement action (required for "
                                 "create). On update, null clears it, which update refuses when the "
                                 "control would then be a BLOCK control with no hardLimit, including "
-                                "when the update sets action BLOCK on a control that has none."
+                                "when the update sets action BLOCK on a control that has none. To "
+                                "raise it only until the current period ends, send periodOnly "
+                                "RESTORE_LIMIT with it."
                             ),
                         },
                         "windowType": {
@@ -2228,11 +2518,10 @@ class CostControlsManagement(ToolBase):
                         "groupBy": {
                             "type": "string",
                             "description": (
-                                "Optional dimension to scope the guardrail per group, giving one "
-                                "independent budget per group value instead of a single pooled one. "
-                                "SUBSCRIBER caps each person; DEPARTMENT caps each department. "
-                                "Free string — the server validates the accepted set. "
-                                "JOB_TYPE and TOOL are not accepted, and a rule on a tool metric "
+                                "Optional dimension that gives one independent budget per person "
+                                "(SUBSCRIBER) or per department (DEPARTMENT) instead of a single pooled one. "
+                                + COST_CONTROL_GROUP_BY_NOTE
+                                + " JOB_TYPE and TOOL are not accepted, and a rule on a tool metric "
                                 "(TOOL_CALL_COUNT, TOOL_COST) takes no groupBy. "
                                 "Use preview_department_group to see the direct children of a parent department "
                                 "before creating a DEPARTMENT rule; note the created rule caps every "
@@ -2312,6 +2601,19 @@ class CostControlsManagement(ToolBase):
                             "format": "date-time",
                             "description": WARN_ONLY_UNTIL_NOTE,
                         },
+                        PERIOD_ONLY_FIELD: {
+                            "type": ["string", "null"],
+                            "enum": [*PERIOD_ONLY_VALUES, None],
+                            "description": PERIOD_ONLY_NOTE,
+                        },
+                        "notifyMeasuredPerson": {
+                            "type": ["boolean", "null"],
+                            "description": NOTIFY_MEASURED_PERSON_NOTE,
+                        },
+                        "copyDepartmentAdmins": {
+                            "type": ["boolean", "null"],
+                            "description": COPY_DEPARTMENT_ADMINS_NOTE,
+                        },
                         "notificationChannelIds": {
                             "type": "array",
                             "description": "Optional notification channel IDs alerted when the control fires",
@@ -2382,6 +2684,12 @@ class CostControlsManagement(ToolBase):
                     "type": "boolean",
                     "description": (
                         "Optional on get_enforcement_rules. " + ENFORCEMENT_ADVISORY_ROWS_NOTE
+                    ),
+                },
+                NOTIFY_ONLY_INCLUDE_ARGUMENT: {
+                    "type": "boolean",
+                    "description": (
+                        "Optional on get_enforcement_rules. " + ENFORCEMENT_NOTIFY_ONLY_ROWS_NOTE
                     ),
                 },
                 "since": {
@@ -2615,9 +2923,10 @@ class CostControlsManagement(ToolBase):
                             "dict (required: name, metricType, hardLimit, windowType, action; "
                             "optional: description, warnThreshold, shadowMode, enabled, groupBy, "
                             "filters, notificationChannelIds, notificationEmails, changeReason, "
-                            "aiAnomalyId). "
+                            "aiAnomalyId, notifyMeasuredPerson, copyDepartmentAdmins; periodOnly "
+                            "is refused on create). "
                             "Read accepted PROVIDER filter values with list_filter_values first. "
-                            + HISTORY_FIELDS_NOTE
+                            + HISTORY_FIELDS_NOTE + " " + UNKNOWN_FIELDS_NOTE
                         )
                     },
                     "update": {
@@ -2625,8 +2934,11 @@ class CostControlsManagement(ToolBase):
                         "control_data": (
                             "dict (partial — PATCH sends the given fields as-is). "
                             "notificationEmails: " + NOTIFICATION_EMAILS_PATCH_NOTE
+                            + f" periodOnly ({PERIOD_ONLY_VALUES_TEXT}) schedules or cancels a "
+                            "return of the hardLimit at the end of the current period and is "
+                            "sent only when given; see the limitations for its rules."
                             + " Read accepted PROVIDER filter values with list_filter_values first. "
-                            + HISTORY_FIELDS_NOTE
+                            + HISTORY_FIELDS_NOTE + " " + UNKNOWN_FIELDS_NOTE
                         ),
                     },
                     "delete": {
@@ -2643,6 +2955,7 @@ class CostControlsManagement(ToolBase):
                     "update(control_id='cc_123', control_data={'hardLimit': 2000})",
                     "update(control_id='cc_123', control_data={'hardLimit': 2000, 'changeReason': 'Raised for the Q4 launch'})",
                     "update(control_id='cc_123', control_data={'action': 'WARN_ONLY', 'warnOnlyUntil': '2027-01-15T00:00:00Z'})",
+                    "update(control_id='cc_123', control_data={'hardLimit': 2000, 'periodOnly': 'RESTORE_LIMIT'})",
                     "create(control_data={'name': 'Search tool cap', 'metricType': 'TOOL_COST', 'hardLimit': 50, 'windowType': 'MONTHLY', 'action': 'BLOCK', 'filters': [{'dimension': 'TOOL', 'operator': 'IS', 'value': 'web-search'}]})",
                     "delete(control_id='cc_123')",
                     "delete(control_id='cc_123', change_reason='Replaced by the department budget')",
@@ -2653,7 +2966,12 @@ class CostControlsManagement(ToolBase):
                     "shadowMode evaluates and logs a control without applying its enforcement action",
                     TOOL_METRICS_NOTE,
                     JOB_TYPE_AND_TOOL_FILTERS_NOTE,
+                    "groupBy: " + COST_CONTROL_GROUP_BY_NOTE,
                     "warnOnlyUntil: " + WARN_ONLY_UNTIL_NOTE,
+                    "periodOnly: " + PERIOD_ONLY_NOTE,
+                    "notifyMeasuredPerson: " + NOTIFY_MEASURED_PERSON_NOTE,
+                    "copyDepartmentAdmins: " + COPY_DEPARTMENT_ADMINS_NOTE,
+                    LIST_ENTRY_EXTRA_FIELDS_NOTE,
                     "A filter row carries either value or values, never both: "
                     + FILTER_IN_OPERATOR_NOTE,
                     FILTER_VALUES_NOTE,
@@ -2730,8 +3048,14 @@ class CostControlsManagement(ToolBase):
                     "get_enforcement_rules": {
                         "rule_id": "str (optional, narrows the compiled set to one rule)",
                         "include_advisory": (
-                            "bool (optional, also return the notify-only budgets, which "
-                            "never block; ignored upstream with rule_id, so refused with it)"
+                            "bool (optional, also return the notify-only per-person budgets "
+                            "(alerts), which never block; ignored upstream with rule_id, so "
+                            "refused with it)"
+                        ),
+                        NOTIFY_ONLY_INCLUDE_ARGUMENT: (
+                            "bool (optional, also return the budgets that only notify "
+                            "(notifyOnly true), which never block and are left out without "
+                            "it; honoured with rule_id)"
                         ),
                     },
                     "get_enforcement_rule_roster": {
@@ -2761,6 +3085,8 @@ class CostControlsManagement(ToolBase):
                     "get_enforcement_rules()",
                     "get_enforcement_rules(rule_id='cc_123')",
                     "get_enforcement_rules(include_advisory=true)",
+                    "get_enforcement_rules(include_notify_only=true)",
+                    "get_enforcement_rules(include_advisory=true, include_notify_only=true)",
                     "get_enforcement_rule_roster(rule_id='cc_123', band='BLOCKED', sort='PERCENT')",
                     "check_limits(subscriber='tomas@acme.com')",
                     "check_limits(department_id=173)",
@@ -2778,6 +3104,8 @@ class CostControlsManagement(ToolBase):
                     "empty rules list rather than a 404, so an empty narrowed read means "
                     "'no compiled rule with this id', never 'this team has no rules'",
                     ENFORCEMENT_ADVISORY_ROWS_NOTE,
+                    ENFORCEMENT_NOTIFY_ONLY_ROWS_NOTE,
+                    ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE,
                     "get_enforcement_rules output includes subscriber email addresses when "
                     "department budgets are blocking anyone (see this capability's description)",
                     "departmentBudgetBlocks is absent on tenants without department budgets; the "
@@ -2940,6 +3268,11 @@ class CostControlsManagement(ToolBase):
                                 "warnOnlyUntil": "2027-01-15T00:00:00Z",
                             },
                         },
+                        "raise_for_the_current_period": {
+                            "action": "update",
+                            "control_id": "cc_123",
+                            "control_data": {"hardLimit": 2000, "periodOnly": "RESTORE_LIMIT"},
+                        },
                         "tool_cost_guardrail": {
                             "action": "create",
                             "control_data": {
@@ -3002,9 +3335,13 @@ class CostControlsManagement(ToolBase):
                             "action": "get_enforcement_rules",
                             "rule_id": "cc_123",
                         },
-                        "get_enforcement_rules_with_notify_only_budgets": {
+                        "get_enforcement_rules_with_advisory_alerts": {
                             "action": "get_enforcement_rules",
                             "include_advisory": True,
+                        },
+                        "get_enforcement_rules_with_budgets_that_only_notify": {
+                            "action": "get_enforcement_rules",
+                            NOTIFY_ONLY_INCLUDE_ARGUMENT: True,
                         },
                         "get_enforcement_rule_roster": {
                             "action": "get_enforcement_rule_roster",
@@ -3103,6 +3440,7 @@ class CostControlsManagement(ToolBase):
                         },
                     },
                     "filter_notes": [FILTER_IN_OPERATOR_NOTE, FILTER_VALUES_NOTE],
+                    "list_notes": [LIST_ENTRY_EXTRA_FIELDS_NOTE],
                     "enforcement_notes": [
                         ENFORCEMENT_EVENT_ROW_FIELDS_NOTE,
                         ENFORCEMENT_GROUP_PAIR_NOTE,
@@ -3128,7 +3466,7 @@ class CostControlsManagement(ToolBase):
                     return [
                         TextContent(
                             type="text",
-                            text=f"Cost Controls Management Examples:\n{json.dumps({'action': 'get_examples', 'examples': capabilities['examples'], 'filter_notes': capabilities['filter_notes'], 'enforcement_notes': capabilities['enforcement_notes'], 'change_history_notes': capabilities['change_history_notes'], 'department_notes': capabilities['department_notes']}, indent=2)}",
+                            text=f"Cost Controls Management Examples:\n{json.dumps({'action': 'get_examples', **{key: capabilities[key] for key in EXAMPLES_PAYLOAD_KEYS}}, indent=2)}",
                         )
                     ]
                 return [
@@ -3244,15 +3582,10 @@ class CostControlsManagement(ToolBase):
                         )
                     ]
                 scope = f" for rule {requested_rule_id}" if requested_rule_id else ""
-                advisory_count = len(_advisory_rows(result))
-                counted = (
-                    f"{len(rules) - advisory_count} rules and {advisory_count} notify-only budgets"
-                    if advisory_count
-                    else f"{len(rules)} rules"
-                )
+                compiled_at = result.get("compiledAt") if isinstance(result, dict) else None
                 header = (
-                    f"Compiled enforcement rules{scope} ({counted}, "
-                    f"compiledAt={result.get('compiledAt') if isinstance(result, dict) else None}):"
+                    f"Compiled enforcement rules{scope} ({_count_compiled_rows(result, rules)}, "
+                    f"compiledAt={_header_text(compiled_at)}):"
                 )
                 # Extra lines, never a blank one: callers (and tests) split the
                 # first blank line to recover the JSON payload.
@@ -3265,6 +3598,13 @@ class CostControlsManagement(ToolBase):
                 warnings_summary = _summarize_department_warnings(result)
                 if warnings_summary:
                     header = f"{header}\n{warnings_summary}"
+                notify_only_summary = _summarize_notify_only_rows(
+                    result,
+                    requested=_include_notify_only_requested(arguments),
+                    narrowed=bool(requested_rule_id),
+                )
+                if notify_only_summary:
+                    header = f"{header}\n{notify_only_summary}"
                 advisory_summary = _summarize_advisory_rows(
                     result, requested=_include_advisory_requested(arguments)
                 )
@@ -3451,11 +3791,18 @@ class CostControlsManagement(ToolBase):
         payload = result if isinstance(result, dict) else {}
         rows = payload.get("rows")
         shown = len(rows) if isinstance(rows, list) else 0
+        not_checked = payload.get("notCheckedCount")
+        not_checked_text = (
+            f", {not_checked} not checked against the cap (checked false, band UNDER)"
+            if isinstance(not_checked, int) and not isinstance(not_checked, bool)
+            else ""
+        )
         return (
             f"Roster for rule {payload.get('ruleId')} ({payload.get('dimension')}): "
             f"{shown} row(s) of {payload.get('total')} matching; whole roster "
             f"{payload.get('blockedCount')} blocked, {payload.get('warnedCount')} warned, "
-            f"{payload.get('underCount')} under. This listing names people or departments:"
+            f"{payload.get('underCount')} under{not_checked_text}. "
+            "This listing names people or departments:"
         )
 
     @classmethod
@@ -3474,7 +3821,8 @@ class CostControlsManagement(ToolBase):
 
         Keeps only the identifying and guardrail-shape fields per entry
         (id, name, metricType, thresholds, action, enabled/shadowMode) so a
-        large page of controls does not dump every response-view field.
+        large page of controls does not dump every response-view field, plus a
+        pending period-end return and ownNumbersOnly on the entries that have them.
         """
         compact_entries = []
         for entry in result.get("cost_controls", []):
@@ -3492,6 +3840,8 @@ class CostControlsManagement(ToolBase):
                     "action": entry.get("action"),
                     "enabled": entry.get("enabled"),
                     "shadowMode": entry.get("shadowMode"),
+                    **_pending_return(entry),
+                    **_own_numbers_only(entry),
                 }
             )
         return {

@@ -421,3 +421,232 @@ class TestNullAndEmptyUpdateInputs:
         assert live[0] is False
         assert _sent_body(platform)["isPercentage"] is stored_flag
         assert platform.store["a1"]["isPercentage"] is stored_flag
+
+
+DEFAULT_ADDRESS = "default.recipient@example.com"
+NOT_AN_ADDRESS_REFUSAL = "is not an email address; nothing was sent"
+SPEND_ALERT = {
+    "name": "Spend over budget",
+    "alertType": "CUMULATIVE_USAGE",
+    "metricType": "TOTAL_COST",
+    "operatorType": "GREATER_THAN",
+    "threshold": 1000000,
+}
+
+
+@pytest.fixture
+def default_recipient():
+    with patch(
+        "src.revenium_mcp_server.tools_decomposed.alert_management.default_notification_email",
+        return_value=DEFAULT_ADDRESS,
+    ):
+        yield
+
+
+def _generic_create(**recipients):
+    return {"anomaly_data": {**SPEND_ALERT, **recipients.pop("nested", {})}, **recipients}
+
+
+GENERIC_CALLS = {
+    "validate": ("validate", {}),
+    "create": ("create", {}),
+    "create dry run": ("create", {"dry_run": True}),
+}
+CONVENIENCE_CALLS = {
+    "create_threshold_alert": {"name": "Spend spike", "threshold": 100},
+    "create_cumulative_usage_alert": {"name": "Monthly spend", "threshold": 1000},
+}
+BAD_GENERIC_RECIPIENTS = {
+    "workflow placeholder in email": ({"email": "<email to notify>"}, "email", "<email to notify>"),
+    "nested notificationAddresses": (
+        {"nested": {"notificationAddresses": ["not-an-email"]}},
+        "notificationAddresses",
+        "not-an-email",
+    ),
+    "flat list with one good and one bad": (
+        {"notificationAddresses": [ADDRESS, "ops at example dot com"]},
+        "notificationAddresses",
+        "ops at example dot com",
+    ),
+}
+BAD_CONVENIENCE_RECIPIENTS = {
+    "workflow placeholder in email": ({"email": "<email to notify>"}, "email", "<email to notify>"),
+    "notificationAddresses": (
+        {"notificationAddresses": ["not-an-email"]},
+        "notificationAddresses",
+        "not-an-email",
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_default_slack_channel", "default_recipient")
+class TestARecipientThatIsNotAnEmailAddress:
+    """BACK-7685: a recipient that is not an address is refused before anything is sent."""
+
+    @pytest.mark.parametrize("call", GENERIC_CALLS, ids=list(GENERIC_CALLS))
+    @pytest.mark.parametrize("bad", BAD_GENERIC_RECIPIENTS, ids=list(BAD_GENERIC_RECIPIENTS))
+    async def test_validate_create_and_its_dry_run_refuse_it_by_name(self, call, bad):
+        action, extra = GENERIC_CALLS[call]
+        recipients, field, value = BAD_GENERIC_RECIPIENTS[bad]
+        platform = FakeAnomalyPlatform()
+
+        failed, text = await answer(
+            _tools_over(platform).handle_action(action, {**_generic_create(**dict(recipients)), **extra})
+        )
+
+        assert failed is True
+        assert f"{field} '{value}' {NOT_AN_ADDRESS_REFUSAL}" in text
+        assert "for example ops@example.com" in text
+        assert "Validation passed" not in text
+        assert platform.created_bodies == []
+
+    @pytest.mark.parametrize("action", CONVENIENCE_CALLS, ids=list(CONVENIENCE_CALLS))
+    @pytest.mark.parametrize("bad", BAD_CONVENIENCE_RECIPIENTS, ids=list(BAD_CONVENIENCE_RECIPIENTS))
+    async def test_the_convenience_creates_refuse_it_by_name(self, action, bad):
+        recipients, field, value = BAD_CONVENIENCE_RECIPIENTS[bad]
+        platform = FakeAnomalyPlatform()
+
+        failed, text = await answer(
+            _tools_over(platform).handle_action(action, {**CONVENIENCE_CALLS[action], **recipients})
+        )
+
+        assert failed is True
+        assert f"{field} '{value}' {NOT_AN_ADDRESS_REFUSAL}" in text
+        assert platform.created_bodies == []
+
+    async def test_a_real_address_is_sent_as_given(self):
+        platform = FakeAnomalyPlatform()
+        tools = _tools_over(platform)
+
+        validated = await answer(tools.handle_action("validate", _generic_create(email=ADDRESS)))
+        created = await answer(tools.handle_action("create", _generic_create(email=ADDRESS)))
+
+        assert validated[0] is False and "Validation passed" in validated[1]
+        assert created[0] is False
+        assert platform.created_bodies[-1]["notificationAddresses"] == [ADDRESS]
+
+    async def test_without_an_address_validate_passes_and_create_notifies_the_default(self):
+        platform = FakeAnomalyPlatform()
+        tools = _tools_over(platform)
+
+        validated = await answer(tools.handle_action("validate", _generic_create()))
+        created = await answer(tools.handle_action("create", _generic_create()))
+
+        assert validated[0] is False and "Validation passed" in validated[1]
+        assert created[0] is False
+        assert platform.created_bodies[-1]["notificationAddresses"] == [DEFAULT_ADDRESS]
+
+    @pytest.mark.parametrize("action", CONVENIENCE_CALLS, ids=list(CONVENIENCE_CALLS))
+    async def test_a_convenience_create_without_an_address_notifies_the_default(self, action):
+        platform = FakeAnomalyPlatform()
+
+        failed, _ = await answer(_tools_over(platform).handle_action(action, CONVENIENCE_CALLS[action]))
+
+        assert failed is False
+        assert platform.created_bodies[-1]["notificationAddresses"] == [DEFAULT_ADDRESS]
+
+
+MALFORMED_ADDRESSES = [
+    "ops..team@example.com",
+    ".ops@example.com",
+    "ops.@example.com",
+    "ops@-example.com",
+    "ops@example-.com",
+    "ops@example..com",
+    "ops@exa_mple.com",
+    "ops@example",
+    "ops@10.0.0.1",
+    "ops@example.c0m",
+    "ops@example.c",
+    "jos\u00e9@example.com",
+    "ops@ex\u00e4mple.com",
+    "ops@example.\u0661\u0662\u0663",
+]
+DELIVERABLE_ADDRESSES = [
+    "ops+alerts@example.com",
+    "jane.doe@example.com",
+    "ops@mail.eu.example.com",
+    "ops@my-company.example.com",
+    "ops@example.technology",
+    "o'brien@example.ie",
+    "ops_team@example.co.uk",
+    "ops@123.example.com",
+    "ops@xn--bcher-kva.example.com",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_default_slack_channel", "default_recipient")
+class TestAnAddressThatOnlyLooksLikeOne:
+    """BACK-7685: a recipient must be a mailbox address, not just text with an @ in it."""
+
+    @pytest.mark.parametrize("address", MALFORMED_ADDRESSES)
+    async def test_validate_refuses_it_by_name(self, address):
+        platform = FakeAnomalyPlatform()
+
+        failed, text = await answer(_tools_over(platform).handle_action("validate", _generic_create(email=address)))
+
+        assert failed is True
+        assert f"email '{address}' {NOT_AN_ADDRESS_REFUSAL}" in text
+
+    @pytest.mark.parametrize("address", DELIVERABLE_ADDRESSES)
+    async def test_a_deliverable_address_is_created_as_given(self, address):
+        platform = FakeAnomalyPlatform()
+
+        failed, _ = await answer(
+            _tools_over(platform).handle_action("create", _generic_create(notificationAddresses=[address]))
+        )
+
+        assert failed is False
+        assert platform.created_bodies[-1]["notificationAddresses"] == [address]
+
+
+def _address_of_length(local_octets, label_octets=10, total_octets=None):
+    """An ASCII address whose local part, first domain label and whole length are as asked."""
+    local_part = "a" * local_octets
+    domain = "b" * label_octets + ".example.com"
+    while total_octets is not None and len(local_part) + 1 + len(domain) < total_octets:
+        missing = total_octets - len(local_part) - 1 - len(domain)
+        domain = "c" * min(missing - 1, 63) + "." + domain
+    return f"{local_part}@{domain}"
+
+
+OVERLONG_ADDRESSES = {
+    "local part of 65 octets": _address_of_length(65),
+    "domain label of 64 octets": _address_of_length(10, label_octets=64),
+    "address of 255 octets": _address_of_length(64, label_octets=63, total_octets=255),
+}
+LONGEST_DELIVERABLE_ADDRESSES = {
+    "local part of 64 octets": _address_of_length(64),
+    "domain label of 63 octets": _address_of_length(10, label_octets=63),
+    "address of 254 octets": _address_of_length(64, label_octets=63, total_octets=254),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_default_slack_channel", "default_recipient")
+class TestAnAddressLongerThanMailAllows:
+    """BACK-7685: an address over the SMTP or DNS length limits cannot be delivered to."""
+
+    @pytest.mark.parametrize("case", OVERLONG_ADDRESSES, ids=list(OVERLONG_ADDRESSES))
+    async def test_validate_refuses_it_by_name(self, case):
+        address = OVERLONG_ADDRESSES[case]
+        platform = FakeAnomalyPlatform()
+
+        failed, text = await answer(_tools_over(platform).handle_action("validate", _generic_create(email=address)))
+
+        assert failed is True
+        assert f"email '{address}' {NOT_AN_ADDRESS_REFUSAL}" in text
+
+    @pytest.mark.parametrize("case", LONGEST_DELIVERABLE_ADDRESSES, ids=list(LONGEST_DELIVERABLE_ADDRESSES))
+    async def test_the_longest_deliverable_address_is_created_as_given(self, case):
+        address = LONGEST_DELIVERABLE_ADDRESSES[case]
+        platform = FakeAnomalyPlatform()
+
+        failed, _ = await answer(
+            _tools_over(platform).handle_action("create", _generic_create(notificationAddresses=[address]))
+        )
+
+        assert failed is False
+        assert platform.created_bodies[-1]["notificationAddresses"] == [address]

@@ -986,6 +986,22 @@ class TestCostControlsAPIMethods:
         assert self.client.get.call_args.kwargs["params"] == {"include": "advisory"}
 
     @pytest.mark.asyncio
+    async def test_get_enforcement_rules_sends_notify_only_in_the_one_include_value(self):
+        await self.client.get_enforcement_rules(include_notify_only=True)
+        assert self.client.get.call_args.kwargs["params"] == {"include": "notify-only"}
+
+        await self.client.get_enforcement_rules(include_advisory=True, include_notify_only=True)
+        assert self.client.get.call_args.kwargs["params"] == {"include": "advisory,notify-only"}
+
+    @pytest.mark.asyncio
+    async def test_get_enforcement_rules_sends_notify_only_beside_rule_id(self):
+        await self.client.get_enforcement_rules(rule_id="nO7pQz1", include_notify_only=True)
+        assert self.client.get.call_args.kwargs["params"] == {
+            "ruleId": "nO7pQz1",
+            "include": "notify-only",
+        }
+
+    @pytest.mark.asyncio
     async def test_get_enforcement_rules_refuses_include_advisory_with_rule_id(self):
         with pytest.raises(ValueError, match="drop rule_id"):
             await self.client.get_enforcement_rules(rule_id="cc_1", include_advisory=True)
