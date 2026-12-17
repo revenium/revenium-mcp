@@ -684,6 +684,8 @@ class MetricType(str, Enum):
     # Evaluated from job outcome facts rather than AI transactions, and only usable
     # with the prerequisites in revenium_mcp_server.alert_metrics (BACK-3103).
     QUALITY_RATE = "QUALITY_RATE"
+    TOOL_COST = "TOOL_COST"
+    TOOL_CALL_COUNT = "TOOL_CALL_COUNT"
 
 
 class OperatorType(str, Enum):
@@ -729,6 +731,7 @@ class GroupByDimension(str, Enum):
     PROVIDER = "PROVIDER"
     AGENT = "AGENT"
     SUBSCRIBER = "SUBSCRIBER"
+    TOOL = "TOOL"
 
 
 class TriggerDuration(str, Enum):

@@ -19,6 +19,7 @@ from ..common.tool_surface import (
     domain_for,
     side_of_tool,
 )
+from ..common.usage_submission import nothing_runs_sentence
 from .engine import introspection_engine
 from .metadata import HOSTED_PERFORMANCE_METRICS_NOTE
 
@@ -418,7 +419,7 @@ To get more detailed information about any specific tool, you can ask me about i
         if served:
             text += f"**Supported Actions**: {', '.join(served)}\n\n"
         else:
-            text += "**Supported Actions**: None\n\n"
+            text += f"**Supported Actions**: {nothing_runs_sentence(public_name)}\n\n"
 
         if metadata.dependencies:
             text += "**Dependencies**:\n"

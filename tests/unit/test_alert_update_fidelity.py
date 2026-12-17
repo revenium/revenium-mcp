@@ -462,6 +462,111 @@ class TestAChangeReasonIsSentButNeverReadBack:
         assert platform.updated_bodies == []
 
 
+PERSON = "newhire@acme.com"
+
+
+@pytest.mark.asyncio
+class TestAConfirmPersonIsSentButNeverReadBack:
+    """BACK-7507: AIAnomalyResource.confirmPerson is "Never stored or returned"."""
+
+    async def test_an_update_confirming_a_person_the_answer_omits_is_reported_as_updated(
+        self, tools, platform
+    ):
+        result = await tools.handle_action(
+            "update",
+            {"anomaly_id": "b1", "anomaly_data": {"threshold": 75, "confirmPerson": PERSON}},
+        )
+
+        assert "Updated Successfully" in result[0].text
+        assert "not fully updated" not in result[0].text
+        assert _sent_body(platform)["confirmPerson"] == PERSON
+        assert "confirmPerson" not in platform.store["b1"]
+        assert platform.read_ids == ["b1"]
+
+    async def test_an_update_without_a_confirmation_sends_none(self, tools, platform):
+        await tools.handle_action("update", {"anomaly_id": "b1", "anomaly_data": {"threshold": 75}})
+
+        assert "confirmPerson" not in _sent_body(platform)
+
+    @pytest.mark.parametrize("blank", [None, "", "   "])
+    async def test_a_blank_confirmation_on_an_update_sends_none(self, tools, platform, blank):
+        await tools.handle_action(
+            "update",
+            {"anomaly_id": "b1", "anomaly_data": {"threshold": 75, "confirmPerson": blank}},
+        )
+
+        assert _sent_body(platform)["threshold"] == 75
+        assert "confirmPerson" not in _sent_body(platform)
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    async def test_a_confirmation_that_is_not_text_is_refused_before_the_alert_is_read(
+        self, tools, platform, dry_run
+    ):
+        with pytest.raises(ToolError) as refusal:
+            await tools.handle_action(
+                "update",
+                {"anomaly_id": "b1", "dry_run": dry_run, "anomaly_data": {"confirmPerson": 42}},
+            )
+
+        assert "confirmPerson" in refusal.value.message
+        assert platform.read_ids == []
+        assert platform.updated_bodies == []
+
+    async def test_the_dry_run_lists_the_confirmation_among_the_changes(self, tools, platform):
+        result = await tools.handle_action(
+            "update",
+            {
+                "anomaly_id": "b1",
+                "dry_run": True,
+                "anomaly_data": {"threshold": 75, "confirmPerson": PERSON},
+            },
+        )
+
+        assert f'"confirmPerson": "{PERSON}"' in result[0].text
+        assert platform.updated_bodies == []
+
+    async def test_a_reason_and_a_confirmation_alone_are_reported_as_possibly_unrecorded(
+        self, tools, platform
+    ):
+        result = await tools.handle_action(
+            "update",
+            {"anomaly_id": "b1", "anomaly_data": {"changeReason": REASON, "confirmPerson": PERSON}},
+        )
+
+        assert UNRECORDED_REASON_LINE in result[0].text
+
+    async def test_an_echoed_read_with_billing_data_and_warnings_is_reported_as_updated(
+        self, tools, platform
+    ):
+        echoed = {
+            **platform.store["b1"],
+            "threshold": 75,
+            "billingData": {"code": "BILLING_DATA_STALE", "lastSyncedOn": "2026-11-25"},
+            "warnings": [{"code": "NO_SPEND_SEEN_FOR_PERSON", "message": "No spend yet"}],
+        }
+
+        result = await tools.handle_action("update", {"anomaly_id": "b1", "anomaly_data": echoed})
+
+        assert "Updated Successfully" in result[0].text
+        assert _sent_body(platform)["threshold"] == 75
+        assert "billingData" not in _sent_body(platform)
+        assert "warnings" not in _sent_body(platform)
+
+    async def test_an_echoed_read_lists_neither_recomputed_field_among_the_dry_run_changes(
+        self, tools, platform
+    ):
+        echoed = {**platform.store["b1"], "threshold": 75, **RECOMPUTED_ON_READ}
+
+        result = await tools.handle_action(
+            "update", {"anomaly_id": "b1", "dry_run": True, "anomaly_data": echoed}
+        )
+
+        assert '"threshold": 75' in result[0].text
+        assert "billingData" not in result[0].text
+        assert "warnings" not in result[0].text
+        assert platform.updated_bodies == []
+
+
 UNRECORDED_REASON_LINE = "may not have recorded the change reason"
 
 
@@ -497,6 +602,25 @@ class TestAReasonOnAnUpdateThatChangesNothingElse:
 
         assert UNRECORDED_REASON_LINE in result[0].text
         assert platform.read_ids == ["a1"]
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    async def test_an_echoed_read_whose_billing_data_has_moved_since_is_reported_too(
+        self, tools, platform, dry_run
+    ):
+        platform.store["a1"]["billingData"] = {"code": "NO_BILLING_DATA", "lastSyncedOn": None}
+        platform.store["a1"]["warnings"] = []
+        echoed = {
+            **platform.store["a1"],
+            "billingData": {"code": "BILLING_DATA_STALE", "lastSyncedOn": "2026-11-25"},
+            "warnings": [{"code": "NO_SPEND_SEEN_FOR_PERSON", "message": "No spend yet"}],
+            "changeReason": REASON,
+        }
+
+        result = await tools.handle_action(
+            "update", {"anomaly_id": "a1", "dry_run": dry_run, "anomaly_data": echoed}
+        )
+
+        assert UNRECORDED_REASON_LINE in result[0].text
 
     async def test_a_reason_with_a_real_change_carries_no_such_line(self, tools, platform):
         result = await tools.handle_action(
@@ -1487,3 +1611,54 @@ class TestRequestCountIsAMetricThePlatformHas:
 
         assert REQUEST_COUNT in metrics["performance_metrics"]
         assert "REQUESTS_PER_MINUTE" in metrics["performance_metrics"]
+
+
+# What a read of the alert now carries besides its stored fields (BACK-7507).
+RECOMPUTED_ON_READ = {
+    "billingData": {"code": "BILLING_DATA_STALE", "lastSyncedOn": "2026-11-25", "reason": "Stale."},
+    "warnings": [{"code": "NO_SPEND_SEEN_FOR_PERSON", "message": "No spend yet"}],
+}
+
+
+@pytest.mark.asyncio
+class TestTheFieldsThePlatformRecomputesAreNeverSentBack:
+    """billingData and warnings are read-only on AIAnomalyResource and recomputed per answer."""
+
+    async def test_an_update_of_a_rule_read_with_them_sends_neither(self):
+        platform = FakeAnomalyPlatform([threshold_alert("a1", **RECOMPUTED_ON_READ)])
+
+        flagged, text = await answer(
+            _tools_over(platform).handle_action(
+                "update", {"anomaly_id": "a1", "anomaly_data": {"threshold": 75}}
+            )
+        )
+
+        assert flagged is False, text
+        assert _sent_body(platform)["threshold"] == 75
+        assert "billingData" not in _sent_body(platform)
+        assert "warnings" not in _sent_body(platform)
+
+    async def test_an_update_of_a_rule_read_without_them_sends_its_stored_fields(self):
+        stored = threshold_alert("a1")
+        platform = FakeAnomalyPlatform([stored])
+
+        await _tools_over(platform).handle_action(
+            "update", {"anomaly_id": "a1", "anomaly_data": {"threshold": 75}}
+        )
+
+        assert _sent_body(platform) == {**stored, "threshold": 75}
+
+    @pytest.mark.parametrize("action, stored_enabled", SWITCH_CASES, ids=SWITCH_IDS)
+    async def test_switching_a_rule_read_with_them_sends_neither(self, action, stored_enabled):
+        platform = FakeAnomalyPlatform(
+            [threshold_alert("a1", enabled=stored_enabled, **RECOMPUTED_ON_READ)]
+        )
+
+        flagged, text = await answer(
+            _tools_over(platform).handle_action(action, _switch_arguments(action, "a1"))
+        )
+
+        assert flagged is False, text
+        assert _sent_body(platform)["enabled"] is (not stored_enabled)
+        assert "billingData" not in _sent_body(platform)
+        assert "warnings" not in _sent_body(platform)

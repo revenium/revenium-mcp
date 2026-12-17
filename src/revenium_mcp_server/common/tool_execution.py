@@ -25,6 +25,7 @@ from .dry_run_guard import normalise_dry_run, refuse_unsupported_dry_run
 from .scoped_login_answer import answer_within_caller_scope
 from .split_tool_guidance import HELP_ACTIONS, actions_by_tool_section, sibling_sentence
 from .tool_surface import domain_for
+from .usage_submission import refuse_metering_write_without_metering_key
 from ..log_context import bind_tenant_context, clear_tenant_context, sanitize_error_message
 
 
@@ -58,6 +59,7 @@ async def standardized_tool_execution(
         ScopedLoginRefused: For an action the platform does not open to a scoped login
     """
     action, arguments = resolve_department_aliases(tool_name, action, arguments)
+    await refuse_metering_write_for_caller(tool_name, action, tool_class)
     refuse_unsupported_dry_run(tool_name, action, arguments)
     arguments = normalise_dry_run(arguments)
     if ctx is None:
@@ -69,6 +71,22 @@ async def standardized_tool_execution(
         arguments,
         lambda: _execute_tool(tool_name, action, arguments, tool_class, ctx),
     )
+
+
+async def refuse_metering_write_for_caller(tool_name: str, action: str, tool_class: Any) -> None:
+    """Refuse a metering write this server cannot run, with the guidance the caller reads.
+
+    It runs ahead of the dry_run guard, so a dry run is told why the action is
+    unavailable, and ahead of the wrong-tool redirect, so a read tool does not
+    send the caller to a write tool that refuses the action.
+    """
+    from .error_handling import ToolError
+
+    try:
+        refuse_metering_write_without_metering_key(tool_name, action)
+    except ToolError as refusal:
+        await _carry_guidance_to_caller(refusal, tool_name, tool_class)
+        raise
 
 
 async def _execute_tool(
@@ -263,7 +281,7 @@ async def _with_actions_by_tool(
     called = called_tool_of(tool_name)
     if action not in HELP_ACTIONS or called is None or domain_for(called).write_name is None:
         return result
-    actions = await _valid_actions(tool_name, tool_class)
+    actions = await advertised_actions(tool_name, tool_class)
     if not actions:
         return result
     section = TextContent(type="text", text=actions_by_tool_section(called, actions))
@@ -275,7 +293,7 @@ async def _carry_guidance_to_caller(error: Any, tool_name: str, tool_class: Any)
     from .error_handling import caller_message
 
     valid_actions = (
-        await _valid_actions(tool_name, tool_class) if error.field == "action" else []
+        await advertised_actions(tool_name, tool_class) if error.field == "action" else []
     )
     called = called_tool_of(tool_name)
     sibling_note = ""
@@ -291,7 +309,7 @@ async def _carry_guidance_to_caller(error: Any, tool_name: str, tool_class: Any)
     error.args = (text,)
 
 
-async def _valid_actions(tool_name: str, tool_class: Any) -> List[str]:
+async def advertised_actions(tool_name: str, tool_class: Any) -> List[str]:
     """The tool's advertised actions; empty when they cannot be read."""
     from ..introspection.integration import introspection_integration
 

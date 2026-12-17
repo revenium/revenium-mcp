@@ -38,9 +38,18 @@ from pydantic import (
 )
 
 
+class ChangeUnit(Enum):
+    """
+    PERCENT for PERCENT_INCREASE and PERCENT_DECREASE, ABSOLUTE for INCREASES_BY and DECREASES_BY. Stored, not derived, because the rule's operator can be edited later. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.
+    """
+
+    PERCENT = 'PERCENT'
+    ABSOLUTE = 'ABSOLUTE'
+
+
 class Dimension(StrEnum):
     """
-    The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered
+    The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered. JOB_TYPE is not accepted on alerts. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert, which filters only by TOOL, AGENT and PRODUCT, and refused on every other metric. DEPARTMENT is accepted only on a Department budget.
     """
 
     ORGANIZATION = 'ORGANIZATION'
@@ -51,8 +60,11 @@ class Dimension(StrEnum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
 
 
@@ -76,7 +88,7 @@ class AIAnomalyFilter(BaseModel):
 
     dimension: Dimension = Field(
         ...,
-        description='The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered',
+        description='The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered. JOB_TYPE is not accepted on alerts. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert, which filters only by TOOL, AGENT and PRODUCT, and refused on every other metric. DEPARTMENT is accepted only on a Department budget.',
     )
     includeDescendants: Optional[bool] = Field(
         None,
@@ -104,7 +116,7 @@ class AIAnomalyFilterRead(BaseModel):
 
     dimension: Dimension = Field(
         ...,
-        description='The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered',
+        description='The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered. JOB_TYPE is not accepted on alerts. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert, which filters only by TOOL, AGENT and PRODUCT, and refused on every other metric. DEPARTMENT is accepted only on a Department budget.',
     )
     includeDescendants: Optional[bool] = Field(
         None,
@@ -132,7 +144,7 @@ class AIAnomalyFilterWrite(BaseModel):
 
     dimension: Dimension = Field(
         ...,
-        description='The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered',
+        description='The dimension to filter on. Dimensions represent different aspects of AI usage that can be filtered. JOB_TYPE is not accepted on alerts. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert, which filters only by TOOL, AGENT and PRODUCT, and refused on every other metric. DEPARTMENT is accepted only on a Department budget.',
     )
     includeDescendants: Optional[bool] = Field(
         None,
@@ -174,7 +186,7 @@ class DataSource(Enum):
 
 class FiringState(Enum):
     """
-    Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current.
+    Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current. A locked rule's state is not shown to a Department Admin: it always reads UNKNOWN for them.
     """
 
     FIRING = 'FIRING'
@@ -184,7 +196,7 @@ class FiringState(Enum):
 
 class GroupBy(Enum):
     """
-    The dimension by which to group monitoring. When specified, the alert rule is evaluated separately for each unique value of this dimension (e.g., per ORGANIZATION, per MODEL, per PRODUCT)
+    The dimension to split the alert rule by. When set, the rule is evaluated separately for each value of the dimension (for example per ORGANIZATION, per MODEL, per PRODUCT). JOB_TYPE is not accepted. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert. On create, omit it or send null to watch one total. On update, omit it to keep the saved grouping, or send null to remove the grouping and watch one total.
     """
 
     ORGANIZATION = 'ORGANIZATION'
@@ -195,14 +207,18 @@ class GroupBy(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
+    NoneType_None = None
 
 
 class MetricType(StrEnum):
     """
-    The AI metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures
+    The metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures. TOOL_COST and TOOL_CALL_COUNT track the priced calls of tools (POST /v2/tool/events) instead of AI calls: only THRESHOLD and CUMULATIVE_USAGE alerts on SDK data take them, they filter and group only by TOOL, AGENT and PRODUCT, and the shortest period is FIFTEEN_MINUTES. A tool alert counts the calls isotope's Tool Costs pages count, leaving out those of a coding assistant's agent unless the team bills that provider at api rates; a tool guardrail's live counter counts every priced call. A PRODUCT filter or grouping matches the product's name here, not its id. Saving a new alert on a tool metric answers 422 for an organization where alerts on tool usage are not switched on
     """
 
     TOTAL_COST = 'TOTAL_COST'
@@ -228,6 +244,8 @@ class MetricType(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_COST = 'TOOL_COST'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
 
 
 class OperatorType(StrEnum):
@@ -332,6 +350,10 @@ class AdministratorName(BaseModel):
 
 
 class Scope(StrEnum):
+    """
+    Whether the rule binds named people, a department, or everyone.
+    """
+
     EVERYONE = 'EVERYONE'
     DEPARTMENT = 'DEPARTMENT'
     PEOPLE = 'PEOPLE'
@@ -340,7 +362,10 @@ class Scope(StrEnum):
 class Affected(BaseModel):
     count: Optional[int] = None
     departmentName: Optional[str] = None
-    scope: Optional[Scope] = None
+    scope: Optional[Scope] = Field(
+        None,
+        description='Whether the rule binds named people, a department, or everyone.',
+    )
 
 
 class Source(Enum):
@@ -408,6 +433,63 @@ class AheadBehindLinearResource(BaseModel):
     )
     status: Optional[Status] = Field(
         None, description='Status vs linear expectation', examples=['AHEAD']
+    )
+
+
+class Code(StrEnum):
+    """
+    BILLING_DATA_STALE when the billing data the rule reads has not updated for two full days; NO_BILLING_DATA when the rule has no billing data to read.
+    """
+
+    NO_BILLING_DATA = 'NO_BILLING_DATA'
+    BILLING_DATA_STALE = 'BILLING_DATA_STALE'
+
+
+class AlertBillingDataResource(BaseModel):
+    """
+    Why a billed rule is not being checked against current spend: its provider billing data is stale or missing
+    """
+
+    code: Code = Field(
+        ...,
+        description='BILLING_DATA_STALE when the billing data the rule reads has not updated for two full days; NO_BILLING_DATA when the rule has no billing data to read.',
+        examples=['BILLING_DATA_STALE'],
+    )
+    lastSyncedOn: Optional[date_aliased] = Field(
+        None,
+        description="The last day the rule's billing data is complete through, in UTC. Null for NO_BILLING_DATA.",
+        examples=['2026-11-25'],
+    )
+    reason: str = Field(
+        ...,
+        description='The same state in words, for a reader of the API. A client that shows its own words should render from `code` and `lastSyncedOn`.',
+        examples=[
+            'Billing data has not updated since 2026-11-25, so this rule is not being checked against current spend. Check the billing connection in the Providers section of Revenium.'
+        ],
+    )
+
+
+class AlertBillingDataResourceRead(BaseModel):
+    """
+    Why a billed rule is not being checked against current spend: its provider billing data is stale or missing
+    """
+
+    code: Code = Field(
+        ...,
+        description='BILLING_DATA_STALE when the billing data the rule reads has not updated for two full days; NO_BILLING_DATA when the rule has no billing data to read.',
+        examples=['BILLING_DATA_STALE'],
+    )
+    lastSyncedOn: Optional[date_aliased] = Field(
+        None,
+        description="The last day the rule's billing data is complete through, in UTC. Null for NO_BILLING_DATA.",
+        examples=['2026-11-25'],
+    )
+    reason: str = Field(
+        ...,
+        description='The same state in words, for a reader of the API. A client that shows its own words should render from `code` and `lastSyncedOn`.',
+        examples=[
+            'Billing data has not updated since 2026-11-25, so this rule is not being checked against current spend. Check the billing connection in the Providers section of Revenium.'
+        ],
     )
 
 
@@ -762,13 +844,17 @@ class BlockedNowRule(BaseModel):
 class BlockedPerson(BaseModel):
     blockedBy: Optional[list[str]] = Field(
         None,
-        description='Every rule blocking the person: department caps first, strongest first, then per-person rules.',
+        description='Every rule blocking the person: department caps first, strongest first, then per-person rules, then pooled caps.',
     )
     email: Optional[str] = None
     key: Optional[str] = Field(
         None, description='The value to put in /spend/check?subscriber=.'
     )
-    label: Optional[str] = None
+    label: Optional[str] = Field(
+        None,
+        description="The person's directory name, else their address, else their key.",
+        examples=['Tomas Ruiz'],
+    )
 
 
 class BudgetDepartmentFilterResource(BaseModel):
@@ -800,6 +886,11 @@ class BudgetGroupResult(BaseModel):
     currentValue: Optional[float] = Field(
         None, description='Current cumulative value for this group', examples=[450.25]
     )
+    departmentDeleted: Optional[bool] = Field(
+        None,
+        description="Department-grouped budgets only: true when this group's department was deleted. Its spend this period is still shown, but it is never checked against the limit: it never alerts, never counts as over the limit, at risk or worst, and percentUsed and remaining are null.",
+        examples=[False],
+    )
     groupDisplayName: Optional[str] = Field(
         None, description='Human-readable group name', examples=['Acme Corporation']
     )
@@ -808,17 +899,17 @@ class BudgetGroupResult(BaseModel):
     )
     percentUsed: Optional[float] = Field(
         None,
-        description="Share of this group's budget used, as a fraction: this group's currentValue divided by the threshold. For example 0.75 means 75%. A value above 1 means the group exceeded the budget. Null when the threshold is zero.",
+        description="Share of this group's budget used, as a fraction: this group's currentValue divided by the threshold. For example 0.75 means 75%. A value above 1 means the group exceeded the budget. Null when the threshold is zero or the group's department was deleted.",
         examples=[0.4503],
     )
     remaining: Optional[float] = Field(
         None,
-        description='Remaining budget for this group, null if threshold is zero',
+        description="Remaining budget for this group. Null when the threshold is zero or the group's department was deleted",
         examples=[549.75],
     )
 
 
-class Code(StrEnum):
+class Code2(StrEnum):
     """
     Machine-readable note
     """
@@ -831,7 +922,7 @@ class BudgetNoticeResource(BaseModel):
     A note about a budget whose figures are correct
     """
 
-    code: Optional[Code] = Field(
+    code: Optional[Code2] = Field(
         None, description='Machine-readable note', examples=['NO_MEMBERS']
     )
     text: Optional[str] = Field(
@@ -839,6 +930,26 @@ class BudgetNoticeResource(BaseModel):
         description='Plain-language text to show the admin',
         examples=['No one is assigned to this department.'],
     )
+
+
+class Period(StrEnum):
+    """
+    The budget period these totals cover. A budget on any other period has its own entry.
+    """
+
+    ONE_MINUTE = 'ONE_MINUTE'
+    FIVE_MINUTES = 'FIVE_MINUTES'
+    FIFTEEN_MINUTES = 'FIFTEEN_MINUTES'
+    THIRTY_MINUTES = 'THIRTY_MINUTES'
+    ONE_HOUR = 'ONE_HOUR'
+    TWELVE_HOURS = 'TWELVE_HOURS'
+    TWENTY_FOUR_HOURS = 'TWENTY_FOUR_HOURS'
+    SEVEN_DAYS = 'SEVEN_DAYS'
+    THIRTY_DAYS = 'THIRTY_DAYS'
+    DAILY = 'DAILY'
+    WEEKLY = 'WEEKLY'
+    MONTHLY = 'MONTHLY'
+    QUARTERLY = 'QUARTERLY'
 
 
 class CumulativePeriod(StrEnum):
@@ -889,15 +1000,19 @@ class MetricType3(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
-class Code1(StrEnum):
+class Code3(StrEnum):
     """
-    Machine-readable cause. SPEND_UNAVAILABLE: a retry may work. DEPARTMENT_DELETED: the budget's department no longer exists; edit or delete the budget
+    Machine-readable cause. SPEND_UNAVAILABLE: a retry may work. DEPARTMENT_DELETED: the budget's department no longer exists; edit or delete the budget. NO_BILLING_DATA: a billed budget whose provider has no valid billing connection with synced data, because it has not synced yet or its key is no longer valid; it fills in when billing data arrives. BILLING_DATA_STALE: a billed budget whose provider's billing data is more than two days behind the current UTC date, so this period's spend is not known; the reason names the last day the data is complete through, and it fills in once billing data catches up
     """
 
     SPEND_UNAVAILABLE = 'SPEND_UNAVAILABLE'
     DEPARTMENT_DELETED = 'DEPARTMENT_DELETED'
+    NO_BILLING_DATA = 'NO_BILLING_DATA'
+    BILLING_DATA_STALE = 'BILLING_DATA_STALE'
 
 
 class BudgetUnavailableResource(BaseModel):
@@ -905,9 +1020,9 @@ class BudgetUnavailableResource(BaseModel):
     Why a budget on the portfolio has no figures right now
     """
 
-    code: Optional[Code1] = Field(
+    code: Optional[Code3] = Field(
         None,
-        description="Machine-readable cause. SPEND_UNAVAILABLE: a retry may work. DEPARTMENT_DELETED: the budget's department no longer exists; edit or delete the budget",
+        description="Machine-readable cause. SPEND_UNAVAILABLE: a retry may work. DEPARTMENT_DELETED: the budget's department no longer exists; edit or delete the budget. NO_BILLING_DATA: a billed budget whose provider has no valid billing connection with synced data, because it has not synced yet or its key is no longer valid; it fills in when billing data arrives. BILLING_DATA_STALE: a billed budget whose provider's billing data is more than two days behind the current UTC date, so this period's spend is not known; the reason names the last day the data is complete through, and it fills in once billing data catches up",
         examples=['SPEND_UNAVAILABLE'],
     )
     reason: Optional[str] = Field(
@@ -955,7 +1070,7 @@ class Scope1(StrEnum):
 
 class Membership(StrEnum):
     """
-    RESOLVED: the rules' appliesToCaller answers are present, except where that field lists a reason to leave one out. UNAVAILABLE: Revenium could not read which departments the caller belongs to, so they are absent. NOT_NEEDED: the answer has no department rule, so nothing was looked up.
+    RESOLVED: the rules' appliesToCaller answers are present, except where that field lists a reason to leave one out. UNAVAILABLE: Revenium could not read which departments the caller belongs to, so they are absent. NOT_NEEDED: the answer has no department rule and no rule that gives each person their own number, so nothing was looked up.
     """
 
     RESOLVED = 'RESOLVED'
@@ -971,7 +1086,7 @@ class CallerScope(BaseModel):
     )
     membership: Optional[Membership] = Field(
         None,
-        description="RESOLVED: the rules' appliesToCaller answers are present, except where that field lists a reason to leave one out. UNAVAILABLE: Revenium could not read which departments the caller belongs to, so they are absent. NOT_NEEDED: the answer has no department rule, so nothing was looked up.",
+        description="RESOLVED: the rules' appliesToCaller answers are present, except where that field lists a reason to leave one out. UNAVAILABLE: Revenium could not read which departments the caller belongs to, so they are absent. NOT_NEEDED: the answer has no department rule and no rule that gives each person their own number, so nothing was looked up.",
         examples=['RESOLVED'],
     )
 
@@ -1067,7 +1182,7 @@ class Kind(StrEnum):
 
 class Role1(StrEnum):
     """
-    The role the author acted under. A change saved before roles were recorded, and every alert change, reads ADMINISTRATOR, the only role that could make it; a system change reads SYSTEM.
+    The role the author acted under. A change saved before roles were recorded reads ADMINISTRATOR, the only role that could make it; a system change reads SYSTEM.
     """
 
     ADMINISTRATOR = 'ADMINISTRATOR'
@@ -1098,12 +1213,12 @@ class ChangedBy(BaseModel):
     kind: Optional[Kind] = Field(None, description='The kind of author')
     role: Optional[Role1] = Field(
         None,
-        description='The role the author acted under. A change saved before roles were recorded, and every alert change, reads ADMINISTRATOR, the only role that could make it; a system change reads SYSTEM.',
+        description='The role the author acted under. A change saved before roles were recorded reads ADMINISTRATOR, the only role that could make it; a system change reads SYSTEM.',
         examples=['DEPARTMENT_ADMIN'],
     )
     value: Optional[str] = Field(
         None,
-        description='The stored author exactly as recorded, already masked; `SYSTEM` for a system change, a change with no recorded author, and the starting state recorded when change history began. Any other starting state keeps its recorded author. `administrator` or `department admin` where the author is shown to a Member or Department Admin by role.',
+        description='The stored author exactly as recorded, already masked; `SYSTEM` for a system change, a change with no recorded author, and the starting state recorded when change history began. Any other starting state keeps its recorded author.',
         examples=['ops@acme.com via API key 5jW1GD (ci-bot)'],
     )
 
@@ -1113,7 +1228,7 @@ class Option(StrEnum):
     RAISE_LIMIT = 'RAISE_LIMIT'
     WAIT = 'WAIT'
     WARN_ONLY_UNTIL = 'WARN_ONLY_UNTIL'
-    SWITCH_TO_REHEARSAL = 'SWITCH_TO_REHEARSAL'
+    SWITCH_TO_SHADOW = 'SWITCH_TO_SHADOW'
     TURN_OFF = 'TURN_OFF'
 
 
@@ -1201,8 +1316,11 @@ class GroupBy3(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
 
 
@@ -1230,6 +1348,8 @@ class MetricType5(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class PeriodType(StrEnum):
@@ -1257,6 +1377,11 @@ class ContextPriceBandResource(BaseModel):
         ...,
         description="The band applies to a prompt larger than this many tokens. Must be 0 or more: a prompt below the first band is billed at the model's own prices.",
         examples=[272000],
+    )
+    cacheCreation12hrCostPerInputToken: Optional[float] = Field(
+        None,
+        description="Cost per input token for 12-hour-TTL cache creation in USD (OpenAI) for a prompt in this band. Used only when this band or the model has a cacheCreationCostPerInputToken; without one, 12-hour writes bill at the same rate as other cache writes. Omit it to use the model's ordinary 12-hour cache-creation price.",
+        examples=[2e-05],
     )
     cacheCreation1hrCostPerInputToken: Optional[float] = Field(
         None,
@@ -1299,6 +1424,11 @@ class ContextPriceBandResourceRead(BaseModel):
         ...,
         description="The band applies to a prompt larger than this many tokens. Must be 0 or more: a prompt below the first band is billed at the model's own prices.",
         examples=[272000],
+    )
+    cacheCreation12hrCostPerInputToken: Optional[float] = Field(
+        None,
+        description="Cost per input token for 12-hour-TTL cache creation in USD (OpenAI) for a prompt in this band. Used only when this band or the model has a cacheCreationCostPerInputToken; without one, 12-hour writes bill at the same rate as other cache writes. Omit it to use the model's ordinary 12-hour cache-creation price.",
+        examples=[2e-05],
     )
     cacheCreation1hrCostPerInputToken: Optional[float] = Field(
         None,
@@ -1367,7 +1497,7 @@ class ConversionFunnelResourceRead(BaseModel):
 
 class Dimension3(Enum):
     """
-    The AI metric dimension to match against
+    The AI metric dimension to match against. JOB_TYPE matches the call's `agenticJobType` and never counts a coding-assistant call (`costSource` coding_assistant); a new JOB_TYPE filter is accepted only for organizations where the job type scope is switched on, and otherwise saving answers 422. TOOL matches a tool event's `toolId`. A budget on a tool metric filters only on TOOL, AGENT and PRODUCT, and TOOL is accepted only on such a budget.
     """
 
     ORGANIZATION = 'ORGANIZATION'
@@ -1378,8 +1508,11 @@ class Dimension3(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
 
 
@@ -1398,11 +1531,13 @@ class Operator3(Enum):
 
 class CostControlFilterResource(BaseModel):
     """
-    A single filter predicate applied to a cost control evaluation.
+    A single filter predicate applied to a budget evaluation.
     """
 
     dimension: Optional[Dimension3] = Field(
-        ..., description='The AI metric dimension to match against', examples=['MODEL']
+        ...,
+        description="The AI metric dimension to match against. JOB_TYPE matches the call's `agenticJobType` and never counts a coding-assistant call (`costSource` coding_assistant); a new JOB_TYPE filter is accepted only for organizations where the job type scope is switched on, and otherwise saving answers 422. TOOL matches a tool event's `toolId`. A budget on a tool metric filters only on TOOL, AGENT and PRODUCT, and TOOL is accepted only on such a budget.",
+        examples=['MODEL'],
     )
     includeDescendants: Optional[bool] = Field(
         None,
@@ -1427,7 +1562,7 @@ class CostControlFilterResource(BaseModel):
 
 class Action(Enum):
     """
-    Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.
+    Enforcement action taken when `hardLimit` is crossed (and budget is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.
     """
 
     BLOCK = 'BLOCK'
@@ -1436,7 +1571,7 @@ class Action(Enum):
 
 class CreatedAs(Enum):
     """
-    The role the creator acted under. Null with createdBy. A rule created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.
+    The role the creator acted under. Null with createdBy. A budget created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.
     """
 
     ADMINISTRATOR = 'ADMINISTRATOR'
@@ -1446,7 +1581,7 @@ class CreatedAs(Enum):
 
 class GroupBy4(Enum):
     """
-    Optional dimension to partition the rule evaluation (per-model, per-provider, etc.). Omit a field to keep its current value. Send null to clear it.
+    Optional dimension to enforce the limit separately for each value. Supported: SUBSCRIBER (per person; on any metric other than TOTAL_COST it needs a DEPARTMENT filter) and DEPARTMENT. Leave it unset for one limit shared by everything the budget matches, and use a filter to limit one value. Any other dimension is refused with a 400 that names it, and a budget on a tool metric takes no groupBy. Omit a field to keep its current value. Send null to clear it.
     """
 
     ORGANIZATION = 'ORGANIZATION'
@@ -1457,15 +1592,18 @@ class GroupBy4(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
     NoneType_None = None
 
 
 class MetricType6(Enum):
     """
-    The AI metric the rule evaluates against
+    The metric the budget evaluates against. The tool metrics count tool events (POST /v2/tool/events) and no AI call: TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars. Every other metric counts AI calls and no tool event. A tool metric counts from the budget's creation, or from its last edit that changed what it counts (its filters or window, also while the budget is paused; switching a paused budget back on keeps its count), not from the start of the window. A budget cannot switch to or from a tool metric. The tool metrics are accepted only for organizations where guardrails on tool calls are switched on, and otherwise saving answers 422.
     """
 
     TOTAL_COST = 'TOTAL_COST'
@@ -1479,6 +1617,8 @@ class MetricType6(Enum):
     AUDIO_COUNT = 'AUDIO_COUNT'
     CHARACTER_COUNT = 'CHARACTER_COUNT'
     CREDITS_CONSUMED = 'CREDITS_CONSUMED'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class ModifiedAs(Enum):
@@ -1489,6 +1629,25 @@ class ModifiedAs(Enum):
     ADMINISTRATOR = 'ADMINISTRATOR'
     DEPARTMENT_ADMIN = 'DEPARTMENT_ADMIN'
     SYSTEM = 'SYSTEM'
+
+
+class PeriodEndAction(Enum):
+    """
+    What happens at `hardLimitUntil` to a period-only raise; null when the limit is permanent.
+    """
+
+    RESTORE_LIMIT = 'RESTORE_LIMIT'
+    RETURN_TO_SHARED_LIMIT = 'RETURN_TO_SHARED_LIMIT'
+
+
+class PeriodOnly(Enum):
+    """
+    Update only; refused on create (400). Department Admins may send it on the budgets they may write. One rule: what is scheduled happens unless `PERMANENT` is sent. Omitted or null, it gives no instruction and changes nothing about a pending return; the pending action is read from `periodEndAction`. `RESTORE_LIMIT` makes the `hardLimit` sent in the same update last until the current `windowType` period ends (UTC, see `periodEndsAt`), then puts back the limit the budget had before. A first `RESTORE_LIMIT` needs a `hardLimit` above the current one in the same update (400), a budget that already has a limit (422), and no `windowType` or `metricType` change (400). While a return is pending: a different `hardLimit`, with `RESTORE_LIMIT` or with no instruction, changes the amount and keeps `hardLimitAfter` and `hardLimitUntil`, and must stay above `hardLimitAfter` (400; it may be below the current one); the current `hardLimit` alone changes nothing; `hardLimit: null` and a `windowType` or `metricType` change need `PERMANENT` (400). `PERMANENT` cancels a pending return, keeping the current or the sent `hardLimit` for good, and unlocks those changes in the same update; with nothing pending it changes nothing. Between `hardLimitUntil` and the automatic return (about a minute) a change of `hardLimit`, `windowType`, `metricType`, `groupBy` or any filter, or any `periodOnly`, is refused with 409; other fields apply. A daily budget raised at 23:59 UTC returns at midnight. The return is recorded in the change history as a system change. Switching the budget off keeps the return; deleting it drops it. `RETURN_TO_SHARED_LIMIT` is for a personal limit (one Subscriber IS filter) carved from a team rule that leaves its person out by name with the same metric, period and other filters (422 otherwise); it needs no `hardLimit`, may not come with a `groupBy` or filter change (400, and while it is pending such a change needs `PERMANENT`), and a Department Admin who may not change every matching team rule gets 403. A `hardLimit` change with no instruction keeps a pending `RETURN_TO_SHARED_LIMIT` exactly as stored, its approved rules included, and needs no such approval. When the period ends, the person is put back under the matching rules approved with the request and the personal limit is deleted; it is kept, and only the return dropped, when none of those rules is left or another rule still leaves the person out.
+    """
+
+    RESTORE_LIMIT = 'RESTORE_LIMIT'
+    RETURN_TO_SHARED_LIMIT = 'RETURN_TO_SHARED_LIMIT'
+    PERMANENT = 'PERMANENT'
 
 
 class WindowType(Enum):
@@ -1512,6 +1671,10 @@ class NotComputedEnum(StrEnum):
 
 
 class Status1(StrEnum):
+    """
+    COMPUTED, PARTIAL when a source is missing, NOT_COMPUTED when none can be read.
+    """
+
     COMPUTED = 'COMPUTED'
     PARTIAL = 'PARTIAL'
     NOT_COMPUTED = 'NOT_COMPUTED'
@@ -1520,18 +1683,25 @@ class Status1(StrEnum):
 class CoverageBlockedNowResource(BaseModel):
     asOf: Optional[str] = None
     count: Optional[int] = None
-    first: Optional[list[BlockedPerson]] = None
+    first: Optional[list[BlockedPerson]] = Field(
+        None,
+        description='Up to limit blocked people from offset on: most blocking rules first, then by label.',
+    )
     hiddenCount: Optional[int] = Field(
         None,
         description='People counted in count who are left out of first because only rules hidden from the viewer block them.',
     )
-    limit: Optional[int] = None
+    limit: Optional[int] = Field(
+        None, description='The most people first lists.', examples=[25]
+    )
     nextOffset: Optional[int] = Field(
         None,
         description='The blockedNowOffset that reads the next people; null when first holds the last of them.',
         examples=[25],
     )
-    notComputed: Optional[list[NotComputedEnum]] = None
+    notComputed: Optional[list[NotComputedEnum]] = Field(
+        None, description='The sources this answer could not read.'
+    )
     offset: Optional[int] = Field(
         None,
         description='Where first starts in the whole ordered list of nameable blocked people: the blockedNowOffset asked for.',
@@ -1540,38 +1710,72 @@ class CoverageBlockedNowResource(BaseModel):
     rules: Optional[list[BlockedNowRule]] = Field(
         None, description='The name of every rule id in any first[].blockedBy.'
     )
-    status: Optional[Status1] = None
+    status: Optional[Status1] = Field(
+        None,
+        description='COMPUTED, PARTIAL when a source is missing, NOT_COMPUTED when none can be read.',
+    )
 
 
 class RuleType(StrEnum):
+    """
+    Which kind of limit it is, as the block response names it.
+    """
+
     DEPARTMENT = 'DEPARTMENT'
     PER_PERSON = 'PER_PERSON'
     POOLED = 'POOLED'
 
 
 class CoverageBlockingRule(BaseModel):
-    asOf: Optional[str] = None
+    asOf: Optional[str] = Field(
+        None,
+        description='When the balance was read, ISO-8601 UTC.',
+        examples=['2026-11-12T07:41:20Z'],
+    )
     balance: Optional[float] = Field(
-        None, description='Absent when the row is locked for the viewer.'
+        None,
+        description="Spend counted so far in the current window, in the rule's metric unit. Not the amount over the limit: that is balance minus limit. Absent when the row is locked for the viewer.",
     )
-    limit: Optional[float] = None
+    limit: Optional[float] = Field(
+        None,
+        description="The limit, in the rule's metric unit (dollars for a cost limit).",
+        examples=[100],
+    )
     percentUsed: Optional[float] = Field(
-        None, description='Absent when the row is locked for the viewer.'
+        None,
+        description='Balance over limit as a ratio (0.62 is 62%, 1.09 is 109%). Absent when the row is locked for the viewer.',
+        examples=[0.62],
     )
-    ruleId: Optional[str] = None
-    ruleName: Optional[str] = None
-    ruleType: Optional[RuleType] = None
-    windowEnd: Optional[str] = None
+    ruleId: Optional[str] = Field(
+        None, description="The rule's hashed id.", examples=['r8Kq2Lm']
+    )
+    ruleName: Optional[str] = Field(None, examples=['Monthly AI spend'])
+    ruleType: Optional[RuleType] = Field(
+        None, description='Which kind of limit it is, as the block response names it.'
+    )
+    windowEnd: Optional[str] = Field(
+        None,
+        description="End of the limit's current window, ISO-8601 UTC.",
+        examples=['2026-12-01T00:00:00Z'],
+    )
 
 
 class CoverageEventTotals(BaseModel):
-    atLeast: Optional[bool] = None
-    blocked: Optional[int] = None
+    atLeast: Optional[bool] = Field(
+        None, description='True when any count is a lower bound.'
+    )
+    blocked: Optional[int] = Field(
+        None, description='Calls refused, over every counted rule.', examples=[3]
+    )
     lastBlockedAt: Optional[str] = None
     since: Optional[str] = None
-    warned: Optional[int] = None
-    wouldBlock: Optional[int] = None
-    wouldWarn: Optional[int] = None
+    warned: Optional[int] = Field(None, description='Warnings sent.', examples=[1])
+    wouldBlock: Optional[int] = Field(
+        None, description='Calls that would have been refused in Shadow.', examples=[0]
+    )
+    wouldWarn: Optional[int] = Field(
+        None, description='Warnings that would have been sent in Shadow.', examples=[0]
+    )
 
 
 class CoverageLinkedAlertResource(BaseModel):
@@ -1584,12 +1788,22 @@ class CoverageLinkedAlertResource(BaseModel):
 
 
 class CoverageMemberLimits(BaseModel):
-    atLeast: Optional[bool] = None
-    blocked: Optional[int] = None
-    ruleCount: Optional[int] = None
-    warned: Optional[int] = None
-    wouldBlock: Optional[int] = None
-    wouldWarn: Optional[int] = None
+    atLeast: Optional[bool] = Field(
+        None, description='True when any count is a lower bound.'
+    )
+    blocked: Optional[int] = Field(
+        None, description="Calls refused, summed over the members' rules.", examples=[3]
+    )
+    ruleCount: Optional[int] = Field(
+        None, description="How many members' rules the counts sum.", examples=[4]
+    )
+    warned: Optional[int] = Field(None, description='Warnings sent.', examples=[1])
+    wouldBlock: Optional[int] = Field(
+        None, description='Calls that would have been refused in Shadow.', examples=[0]
+    )
+    wouldWarn: Optional[int] = Field(
+        None, description='Warnings that would have been sent in Shadow.', examples=[0]
+    )
 
 
 class Identity(StrEnum):
@@ -1607,23 +1821,47 @@ class PerPersonScope(Enum):
 
 
 class CoverageRuleEvents(BaseModel):
-    atLeast: Optional[bool] = None
-    blocked: Optional[int] = None
+    atLeast: Optional[bool] = Field(
+        None, description='True when the counts are lower bounds.'
+    )
+    blocked: Optional[int] = Field(
+        None, description='Calls the rule refused in the window.', examples=[3]
+    )
     lastBlockedAt: Optional[str] = None
-    ruleId: Optional[str] = None
-    since: Optional[str] = None
-    warned: Optional[int] = None
-    wouldBlock: Optional[int] = None
-    wouldWarn: Optional[int] = None
+    ruleId: Optional[str] = Field(
+        None, description="The rule's hashed id.", examples=['r8Kq2Lm']
+    )
+    since: Optional[str] = Field(
+        None,
+        description="The start of the rule's current window, ISO-8601 UTC.",
+        examples=['2026-11-01T00:00:00Z'],
+    )
+    warned: Optional[int] = Field(
+        None, description='Warnings the rule sent.', examples=[1]
+    )
+    wouldBlock: Optional[int] = Field(
+        None, description='Calls the rule would have refused in Shadow.', examples=[0]
+    )
+    wouldWarn: Optional[int] = Field(
+        None, description='Warnings the rule would have sent in Shadow.', examples=[0]
+    )
 
 
 class Action3(StrEnum):
+    """
+    What the rule does once over. A rule in Shadow is in the SHADOW section and only records what it would have done.
+    """
+
     BLOCK = 'BLOCK'
     WARN_ONLY = 'WARN_ONLY'
     NOTIFY = 'NOTIFY'
 
 
 class EnforcedBy(StrEnum):
+    """
+    What stands in front of the calls to stop them: the SDK, the Claude Code laptop hook, the Claude Cowork gate, or NONE, when nothing does and the rule can only warn.
+    """
+
     SDK = 'SDK'
     LAPTOP_HOOK = 'LAPTOP_HOOK'
     COWORK_GATE = 'COWORK_GATE'
@@ -1631,26 +1869,51 @@ class EnforcedBy(StrEnum):
 
 
 class Kind1(StrEnum):
+    """
+    What the row is: CAP for a cost control, ALERT for an alert that watches the subject.
+    """
+
     CAP = 'CAP'
     ALERT = 'ALERT'
 
 
 class Measures(StrEnum):
+    """
+    Whose spend the limit is read against.
+    """
+
     PER_PERSON = 'PER_PERSON'
     POOLED = 'POOLED'
     PER_DEPARTMENT = 'PER_DEPARTMENT'
 
 
+class PeriodEndAction2(Enum):
+    """
+    What happens at hardLimitUntil: RESTORE_LIMIT or RETURN_TO_SHARED_LIMIT. Sent only while a return is pending.
+    """
+
+    RESTORE_LIMIT = 'RESTORE_LIMIT'
+    RETURN_TO_SHARED_LIMIT = 'RETURN_TO_SHARED_LIMIT'
+
+
 class Section(StrEnum):
+    """
+    The stack section the row is shown in.
+    """
+
     BLOCKING_NOW = 'BLOCKING_NOW'
     ENFORCED_UNDER_LIMIT = 'ENFORCED_UNDER_LIMIT'
     WARN_ONLY = 'WARN_ONLY'
-    REHEARSAL = 'REHEARSAL'
+    SHADOW = 'SHADOW'
     ALERTS = 'ALERTS'
     SWITCHED_OFF = 'SWITCHED_OFF'
 
 
 class Status2(StrEnum):
+    """
+    The row's standing for the subject.
+    """
+
     BLOCKED = 'BLOCKED'
     WARNED = 'WARNED'
     UNDER = 'UNDER'
@@ -1668,6 +1931,7 @@ class Note(StrEnum):
     NOT_IN_DIRECTORY = 'NOT_IN_DIRECTORY'
     DEPARTMENT_NOT_LINKED = 'DEPARTMENT_NOT_LINKED'
     MOVED_THIS_WINDOW = 'MOVED_THIS_WINDOW'
+    KEY_NOT_INDEXED = 'KEY_NOT_INDEXED'
 
 
 class NothingCanBlockReason(StrEnum):
@@ -1679,6 +1943,10 @@ class NothingCanBlockReason(StrEnum):
 
 
 class State(StrEnum):
+    """
+    The banner state.
+    """
+
     NOTHING_CAN_BLOCK = 'NOTHING_CAN_BLOCK'
     BLOCKED = 'BLOCKED'
     BLOCKED_FOR_SOME_CALLS = 'BLOCKED_FOR_SOME_CALLS'
@@ -1690,34 +1958,6 @@ class State(StrEnum):
     NOT_COVERED = 'NOT_COVERED'
 
 
-class CoworkOrgLinkRequestRead(BaseModel):
-    claudeOrgUuid: Optional[str] = Field(
-        None,
-        description='A Claude organization uuid in 8-4-4-4-12 form, for an organization with no connected key.',
-    )
-    credentialId: Optional[str] = Field(
-        None,
-        description="Id of one of this team's Claude Enterprise credentials; its own key is asked for the organization uuid.",
-    )
-
-
-class State1(StrEnum):
-    LINKED = 'LINKED'
-    LINKED_BY_ANOTHER_ACCOUNT = 'LINKED_BY_ANOTHER_ACCOUNT'
-    NOT_LINKED = 'NOT_LINKED'
-
-
-class CoworkOrgLinkResponseRead(BaseModel):
-    claudeOrgUuid: Optional[str] = None
-    id: Optional[str] = None
-    source: Optional[str] = None
-    state: Optional[State1] = None
-    toolName: Optional[str] = Field(
-        None,
-        description='The name shown in Cowork in place of Revenium, or null when none is set.',
-    )
-
-
 class CreateDepartmentRequestRead(BaseModel):
     """
     Request to create a department. Departments created here are marked as manually created; CSV import and directory sync add departments through other paths.
@@ -1725,7 +1965,7 @@ class CreateDepartmentRequestRead(BaseModel):
 
     externalRef: Optional[constr(min_length=0, max_length=512)] = Field(
         None,
-        description='Optional external reference id for cross-referencing with a synced source',
+        description='Optional code of the department in your own system; no other active department may have the same one',
     )
     name: constr(pattern=r'.*\S.*', min_length=0, max_length=256) = Field(
         ...,
@@ -1797,7 +2037,9 @@ class DepartmentBudgetCandidate(BaseModel):
     balance: Optional[float] = None
     departmentId: Optional[int] = None
     ruleId: Optional[int] = None
+    threshold: Optional[float] = None
     tier: Optional[str] = None
+    warnThreshold: Optional[float] = None
 
 
 class DepartmentPathEntry(BaseModel):
@@ -1825,8 +2067,8 @@ class DepartmentResponseRead(BaseModel):
     )
     externalRef: Optional[str] = Field(
         None,
-        description='External reference ID (set when the department came from directory sync)',
-        examples=['entra-group-8842'],
+        description="The department's code in your own system, unique among your active departments. Set by the department tree import (its code column) or when the department is created with one. The department import's department_code column and the tree import find the department by it, so renaming or moving the department keeps it",
+        examples=['PAY'],
     )
     id: Optional[int] = Field(None, description='Department id', examples=[173])
     name: Optional[str] = Field(
@@ -1842,6 +2084,40 @@ class DepartmentResponseRead(BaseModel):
     )
     source: Optional[Source4] = Field(
         None, description='How this department was created', examples=['MANUAL']
+    )
+
+
+class DirectoryPersonMatchResponseRead(BaseModel):
+    """
+    A person in your directory whose primary email, name or last name starts with the searched text
+    """
+
+    department: Optional[str] = Field(
+        None,
+        description="Name of the person's primary department today; null when they have none",
+        examples=['Payments'],
+    )
+    displayName: Optional[str] = Field(
+        None,
+        description="The person's name in the directory, else the name on the team's Revenium account with their address; null when neither has one",
+        examples=['Ada Lovelace'],
+    )
+    email: Optional[str] = Field(
+        None,
+        description="The person's primary email, the address to check them by",
+        examples=['ada@acme.com'],
+    )
+
+
+class DirectoryPersonSearchBody(BaseModel):
+    """
+    A people search
+    """
+
+    query: str = Field(
+        ...,
+        description='The start of the email, the name or the last name, 2 to 320 characters after trimming',
+        examples=['ada'],
     )
 
 
@@ -1896,7 +2172,7 @@ class EnforcementEventHistoryResourceRead(BaseModel):
 
 class Action4(Enum):
     """
-    The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.
+    The enforcement action declared by the budget at the time of evaluation. An older budget can report an action that is no longer accepted on create or update; it has no effect.
     """
 
     BLOCK = 'BLOCK'
@@ -1905,7 +2181,7 @@ class Action4(Enum):
 
 class GroupBy7(Enum):
     """
-    Which dimension `groupValue` names. Null for a pooled rule, and for events written before this field existed.
+    Which dimension `groupValue` names. Null for a pooled budget, and for events written before this field existed.
     """
 
     SUBSCRIBER = 'SUBSCRIBER'
@@ -1914,7 +2190,7 @@ class GroupBy7(Enum):
 
 class Level(Enum):
     """
-    Which tier of the rule this event records. `HARD` when it records a cap breach, or a would-be breach in shadow mode. `WARN` when it records a warning-line crossing, where nothing was blocked. Warn events are excluded from the endpoint's default listing.
+    Which tier of the budget this event records. `HARD` when it records a limit breach, or a would-be breach in shadow mode. `WARN` when it records a warning-line crossing, where nothing was blocked. Warn events are excluded from the endpoint's default listing.
     """
 
     HARD = 'HARD'
@@ -1923,7 +2199,7 @@ class Level(Enum):
 
 class MetricType9(Enum):
     """
-    The metric the rule was evaluating
+    The metric the budget was evaluating
     """
 
     TOTAL_COST = 'TOTAL_COST'
@@ -1937,11 +2213,13 @@ class MetricType9(Enum):
     AUDIO_COUNT = 'AUDIO_COUNT'
     CHARACTER_COUNT = 'CHARACTER_COUNT'
     CREDITS_CONSUMED = 'CREDITS_CONSUMED'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class Outcome(Enum):
     """
-    What this event records having happened, as opposed to `action`, which is the action the rule was configured with. `BLOCKED` when the request was refused, `WARNED` when a warning line was crossed and nothing was refused, and `WOULD_BLOCK` or `WOULD_WARN` when a shadow-mode rule did neither. Null on older events. Use `operation` for those.
+    What this event records having happened, as opposed to `action`, which is the action the budget was configured with. `BLOCKED` when the request was refused, `WARNED` when a warning line was crossed and nothing was refused, and `WOULD_BLOCK` or `WOULD_WARN` when a shadow-mode budget did neither. Null on older events. Use `operation` for those.
     """
 
     BLOCKED = 'BLOCKED'
@@ -1952,11 +2230,20 @@ class Outcome(Enum):
 
 class Tier(Enum):
     """
-    Which line this event crossed: `HARD` for the cap, `WARN` for the warning line. Differs from `level` only when a non-blocking rule crosses its cap: nothing was blocked, so `level` is `WARN`.
+    Which line this event crossed: `HARD` for the limit, `WARN` for the warning line. Differs from `level` only when a non-blocking budget crosses its limit: nothing was blocked, so `level` is `WARN`.
     """
 
     HARD = 'HARD'
     WARN = 'WARN'
+
+
+class PerPersonScope1(Enum):
+    """
+    Only when `departmentId` was sent. `MEMBERS_TODAY`: the members' events on per-person rules and personal limits are counted for today's members, each from their membership start. `NOT_COMPUTED`: the department is too large for its members' events to be counted, so only the department's own rules are counted.
+    """
+
+    MEMBERS_TODAY = 'MEMBERS_TODAY'
+    NOT_COMPUTED = 'NOT_COMPUTED'
 
 
 class EnforcementEventSummaryResourceRead(BaseModel):
@@ -1964,6 +2251,11 @@ class EnforcementEventSummaryResourceRead(BaseModel):
     Counts for the enforcement events matching the current filter. `level` and `mode` are ignored here: the four per-outcome counts always cover every tier and every mode. Every other filter on the list is applied over the same window. This object is returned on its own and never inside the paged envelope the enforcement events list returns, so a client reads these fields directly rather than unwrapping an `_embedded` collection.
     """
 
+    atLeast: Optional[bool] = Field(
+        None,
+        description='Only when `subscriber` or `departmentId` was sent. True when a rule had more events than the server counts in one read: the four counts are then lower bounds ("at least"), never exact.',
+        examples=[False],
+    )
     blocked: Optional[int] = Field(
         None,
         description='Requests a cost control actually refused, over the window (`ENFORCEMENT_VIOLATION`)',
@@ -1971,8 +2263,13 @@ class EnforcementEventSummaryResourceRead(BaseModel):
     )
     distinctAffected: Optional[int] = Field(
         None,
-        description='How many distinct people or objects the matching events name. Zero on a pooled cost control, which groups on nothing and so names nobody. Events whose dimension was never recorded are counted here, so this can be larger than the `total` on `/affected`, which needs both the value and the dimension before it can list an entry. The difference is the affected objects that cannot be filtered by name and stay reachable by free-text search.',
+        description='How many distinct people or objects the matching events name. Zero on a pooled cost control, which groups on nothing and so names nobody. Events whose dimension was never recorded are counted here, so this can be larger than the `total` on `/affected`, which needs both the value and the dimension before it can list an entry. The difference is the affected objects that cannot be filtered by name and stay reachable by free-text search. Null when `subscriber` or `departmentId` was sent: the subject read counts per rule and names nobody.',
         examples=[12],
+    )
+    perPersonScope: Optional[PerPersonScope1] = Field(
+        None,
+        description="Only when `departmentId` was sent. `MEMBERS_TODAY`: the members' events on per-person rules and personal limits are counted for today's members, each from their membership start. `NOT_COMPUTED`: the department is too large for its members' events to be counted, so only the department's own rules are counted.",
+        examples=['MEMBERS_TODAY'],
     )
     resolvedSince: Optional[str] = Field(
         None,
@@ -2023,7 +2320,11 @@ class EnforcementFilterEntry(BaseModel):
 class EnforcementGroupEntry(BaseModel):
     breached: Optional[bool] = Field(
         None,
-        description="True when this group's balance has crossed the rule's primary threshold.",
+        description="True when this group's balance has crossed the rule's primary threshold, or the row's own limit when it carries one. On a rule that gives each person their own number the row repeats the decision made for the person across all their logins, and carries no limit.",
+    )
+    checked: Optional[bool] = Field(
+        None,
+        description="False when the row is shown but never checked against the limit: a person who has left the rule's department, or a deleted department. Its spend still counts in the rule's currentValue, so the rule can read over 100 percent used while this row is never breached or warned.",
     )
     currentValue: Optional[float] = Field(
         None,
@@ -2037,19 +2338,36 @@ class EnforcementGroupEntry(BaseModel):
         None,
         description='Identifier of the group. For a subscriber group (one person): the subscriber ID, else the email, else a placeholder for unattributed spend. For a department: the department ID, the same identifier an enforcement event carries as its groupValue.',
     )
+    limit: Optional[float] = Field(
+        None,
+        description="The person's own amount on this rule, in dollars. Present only for a person who has rows on this rule, even when the amount equals the rule's; breached, warnBreached and usagePercent are then judged against it.",
+        examples=[2010.0],
+    )
     usagePercent: Optional[float] = Field(
         None,
-        description='currentValue / threshold ratio, same convention as the rule-level percentUsed.',
+        description='currentValue / threshold ratio, same convention as the rule-level percentUsed. A row with its own limit reads against that limit instead, and is absent when that limit is 0.',
     )
     warnBreached: Optional[bool] = Field(
         None,
-        description="True when this group's balance has crossed the rule's warning threshold. Always false for a rule with no separate warning threshold and for the unattributed bucket.",
+        description="True when this group's balance has crossed the rule's warning threshold, or the row's own warnThreshold when it carries a limit. Always false for a rule with no separate warning threshold, for a row with its own limit and no warnThreshold, and for the unattributed bucket. On a rule that gives each person their own number the row repeats the warning decision made for the person across all their logins, and carries no warnThreshold.",
+    )
+    warnThreshold: Optional[float] = Field(
+        None,
+        description="The person's own warning line, in dollars. Present only beside limit, and absent when the person has none, in which case the person is never warned.",
+        examples=[1608.0],
     )
 
 
 class EnforcementRuleRosterRowResource(BaseModel):
     band: Optional[str] = Field(
-        None, description='BLOCKED, WARNED or UNDER.', examples=['BLOCKED']
+        None,
+        description='BLOCKED, WARNED or UNDER. A row never checked against the cap (checked is false) also reads UNDER, whatever its spend, so that clients that read only these three values keep working. It is counted in notCheckedCount, never in underCount, and band=UNDER leaves it out; band=ALL lists it.',
+        examples=['BLOCKED'],
+    )
+    checked: bool = Field(
+        ...,
+        description="False for a row shown but never checked against the cap: a person who has left the rule's department, or a deleted department. Such a row is never blocked or warned and its band reads UNDER. True for every other row.",
+        examples=[True],
     )
     displayName: Optional[str] = Field(
         None,
@@ -2078,7 +2396,7 @@ class EnforcementRuleRosterRowResource(BaseModel):
     )
     limit: Optional[float] = Field(
         None,
-        description="The cap this row is measured against, which is the same as the response's threshold.",
+        description="The cap this row is measured against: the response's threshold, or the person's own amount for a person with one, and 0 for a person at 0.",
         examples=[100.0],
     )
     spend: Optional[float] = Field(
@@ -2088,9 +2406,20 @@ class EnforcementRuleRosterRowResource(BaseModel):
     )
 
 
+class Tool(Enum):
+    """
+    The coding tool this answer judged, as the canonical id. Absent when the request sent no tool or one this server does not recognize.
+    """
+
+    claude_code = 'claude-code'
+    codex_cli = 'codex-cli'
+    cursor_ide = 'cursor-ide'
+    github_copilot = 'github-copilot'
+
+
 class GroupBy8(Enum):
     """
-    The dimension by which to group monitoring. When specified, the alert rule is evaluated separately for each unique value of this dimension (e.g., per ORGANIZATION, per MODEL, per PRODUCT)
+    The dimension to split the alert rule by. When set, the rule is evaluated separately for each value of the dimension (for example per ORGANIZATION, per MODEL, per PRODUCT). JOB_TYPE is not accepted. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert. On create, omit it or send null to watch one total. On update, omit it to keep the saved grouping, or send null to remove the grouping and watch one total.
     """
 
     ORGANIZATION = 'ORGANIZATION'
@@ -2101,14 +2430,18 @@ class GroupBy8(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
+    NoneType_None = None
 
 
 class MetricType10(StrEnum):
     """
-    The AI metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures
+    The metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures. TOOL_COST and TOOL_CALL_COUNT track the priced calls of tools (POST /v2/tool/events) instead of AI calls: only THRESHOLD and CUMULATIVE_USAGE alerts on SDK data take them, they filter and group only by TOOL, AGENT and PRODUCT, and the shortest period is FIFTEEN_MINUTES. A tool alert counts the calls isotope's Tool Costs pages count, leaving out those of a coding assistant's agent unless the team bills that provider at api rates; a tool guardrail's live counter counts every priced call. A PRODUCT filter or grouping matches the product's name here, not its id. Saving a new alert on a tool metric answers 422 for an organization where alerts on tool usage are not switched on
     """
 
     TOTAL_COST = 'TOTAL_COST'
@@ -2134,6 +2467,8 @@ class MetricType10(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_COST = 'TOOL_COST'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
 
 
 class CostType(Enum):
@@ -2264,11 +2599,13 @@ class MetricType11(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class Risk(Enum):
     """
-    Risk level based on usage percentage. For a grouped budget, from its highest group. Null only when unavailable is set
+    Risk level based on usage percentage. For a grouped budget, from its highest group, never a deleted department's group; LOW when every group is a deleted department. Null only when unavailable is set
     """
 
     LOW = 'LOW'
@@ -2279,7 +2616,7 @@ class Risk(Enum):
 
 class Action5(Enum):
     """
-    Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.
+    Enforcement action taken when `hardLimit` is crossed (and budget is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.
     """
 
     BLOCK = 'BLOCK'
@@ -2288,7 +2625,7 @@ class Action5(Enum):
 
 class GroupBy9(Enum):
     """
-    Optional dimension to partition the rule evaluation (per-model, per-provider, etc.). Omit a field to keep its current value. Send null to clear it.
+    Optional dimension to enforce the limit separately for each value. Supported: SUBSCRIBER (per person; on any metric other than TOTAL_COST it needs a DEPARTMENT filter) and DEPARTMENT. Leave it unset for one limit shared by everything the budget matches, and use a filter to limit one value. Any other dimension is refused with a 400 that names it, and a budget on a tool metric takes no groupBy. Omit a field to keep its current value. Send null to clear it.
     """
 
     ORGANIZATION = 'ORGANIZATION'
@@ -2299,15 +2636,18 @@ class GroupBy9(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
     NoneType_None = None
 
 
 class MetricType12(Enum):
     """
-    The AI metric the rule evaluates against
+    The metric the budget evaluates against. The tool metrics count tool events (POST /v2/tool/events) and no AI call: TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars. Every other metric counts AI calls and no tool event. A tool metric counts from the budget's creation, or from its last edit that changed what it counts (its filters or window, also while the budget is paused; switching a paused budget back on keeps its count), not from the start of the window. A budget cannot switch to or from a tool metric. The tool metrics are accepted only for organizations where guardrails on tool calls are switched on, and otherwise saving answers 422.
     """
 
     TOTAL_COST = 'TOTAL_COST'
@@ -2321,6 +2661,17 @@ class MetricType12(Enum):
     AUDIO_COUNT = 'AUDIO_COUNT'
     CHARACTER_COUNT = 'CHARACTER_COUNT'
     CREDITS_CONSUMED = 'CREDITS_CONSUMED'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
+
+
+class PeriodEndAction3(Enum):
+    """
+    What happens at `hardLimitUntil` to a period-only raise; null when the limit is permanent.
+    """
+
+    RESTORE_LIMIT = 'RESTORE_LIMIT'
+    RETURN_TO_SHARED_LIMIT = 'RETURN_TO_SHARED_LIMIT'
 
 
 class Source6(Enum):
@@ -2335,7 +2686,7 @@ class Source6(Enum):
 
 class Action6(Enum):
     """
-    The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.
+    The enforcement action declared by the budget at the time of evaluation. An older budget can report an action that is no longer accepted on create or update; it has no effect.
     """
 
     BLOCK = 'BLOCK'
@@ -2344,7 +2695,7 @@ class Action6(Enum):
 
 class GroupBy10(Enum):
     """
-    Which dimension `groupValue` names. Null for a pooled rule, and for events written before this field existed.
+    Which dimension `groupValue` names. Null for a pooled budget, and for events written before this field existed.
     """
 
     SUBSCRIBER = 'SUBSCRIBER'
@@ -2353,7 +2704,7 @@ class GroupBy10(Enum):
 
 class MetricType13(Enum):
     """
-    The metric the rule was evaluating
+    The metric the budget was evaluating
     """
 
     TOTAL_COST = 'TOTAL_COST'
@@ -2367,17 +2718,8 @@ class MetricType13(Enum):
     AUDIO_COUNT = 'AUDIO_COUNT'
     CHARACTER_COUNT = 'CHARACTER_COUNT'
     CREDITS_CONSUMED = 'CREDITS_CONSUMED'
-
-
-class AccountState(Enum):
-    """
-    The current state of the billing account
-    """
-
-    CREATED = 'CREATED'
-    ACTIVATED = 'ACTIVATED'
-    SUSPENDED = 'SUSPENDED'
-    CLOSED = 'CLOSED'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class Currency(StrEnum):
@@ -2429,7 +2771,7 @@ class PaymentSource(StrEnum):
     INVOICE_ONLY_NO_PAYMENT = 'INVOICE_ONLY_NO_PAYMENT'
 
 
-class State2(Enum):
+class State1(Enum):
     """
     The current state of the invoice in its lifecycle
     """
@@ -2440,6 +2782,17 @@ class State2(Enum):
     ISSUED = 'ISSUED'
     PAID = 'PAID'
     PARTIALLY_PAID = 'PARTIALLY_PAID'
+
+
+class Provenance2(StrEnum):
+    """
+    How the value was established, as you supplied it.
+    """
+
+    MEASURED = 'MEASURED'
+    SELF_REPORTED = 'SELF_REPORTED'
+    DERIVED = 'DERIVED'
+    ATTESTED = 'ATTESTED'
 
 
 class ExecutionStatus(Enum):
@@ -2737,7 +3090,7 @@ class Persona(Enum):
     platform_engineering = 'platform_engineering'
 
 
-class Code2(StrEnum):
+class Code4(StrEnum):
     """
     Error code
     """
@@ -2748,6 +3101,8 @@ class Code2(StrEnum):
     NOT_CALCULABLE = 'NOT_CALCULABLE'
     SPEND_UNAVAILABLE = 'SPEND_UNAVAILABLE'
     DEPARTMENT_DELETED = 'DEPARTMENT_DELETED'
+    NO_BILLING_DATA = 'NO_BILLING_DATA'
+    BILLING_DATA_STALE = 'BILLING_DATA_STALE'
 
 
 class Type5(StrEnum):
@@ -2761,6 +3116,8 @@ class Type5(StrEnum):
     NOT_CALCULABLE = 'NOT_CALCULABLE'
     SPEND_UNAVAILABLE = 'SPEND_UNAVAILABLE'
     DEPARTMENT_DELETED = 'DEPARTMENT_DELETED'
+    NO_BILLING_DATA = 'NO_BILLING_DATA'
+    BILLING_DATA_STALE = 'BILLING_DATA_STALE'
 
 
 class ErrorDetail(BaseModel):
@@ -2768,7 +3125,7 @@ class ErrorDetail(BaseModel):
     Error detail information
     """
 
-    code: Optional[Code2] = Field(
+    code: Optional[Code4] = Field(
         None, description='Error code', examples=['NOT_FOUND']
     )
     message: Optional[str] = Field(
@@ -2779,6 +3136,11 @@ class ErrorDetail(BaseModel):
     type: Optional[Type5] = Field(
         None, description='Error type', examples=['NOT_FOUND']
     )
+
+
+class ExcludedByRule(BaseModel):
+    name: Optional[str] = Field(None, examples=['AI spend ceiling'])
+    ruleId: Optional[str] = Field(None, description='Hashed id.', examples=['hG2nMvc'])
 
 
 class BeforeValueType(StrEnum):
@@ -2882,8 +3244,11 @@ class Dimension4(StrEnum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
 
 
@@ -2906,6 +3271,57 @@ class FilterValuesResponse(BaseModel):
 class FoldedCounts(BaseModel):
     switchedOff: Optional[int] = None
     teamWideAlerts: Optional[int] = None
+
+
+class GroupPageInfo(BaseModel):
+    """
+    Which page of a per-group budget's groups the response holds
+    """
+
+    number: int = Field(
+        ..., description='Current page number, starting at zero', examples=[0]
+    )
+    size: int = Field(..., description='Requested page size', examples=[25])
+    totalElements: int = Field(
+        ...,
+        description='Number of groups matching the search, across all pages.',
+        examples=[1200],
+    )
+    totalPages: int = Field(
+        ..., description='Number of pages holding the matching groups', examples=[48]
+    )
+
+
+class GroupedBudgetDetailSummary(BaseModel):
+    """
+    Figures over every group of a per-group budget, whatever page or search was asked for
+    """
+
+    checkedGroupCount: int = Field(
+        ...,
+        description="Number of groups checked against the limit: every group except deleted departments' groups.",
+        examples=[1198],
+    )
+    groupCount: int = Field(
+        ...,
+        description="Number of groups, deleted departments' groups included.",
+        examples=[1200],
+    )
+    groupsOverLimit: int = Field(
+        ...,
+        description='Number of checked groups whose spend is at or above the threshold. 0 when the threshold is zero.',
+        examples=[37],
+    )
+    totalCurrentValue: float = Field(
+        ...,
+        description='Current value of every group added together. Spend that belongs to no group is not in it; a department budget reports that as spendNotInAnyDepartment.',
+        examples=[48210.5],
+    )
+    worstPercentUsed: Optional[float] = Field(
+        None,
+        description="The highest checked group's spend as a fraction of the threshold, 0 when every counted group is a deleted department's. Null when the threshold is zero or there is no group to count.",
+        examples=[1.2],
+    )
 
 
 class MetricType14(StrEnum):
@@ -2936,6 +3352,8 @@ class MetricType14(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class GroupedBudgetProgressResource(BaseModel):
@@ -2948,17 +3366,20 @@ class GroupedBudgetProgressResource(BaseModel):
         description="The alert's numeric ID. The alert calls, including the {anomalyId} path of this call, take the alert ID instead: a short string ID such as jR2kmLs, from the id field of GET /v2/api/sources/ai/anomaly. This numeric value is not accepted by any call.",
         examples=[12345],
     )
+    groupPage: Optional[GroupPageInfo] = None
     groups: Optional[list[BudgetGroupResult]] = Field(
-        None, description='Per-group budget progress results'
+        None,
+        description="Per-group budget progress results: every group of the budget. When groupPage is present, only the groups of that page that match the search, live groups first by spend, then deleted departments' groups.",
     )
     metricType: Optional[MetricType14] = Field(
         None, description='Metric type being tracked', examples=['TOTAL_COST']
     )
     spendNotInAnyDepartment: Optional[float] = Field(
         None,
-        description='Spend in this window from calls with no email or from people in no department at the time of the call. Not covered by this budget, never a group, never alerted.',
+        description="Spend in this window from calls with no email or from people in no department. A call counts in the department held at the time of the call, except on a UTC day a person joined, moved or left. There one department wins the day: the one held at its start if it still exists, else the first department they held that day that still exists, or else the first they held. The winner holds the day from its start until that stay ends, so calls before a join count in it. Today and the window's first partial day are read call by call, so a call after the winner's stay ends counts in the department held at the time; a whole earlier day counts entirely in the winner. Spend made in a department that was later deleted stays with that department as its own group, never here. Not covered by this budget, never a group, never alerted.",
         examples=[1250.0],
     )
+    summary: Optional[GroupedBudgetDetailSummary] = None
     threshold: Optional[float] = Field(
         None,
         description='Budget threshold value applied to each group',
@@ -2966,6 +3387,33 @@ class GroupedBudgetProgressResource(BaseModel):
     )
     window: Optional[BudgetWindowResource] = Field(
         None, description='Budget window boundaries'
+    )
+
+
+class GroupedDollarTotalsResource(BaseModel):
+    """
+    Totals of the dollar budgets of one period that are split per group. There is no limit total: each group has its own limit, so the limits do not add up.
+    """
+
+    atRiskCount: int = Field(
+        ...,
+        description="Enabled budgets whose highest group has used at least 70% of the limit and not more than 100%. The unattributed group and deleted departments' groups never decide it.",
+        examples=[0],
+    )
+    budgetCount: int = Field(
+        ...,
+        description='Number of these budgets, switched-off ones included.',
+        examples=[2],
+    )
+    limitReachedCount: int = Field(
+        ...,
+        description="Enabled budgets whose highest group has used more than 100% of the limit. The unattributed group and deleted departments' groups never decide it.",
+        examples=[1],
+    )
+    spendTotal: float = Field(
+        ...,
+        description="Sum of these budgets' currentValue: every group, the unattributed group and deleted departments' groups included. spendNotInAnyDepartment is not included.",
+        examples=[700.0],
     )
 
 
@@ -3023,6 +3471,50 @@ class InvoiceManagementResourceRead(BaseModel):
         ...,
         description='The number of time periods to wait between invoice resends. For example, 3 with resendPeriod=MONTH means resend every 3 months',
         examples=[3],
+    )
+
+
+class JobAgentResource(BaseModel):
+    """
+    Agent whose telemetry created a job
+    """
+
+    displayName: str = Field(
+        ...,
+        description='Human-readable agent name. Starts as the telemetry key and can be renamed.',
+        examples=['Support Triage'],
+    )
+    id: str = Field(
+        ...,
+        description='Revenium generated ID of the agent (URL-safe encoded string)',
+        examples=['JMwX9g4'],
+    )
+    telemetryKey: str = Field(
+        ...,
+        description="The agent value sent in telemetry, trimmed. Matches the agent recorded on the job's AI calls.",
+        examples=['support_triage_agent'],
+    )
+
+
+class JobAgentResourceRead(BaseModel):
+    """
+    Agent whose telemetry created a job
+    """
+
+    displayName: str = Field(
+        ...,
+        description='Human-readable agent name. Starts as the telemetry key and can be renamed.',
+        examples=['Support Triage'],
+    )
+    id: str = Field(
+        ...,
+        description='Revenium generated ID of the agent (URL-safe encoded string)',
+        examples=['JMwX9g4'],
+    )
+    telemetryKey: str = Field(
+        ...,
+        description="The agent value sent in telemetry, trimmed. Matches the agent recorded on the job's AI calls.",
+        examples=['support_triage_agent'],
     )
 
 
@@ -3087,13 +3579,17 @@ class JobROIResourceRead(BaseModel):
         examples=[19900.0],
     )
     totalCost: Optional[float] = Field(
-        None, description='Total AI cost for this job', examples=[2.5]
+        None,
+        description='Total AI cost for this job. Tool event cost is not included yet.',
+        examples=[2.5],
     )
     totalTokens: Optional[int] = Field(
         None, description='Total tokens (input + output)', examples=[8000]
     )
     transactionCount: Optional[int] = Field(
-        None, description='Number of AI metric transactions for this job', examples=[15]
+        None,
+        description='Number of AI metric transactions for this job. Tool events are not counted.',
+        examples=[15],
     )
 
 
@@ -3150,8 +3646,13 @@ class JobTimelineResourceRead(BaseModel):
     Job transactions for waterfall timeline visualization
     """
 
-    totalCount: int = Field(
-        ..., description='Total number of transactions', examples=[3]
+    cursor: Optional[str] = Field(
+        ...,
+        description='Opaque value to send as the cursor query parameter to get the next page. Null on the last page.',
+        examples=['MTc2NzIyNTYwMDAwMHwxMjM0NTY'],
+    )
+    hasMore: bool = Field(
+        ..., description='True when more pages follow this one', examples=[False]
     )
     transactions: list[JobTimelineEventRead] = Field(
         ..., description='Ordered list of transactions within this job'
@@ -3472,8 +3973,11 @@ class GroupBy11(Enum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
 
 
@@ -3505,6 +4009,8 @@ class MetricType15(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class PeriodType1(StrEnum):
@@ -3545,6 +4051,16 @@ class LockedEnforcementRule(BaseModel):
         None,
         description="When Revenium last computed the rule's standing.",
         examples=['2026-11-03T21:14:30Z'],
+    )
+    costControlId: Optional[str] = Field(
+        None,
+        description='The short string ID of the cost control this rule was compiled from: the same value as the `id` of that cost control in GET /v2/api/ai/cost-controls, which already returns this budget to the same caller. Use it to match a locked rule to its cost control exactly.',
+        examples=['mN3xpQz'],
+    )
+    coversTool: Optional[bool] = Field(
+        None,
+        description='Whether this rule counts the calls of the coding tool the request named, judged as coversTool on a rule in rules is. Present only when the request named a recognized tool.',
+        examples=[True],
     )
     departmentId: Optional[int] = Field(
         None,
@@ -3742,9 +4258,15 @@ class NavCustomizationWrite(BaseModel):
 
 
 class NearestRule(BaseModel):
-    percentUsed: Optional[float] = None
+    percentUsed: Optional[float] = Field(
+        None,
+        description='Balance over limit as a ratio (0.62 is 62%, 1.09 is 109%).',
+        examples=[0.62],
+    )
     projectedExhaustionAt: Optional[str] = None
-    ruleId: Optional[str] = None
+    ruleId: Optional[str] = Field(
+        None, description="The rule's hashed id.", examples=['r8Kq2Lm']
+    )
 
 
 class Currency4(Enum):
@@ -3770,7 +4292,7 @@ class Type10(StrEnum):
     CONSUMER = 'CONSUMER'
 
 
-class Provenance2(Enum):
+class Provenance3(Enum):
     """
     Optional. Defaults to SELF_REPORTED when omitted.
     """
@@ -3789,7 +4311,7 @@ class OutcomeMetricEntry(BaseModel):
     key: constr(min_length=0, max_length=64) = Field(
         ..., description='The metric key, as declared on the job type.'
     )
-    provenance: Optional[Provenance2] = Field(
+    provenance: Optional[Provenance3] = Field(
         None, description='Optional. Defaults to SELF_REPORTED when omitted.'
     )
     reason: Optional[constr(min_length=0, max_length=2048)] = Field(
@@ -3821,7 +4343,7 @@ class OutcomeMetricEntryRead(BaseModel):
     key: constr(min_length=0, max_length=64) = Field(
         ..., description='The metric key, as declared on the job type.'
     )
-    provenance: Optional[Provenance2] = Field(
+    provenance: Optional[Provenance3] = Field(
         None, description='Optional. Defaults to SELF_REPORTED when omitted.'
     )
     reason: Optional[constr(min_length=0, max_length=2048)] = Field(
@@ -3945,7 +4467,7 @@ class PeriodFactEntry(BaseModel):
     periodStart: AwareDatetime = Field(
         ..., description='When the period starts (ISO 8601). Must be before periodEnd.'
     )
-    provenance: Optional[Provenance2] = Field(
+    provenance: Optional[Provenance3] = Field(
         None, description='Optional. Defaults to SELF_REPORTED when omitted.'
     )
     reason: Optional[constr(min_length=0, max_length=2048)] = Field(
@@ -3984,7 +4506,7 @@ class Currency6(StrEnum):
     ZWG = 'ZWG'
 
 
-class Period(Enum):
+class Period1(Enum):
     """
     The billing period unit. Defines the recurring billing cycle (e.g., MONTH for monthly billing). Valid values: DAY, MONTH, YEAR, TEST_MINUTE, TEST_MINUTE_WITH_SYNTHETIC_METERING, NONE. NONE means the plan has no recurring billing cycle: Revenium does not invoice it on a schedule, and a subscription to it cannot be given a future start date. TEST_MINUTE and TEST_MINUTE_WITH_SYNTHETIC_METERING are test periods that run billing on a one-minute cycle so you can check how your bills calculate without waiting for a real period.
     """
@@ -4476,6 +4998,52 @@ class RecentChangeResource(BaseModel):
     )
 
 
+class RefundCreateRequestRead(BaseModel):
+    """
+    A refund to issue against a subscription.
+    """
+
+    amount: float = Field(
+        ...,
+        description="Amount to refund, in the currency of the subscription's product",
+        examples=[25.0],
+    )
+    notes: Optional[constr(min_length=0, max_length=16384)] = Field(
+        None,
+        description='Free-text reason for the refund, shown with it in the refund list',
+        examples=['Service credit for the outage on 3 November'],
+    )
+    subscriptionId: constr(min_length=1) = Field(
+        ...,
+        description='Identifier of the subscription the refund is issued against',
+        examples=['3kTMd'],
+    )
+    teamId: constr(min_length=1) = Field(
+        ...,
+        description='Identifier of the team that owns the subscription',
+        examples=['jR2kmLs'],
+    )
+
+
+class Currency8(StrEnum):
+    """
+    The currency code of the refund amount
+    """
+
+    USD = 'USD'
+    EUR = 'EUR'
+    CAD = 'CAD'
+    GBP = 'GBP'
+    JPY = 'JPY'
+    CNY = 'CNY'
+    MXN = 'MXN'
+    COP = 'COP'
+    ARS = 'ARS'
+    ZMW = 'ZMW'
+    AUD = 'AUD'
+    ZWG = 'ZWG'
+
+
 class ExecutionStatus4(StrEnum):
     """
     Execution status of the completed job
@@ -4614,10 +5182,52 @@ class ResourceWarning(BaseModel):
     )
     message: Optional[str] = Field(
         None,
-        description='Plain-language explanation naming the records involved. The same sentence is written to the system log.',
+        description='Plain-language explanation of the warning, for display.',
         examples=[
             "Existing organization matches new team name 'engineering'; XPod23W 'Engineering' (created 2025-12-24)."
         ],
+    )
+
+
+class ResourceWarningRead(BaseModel):
+    """
+    A non-blocking warning raised while handling a successful request
+    """
+
+    code: Optional[str] = Field(
+        None,
+        description='Stable machine-readable warning code',
+        examples=['TEAM_NAME_COLLISION'],
+    )
+    message: Optional[str] = Field(
+        None,
+        description='Plain-language explanation of the warning, for display.',
+        examples=[
+            "Existing organization matches new team name 'engineering'; XPod23W 'Engineering' (created 2025-12-24)."
+        ],
+    )
+
+
+class SeatProductActivityRead(BaseModel):
+    daily: Optional[int] = Field(
+        None,
+        description='Distinct people active in the product on the day',
+        examples=[120],
+    )
+    entitled: Optional[int] = Field(
+        None,
+        description='People entitled to the product. Reported only for some products (Science).',
+        examples=[25],
+    )
+    monthly: Optional[int] = Field(
+        None,
+        description="Distinct people active in the product in the vendor's monthly window for it (30 days for most, 28 for claude_tag and chat_cowork_unified)",
+        examples=[410],
+    )
+    weekly: Optional[int] = Field(
+        None,
+        description='Distinct people active in the product in the trailing 7 days',
+        examples=[260],
     )
 
 
@@ -4627,6 +5237,11 @@ class SeatUtilizationDayRead(BaseModel):
         description='Distinct people with token consumption on this day',
         examples=[310],
     )
+    dailyAdoptionRate: Optional[float] = Field(
+        None,
+        description='Percentage of assigned seats active on the day, from dailyActive and seatsPaid. Null when the seat count is unknown or zero, or the active count is unknown.',
+        examples=[20.67],
+    )
     date: Optional[date_aliased] = Field(
         None, description='The UTC day the counts describe', examples=['2026-08-22']
     )
@@ -4635,10 +5250,19 @@ class SeatUtilizationDayRead(BaseModel):
         description="Distinct people with token consumption in the vendor's trailing 30-day window",
         examples=[900],
     )
+    monthlyAdoptionRate: Optional[float] = Field(
+        None,
+        description='Percentage of assigned seats active in the trailing 30 days, from monthlyActive and seatsPaid. Null when the seat count is unknown or zero, or the active count is unknown.',
+        examples=[60.0],
+    )
     pendingInvites: Optional[int] = Field(
         None,
         description='Invitations to join the organization that nobody has accepted yet',
         examples=[12],
+    )
+    products: Optional[dict[str, Any]] = Field(
+        None,
+        description="Active people per Claude product, keyed by Anthropic's product name (for example chat, cowork, chat_cowork_unified, claude_code, claude_design, office_agent, science, claude_tag). Each product counts distinct people active on the day, in the trailing 7 days and in the vendor's monthly window for the product (30 days for most, 28 for claude_tag and chat_cowork_unified); entitled is reported only for some products (Science). claude_tag counts Slack users, including people with no linked Claude account, so it can exceed the organization's active and assigned-seat counts. Null when the day was never read with the per-product breakdown. Empty when the day was read and the vendor reported no product.",
     )
     seatsPaid: Optional[int] = Field(
         None,
@@ -4654,6 +5278,11 @@ class SeatUtilizationDayRead(BaseModel):
         None,
         description="Distinct people with token consumption in the vendor's trailing 7-day window",
         examples=[640],
+    )
+    weeklyAdoptionRate: Optional[float] = Field(
+        None,
+        description='Percentage of assigned seats active in the trailing 7 days, from weeklyActive and seatsPaid. Null when the seat count is unknown or zero, or the active count is unknown.',
+        examples=[42.67],
     )
 
 
@@ -4683,7 +5312,7 @@ class SeatUtilizationResponseRead(BaseModel):
 
 class Source10(Enum):
     """
-    Source coding assistant. Omit to leave the stored source unchanged; a brand-new interval with no source recorded defaults to 'other'.
+    Source coding assistant: claude-code, gemini-cli, codex, cursor, copilot or other. For Cursor, now Grok Build, cursor-ide, CursorIde, grok-build and their spellings are accepted too, in any letter case, and are stored and returned as cursor. Omit to leave the stored source unchanged; a brand-new interval with no source recorded defaults to 'other'.
     """
 
     claude_code = 'claude-code'
@@ -5670,6 +6299,22 @@ class SubscriptionPatchResource(BaseModel):
     )
 
 
+class CodeHost(StrEnum):
+    GITHUB = 'GITHUB'
+    GITLAB = 'GITLAB'
+
+
+class DirectoryResolution(Enum):
+    """
+    For DEPARTMENTS and SELF, how the team's directory resolves the login email. RESOLVED: one directory person, whose linked emails are in emails. UNMATCHED: no directory person. AMBIGUOUS: several directory people, so none is chosen. SUPPRESSED: an admin marked the email as linked to nobody. Anything but RESOLVED leaves the login email alone in emails. Absent for TEAM.
+    """
+
+    RESOLVED = 'RESOLVED'
+    UNMATCHED = 'UNMATCHED'
+    AMBIGUOUS = 'AMBIGUOUS'
+    SUPPRESSED = 'SUPPRESSED'
+
+
 class Kind2(StrEnum):
     """
     TEAM: the whole team. DEPARTMENTS: departmentIds plus the user's own emails. SELF: only the user's own emails.
@@ -5685,10 +6330,20 @@ class TeamAccessResource(BaseModel):
     What the signed-in user may see in one of their teams
     """
 
+    codeHosts: Optional[list[CodeHost]] = Field(
+        None,
+        description='For DEPARTMENTS and SELF on GET /v2/api/users/me, the code hosts where one of emails has a login mapped in this team: a login resolved by the sync or entered by an admin. Empty when none. Absent for TEAM.',
+        examples=[['GITHUB']],
+    )
     departmentIds: Optional[list[int]] = Field(
         None,
         description='For DEPARTMENTS, the numeric IDs of every department the user may see: the ones they are named an admin of and all below them. Empty otherwise.',
         examples=[[253, 254]],
+    )
+    directoryResolution: Optional[DirectoryResolution] = Field(
+        None,
+        description="For DEPARTMENTS and SELF, how the team's directory resolves the login email. RESOLVED: one directory person, whose linked emails are in emails. UNMATCHED: no directory person. AMBIGUOUS: several directory people, so none is chosen. SUPPRESSED: an admin marked the email as linked to nobody. Anything but RESOLVED leaves the login email alone in emails. Absent for TEAM.",
+        examples=['RESOLVED'],
     )
     emails: Optional[list[str]] = Field(
         None,
@@ -5709,10 +6364,20 @@ class TeamAccessResourceRead(BaseModel):
     What the signed-in user may see in one of their teams
     """
 
+    codeHosts: Optional[list[CodeHost]] = Field(
+        None,
+        description='For DEPARTMENTS and SELF on GET /v2/api/users/me, the code hosts where one of emails has a login mapped in this team: a login resolved by the sync or entered by an admin. Empty when none. Absent for TEAM.',
+        examples=[['GITHUB']],
+    )
     departmentIds: Optional[list[int]] = Field(
         None,
         description='For DEPARTMENTS, the numeric IDs of every department the user may see: the ones they are named an admin of and all below them. Empty otherwise.',
         examples=[[253, 254]],
+    )
+    directoryResolution: Optional[DirectoryResolution] = Field(
+        None,
+        description="For DEPARTMENTS and SELF, how the team's directory resolves the login email. RESOLVED: one directory person, whose linked emails are in emails. UNMATCHED: no directory person. AMBIGUOUS: several directory people, so none is chosen. SUPPRESSED: an admin marked the email as linked to nobody. Anything but RESOLVED leaves the login email alone in emails. Absent for TEAM.",
+        examples=['RESOLVED'],
     )
     emails: Optional[list[str]] = Field(
         None,
@@ -5733,10 +6398,20 @@ class TeamAccessResourceWrite(BaseModel):
     What the signed-in user may see in one of their teams
     """
 
+    codeHosts: Optional[list[CodeHost]] = Field(
+        None,
+        description='For DEPARTMENTS and SELF on GET /v2/api/users/me, the code hosts where one of emails has a login mapped in this team: a login resolved by the sync or entered by an admin. Empty when none. Absent for TEAM.',
+        examples=[['GITHUB']],
+    )
     departmentIds: Optional[list[int]] = Field(
         None,
         description='For DEPARTMENTS, the numeric IDs of every department the user may see: the ones they are named an admin of and all below them. Empty otherwise.',
         examples=[[253, 254]],
+    )
+    directoryResolution: Optional[DirectoryResolution] = Field(
+        None,
+        description="For DEPARTMENTS and SELF, how the team's directory resolves the login email. RESOLVED: one directory person, whose linked emails are in emails. UNMATCHED: no directory person. AMBIGUOUS: several directory people, so none is chosen. SUPPRESSED: an admin marked the email as linked to nobody. Anything but RESOLVED leaves the login email alone in emails. Absent for TEAM.",
+        examples=['RESOLVED'],
     )
     emails: Optional[list[str]] = Field(
         None,
@@ -5812,7 +6487,7 @@ class TeamMetadataRead(BaseModel):
     )
 
 
-class Currency8(Enum):
+class Currency9(Enum):
     """
     The team's currency
     """
@@ -5885,7 +6560,7 @@ class TeamResource(BaseModel):
         description='The creation timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
         examples=['2024-09-01T00:00:00Z'],
     )
-    currency: Optional[Currency8] = Field(
+    currency: Optional[Currency9] = Field(
         None, description="The team's currency", examples=['USD']
     )
     domainAliases: Optional[list[str]] = Field(
@@ -5996,7 +6671,7 @@ class TeamResource(BaseModel):
     )
     warnings: Optional[list[ResourceWarning]] = Field(
         None,
-        description="Non-blocking warnings raised while creating the team. Only present on the create response, and only when something needs the caller's attention: for example TEAM_NAME_COLLISION when another team in your account already uses this name ignoring case. The team was still created.",
+        description="Non-blocking warnings raised while creating the team. Only present on the create response, and only when something needs the caller's attention: for example TEAM_NAME_COLLISION when another team in your account already uses this name ignoring case, or TEAM_HAS_NO_METERING_KEY when the team was created for another account that has no admin to own its metering key. The team was still created.",
     )
 
 
@@ -6037,7 +6712,7 @@ class TeamResourceRead(BaseModel):
         description='The creation timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
         examples=['2024-09-01T00:00:00Z'],
     )
-    currency: Optional[Currency8] = Field(
+    currency: Optional[Currency9] = Field(
         None, description="The team's currency", examples=['USD']
     )
     domainAliases: Optional[list[str]] = Field(
@@ -6148,7 +6823,7 @@ class TeamResourceRead(BaseModel):
     )
     warnings: Optional[list[ResourceWarning]] = Field(
         None,
-        description="Non-blocking warnings raised while creating the team. Only present on the create response, and only when something needs the caller's attention: for example TEAM_NAME_COLLISION when another team in your account already uses this name ignoring case. The team was still created.",
+        description="Non-blocking warnings raised while creating the team. Only present on the create response, and only when something needs the caller's attention: for example TEAM_NAME_COLLISION when another team in your account already uses this name ignoring case, or TEAM_HAS_NO_METERING_KEY when the team was created for another account that has no admin to own its metering key. The team was still created.",
     )
 
 
@@ -6244,12 +6919,26 @@ class BillingPlan(Enum):
     ENTERPRISE = 'ENTERPRISE'
 
 
+class DefaultLoginRole(StrEnum):
+    """
+    The role a person gets when they join your account without an administrator choosing one: when an administrator approves their join request without picking a role, or when they are admitted from your department directory at their first sign-in. Defaults to ROLE_READ_ONLY.
+    """
+
+    ROLE_READ_ONLY = 'ROLE_READ_ONLY'
+    ROLE_MEMBER = 'ROLE_MEMBER'
+
+
 class TenantResourceRead(BaseModel):
     """
     Your Revenium account
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    admitDirectoryPeopleWithoutApproval: Optional[bool] = Field(
+        None,
+        description='When true, someone your account already meters gets a login with defaultLoginRole the first time they sign in with a verified email, without a join request, when they are an active person in your department directory, their email is on a domain Revenium registered to your account, and no administrator of your account ever denied a join request from them. Everyone else makes a join request for an administrator to approve, as everyone does while this is false. Defaults to false.',
+        examples=[False],
+    )
     aiDataIngested: Optional[bool] = Field(
         None,
         description='Whether AI usage data has been ingested for your account',
@@ -6271,10 +6960,20 @@ class TenantResourceRead(BaseModel):
         description='The creation timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
         examples=['2024-09-01T00:00:00Z'],
     )
+    defaultLoginRole: Optional[DefaultLoginRole] = Field(
+        None,
+        description='The role a person gets when they join your account without an administrator choosing one: when an administrator approves their join request without picking a role, or when they are admitted from your department directory at their first sign-in. Defaults to ROLE_READ_ONLY.',
+        examples=['ROLE_READ_ONLY'],
+    )
     description: str = Field(
         ...,
         description='The description of your account',
         examples=['Global leader in AI-powered API management and usage-based billing'],
+    )
+    fiscalYearStartMonth: Optional[int] = Field(
+        None,
+        description='The month your fiscal year starts, from 1 (January) to 12 (December). Each month of GET /v2/api/billing/monthly-spend is labelled with its fiscal year and quarter from it. Defaults to 1, which makes them your calendar quarters.',
+        examples=[1],
     )
     id: Optional[str] = Field(None, description='The id of object')
     label: Optional[str] = Field(
@@ -6479,7 +7178,7 @@ class TierRead(BaseModel):
     )
 
 
-class Currency10(StrEnum):
+class Currency11(StrEnum):
     """
     Currency code
     """
@@ -6533,6 +7232,34 @@ class ToolPricingTierRead(BaseModel):
     )
     upTo: Optional[int] = Field(
         None, description='Upper bound (null for unlimited)', examples=[1000]
+    )
+
+
+class UngroupedDollarTotalsResource(BaseModel):
+    """
+    Totals of the dollar budgets of one period that have one limit for the whole budget
+    """
+
+    atRiskCount: int = Field(
+        ...,
+        description='Enabled budgets that have used at least 70% of their limit and not more than 100%.',
+        examples=[1],
+    )
+    budgetCount: int = Field(
+        ...,
+        description='Number of these budgets, switched-off ones included.',
+        examples=[2],
+    )
+    limitReachedCount: int = Field(
+        ...,
+        description='Enabled budgets that have used more than 100% of their limit.',
+        examples=[0],
+    )
+    limitTotal: float = Field(
+        ..., description="Sum of these budgets' threshold.", examples=[2000.0]
+    )
+    spendTotal: float = Field(
+        ..., description="Sum of these budgets' currentValue.", examples=[2350.0]
     )
 
 
@@ -6652,6 +7379,81 @@ class UsageBillingRequestRead(BaseModel):
     )
 
 
+class UserDepartmentResource(BaseModel):
+    """
+    The department a user is in now, in the team named by teamId
+    """
+
+    id: Optional[int] = Field(
+        None,
+        description='Department id, as GET /v2/api/departments returns it. The Departments page opens on it with ?focus=<id>.',
+        examples=[173],
+    )
+    name: Optional[str] = Field(
+        None, description='Department name', examples=['Payments']
+    )
+    path: Optional[str] = Field(
+        None,
+        description='IDs of the departments from the top of the tree down to this department, including it',
+        examples=['/12/40/173/'],
+    )
+    teamId: Optional[str] = Field(
+        None,
+        description='The team (organization) the department belongs to, as a Revenium hashid. Departments are per team, so the Departments page link needs it.',
+        examples=['6oyYXe8'],
+    )
+
+
+class UserDepartmentResourceRead(BaseModel):
+    """
+    The department a user is in now, in the team named by teamId
+    """
+
+    id: Optional[int] = Field(
+        None,
+        description='Department id, as GET /v2/api/departments returns it. The Departments page opens on it with ?focus=<id>.',
+        examples=[173],
+    )
+    name: Optional[str] = Field(
+        None, description='Department name', examples=['Payments']
+    )
+    path: Optional[str] = Field(
+        None,
+        description='IDs of the departments from the top of the tree down to this department, including it',
+        examples=['/12/40/173/'],
+    )
+    teamId: Optional[str] = Field(
+        None,
+        description='The team (organization) the department belongs to, as a Revenium hashid. Departments are per team, so the Departments page link needs it.',
+        examples=['6oyYXe8'],
+    )
+
+
+class UserDepartmentResourceWrite(BaseModel):
+    """
+    The department a user is in now, in the team named by teamId
+    """
+
+    id: Optional[int] = Field(
+        None,
+        description='Department id, as GET /v2/api/departments returns it. The Departments page opens on it with ?focus=<id>.',
+        examples=[173],
+    )
+    name: Optional[str] = Field(
+        None, description='Department name', examples=['Payments']
+    )
+    path: Optional[str] = Field(
+        None,
+        description='IDs of the departments from the top of the tree down to this department, including it',
+        examples=['/12/40/173/'],
+    )
+    teamId: Optional[str] = Field(
+        None,
+        description='The team (organization) the department belongs to, as a Revenium hashid. Departments are per team, so the Departments page link needs it.',
+        examples=['6oyYXe8'],
+    )
+
+
 class UserResource(BaseModel):
     """
     user
@@ -6661,6 +7463,11 @@ class UserResource(BaseModel):
     access: Optional[list[TeamAccessResource]] = Field(
         None,
         description='What the signed-in user may see in each of their teams. Present only on the current user (GET /v2/api/users/me).',
+    )
+    canAuthorReports: Optional[bool] = Field(
+        None,
+        description='Whether a Read Only user may create saved reports and edit and delete the ones they created. It opens no other write and has no effect on any other role. Only modifiable by Account Administrators; omit it to leave it unchanged.',
+        examples=[False],
     )
     canViewPromptData: Optional[bool] = Field(
         None,
@@ -6677,6 +7484,7 @@ class UserResource(BaseModel):
         description='The ID of the default team to load on login',
         examples=['a91XJp'],
     )
+    department: Optional[UserDepartmentResource] = None
     email: constr(min_length=1) = Field(
         ...,
         description='The email address of the user',
@@ -6765,6 +7573,11 @@ class UserResourceRead(BaseModel):
         None,
         description='What the signed-in user may see in each of their teams. Present only on the current user (GET /v2/api/users/me).',
     )
+    canAuthorReports: Optional[bool] = Field(
+        None,
+        description='Whether a Read Only user may create saved reports and edit and delete the ones they created. It opens no other write and has no effect on any other role. Only modifiable by Account Administrators; omit it to leave it unchanged.',
+        examples=[False],
+    )
     canViewPromptData: Optional[bool] = Field(
         None,
         description='Whether the user can view captured prompt data (system prompts, messages, and responses). This flag only affects non-admin users; Account Administrators (ROLE_TENANT_ADMIN) have implicit access regardless of this setting. Only modifiable by Account Administrators.',
@@ -6780,6 +7593,7 @@ class UserResourceRead(BaseModel):
         description='The ID of the default team to load on login',
         examples=['a91XJp'],
     )
+    department: Optional[UserDepartmentResourceRead] = None
     email: constr(min_length=1) = Field(
         ...,
         description='The email address of the user',
@@ -6868,6 +7682,11 @@ class UserResourceWrite(BaseModel):
         None,
         description='What the signed-in user may see in each of their teams. Present only on the current user (GET /v2/api/users/me).',
     )
+    canAuthorReports: Optional[bool] = Field(
+        None,
+        description='Whether a Read Only user may create saved reports and edit and delete the ones they created. It opens no other write and has no effect on any other role. Only modifiable by Account Administrators; omit it to leave it unchanged.',
+        examples=[False],
+    )
     canViewPromptData: Optional[bool] = Field(
         None,
         description='Whether the user can view captured prompt data (system prompts, messages, and responses). This flag only affects non-admin users; Account Administrators (ROLE_TENANT_ADMIN) have implicit access regardless of this setting. Only modifiable by Account Administrators.',
@@ -6883,6 +7702,7 @@ class UserResourceWrite(BaseModel):
         description='The ID of the default team to load on login',
         examples=['a91XJp'],
     )
+    department: Optional[UserDepartmentResourceWrite] = None
     email: constr(min_length=1) = Field(
         ...,
         description='The email address of the user',
@@ -6958,6 +7778,139 @@ class UserResourceWrite(BaseModel):
         None,
         description='The updated timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
         examples=['2024-09-01T00:00:00Z'],
+    )
+
+
+class VcsPrAttributionCountsRead(BaseModel):
+    """
+    The counts over coverageStart to coverageEnd. Null, never zeros, when nothing is counted or the period is empty.
+    """
+
+    assistedUnnamed: Optional[int] = Field(
+        None,
+        description='Merged pull requests marked AI-assisted that name no coding assistant.',
+        examples=[2],
+    )
+    byAssistant: Optional[dict[str, int]] = Field(
+        None,
+        description='Merged pull requests naming each coding assistant, keyed by assistant name (ClaudeCode, ClaudeCowork, CursorIde, GeminiCli, CodexCli, GithubCopilot), every assistant present with zero included. A pull request naming two assistants counts under both.',
+        examples=[
+            {
+                'ClaudeCode': 3,
+                'ClaudeCowork': 0,
+                'CodexCli': 1,
+                'CursorIde': 2,
+                'GeminiCli': 1,
+                'GithubCopilot': 0,
+            }
+        ],
+    )
+    matchedNothing: Optional[int] = Field(
+        None,
+        description='Merged pull requests that were checked and matched no coding assistant.',
+        examples=[3],
+    )
+    named: Optional[int] = Field(
+        None,
+        description='Merged pull requests that name at least one coding assistant.',
+        examples=[7],
+    )
+    total: Optional[int] = Field(
+        None,
+        description='Merged pull requests in the covered period, bots and automation excluded. Equals named plus assistedUnnamed plus matchedNothing plus undetermined.',
+        examples=[14],
+    )
+    undetermined: Optional[int] = Field(
+        None,
+        description='Merged pull requests that could not be checked, so no verdict exists.',
+        examples=[2],
+    )
+
+
+class Code5(StrEnum):
+    """
+    What this line says about the counts.
+    """
+
+    GITHUB_NOT_CONNECTED = 'GITHUB_NOT_CONNECTED'
+    FIRST_LOAD_RUNNING = 'FIRST_LOAD_RUNNING'
+    REREADING = 'REREADING'
+    OUTSIDE_COVERED_PERIOD = 'OUTSIDE_COVERED_PERIOD'
+    CONNECTION_NEEDS_ATTENTION = 'CONNECTION_NEEDS_ATTENTION'
+    CONNECTION_NEEDS_ATTENTION_NOT_COUNTED = 'CONNECTION_NEEDS_ATTENTION_NOT_COUNTED'
+    LAST_FULL_READ_TOO_OLD = 'LAST_FULL_READ_TOO_OLD'
+    STILL_LOADING = 'STILL_LOADING'
+    ADDED_AFTER_NEXT_SYNC = 'ADDED_AFTER_NEXT_SYNC'
+    NO_REPOSITORIES_TO_READ = 'NO_REPOSITORIES_TO_READ'
+    PUBLIC_REPOSITORIES_ONLY = 'PUBLIC_REPOSITORIES_ONLY'
+    REPOSITORIES_REFUSED = 'REPOSITORIES_REFUSED'
+    GITLAB_NOT_COUNTED = 'GITLAB_NOT_COUNTED'
+    DAILY_SYNC_BEHIND = 'DAILY_SYNC_BEHIND'
+    STARTS_AFTER_RANGE_START = 'STARTS_AFTER_RANGE_START'
+
+
+class VcsPrAttributionCoverageLineRead(BaseModel):
+    at: Optional[AwareDatetime] = Field(
+        None,
+        description='The instant the line refers to (ISO 8601 UTC), when its code names one. Null otherwise.',
+        examples=['2026-12-07T10:00:00Z'],
+    )
+    code: Optional[Code5] = Field(
+        None,
+        description='What this line says about the counts.',
+        examples=['STILL_LOADING'],
+    )
+    credentialId: Optional[int] = Field(
+        None,
+        description="The integration credential this line is about, as on the credential's id. Null when the line is about the team.",
+        examples=[1052],
+    )
+
+
+class HoverNote(StrEnum):
+    """
+    A setting of the team that narrows the counts without being a gap in them.
+    """
+
+    TEAM_CUTOFF_DATE = 'TEAM_CUTOFF_DATE'
+    EXCLUDED_REPOSITORIES = 'EXCLUDED_REPOSITORIES'
+    SYNC_SCOPE_NARROWED = 'SYNC_SCOPE_NARROWED'
+
+
+class VcsPrAttributionCoverageRead(BaseModel):
+    """
+    Present only when includeAttributionCoverage is true and source is github. The counts cover only merges from coverageStart to coverageEnd, the period every counted GitHub connection has read in full, as far as its token or GitHub App installation can see, which can be shorter than startDate to endDate. coverageStart and coverageEnd always give the exact period, and each lines entry names something the counts leave out, a start more than one day late or a daily sync 30 hours or more behind; the counts are null, never zero, when nothing can be counted. repositoryCount says how many repositories the counted connections cover.
+    """
+
+    counts: Optional[VcsPrAttributionCountsRead] = None
+    countsAvailableFrom: Optional[AwareDatetime] = Field(
+        None,
+        description='The earliest instant any GitHub connection of the team can be counted from (ISO 8601 UTC). Null when no GitHub connection can be counted yet.',
+        examples=['2026-11-08T00:00:00Z'],
+    )
+    coverageEnd: Optional[AwareDatetime] = Field(
+        None,
+        description='End of the period the counts cover (exclusive, ISO 8601 UTC). Null when nothing is counted or the period is empty.',
+        examples=['2026-12-07T10:00:00Z'],
+    )
+    coverageStart: Optional[AwareDatetime] = Field(
+        None,
+        description='Start of the period the counts cover (inclusive, ISO 8601 UTC). Null when nothing is counted or the period is empty.',
+        examples=['2026-11-08T00:00:00Z'],
+    )
+    hoverNotes: Optional[list[HoverNote]] = Field(
+        None,
+        description='Settings of your team that narrow the counts without being a gap in them. Empty when none applies.',
+        examples=[['TEAM_CUTOFF_DATE']],
+    )
+    lines: Optional[list[VcsPrAttributionCoverageLineRead]] = Field(
+        None,
+        description='What the counts leave out that the service can detect, one entry per cause and connection; team settings that narrow the counts are in hoverNotes instead. Also a start more than one day after startDate, and a daily sync 30 hours or more behind. A shorter period without either carries no line; coverageStart and coverageEnd always give the exact period. Empty when nothing applies.',
+    )
+    repositoryCount: Optional[int] = Field(
+        None,
+        description='How many GitHub repositories the counted connections cover, summed over them: for a connection that reads its whole organization, the repositories its token or GitHub App installation could see at its last complete repository listing; for a connection with a repository filter, the filtered repositories GitHub did not refuse. It includes repositories the team excluded, and it follows the latest listing, so for up to about 30 days after a token or installation is widened or narrowed it can differ from the repositories the start of the period was read from. Null when counts is null or a counted connection has no complete listing recorded, never a partial sum.',
+        examples=[42],
     )
 
 
@@ -7732,7 +8685,7 @@ class VcsSyncScopeRead(BaseModel):
     )
     filterActive: Optional[bool] = Field(
         None,
-        description="True when a repository filter (allowedRepos) is configured on every credential for this source. One credential without an active filter makes the combined scope unrestricted, so this reports false even if other credentials do carry a filter: that credential's token can still see every repository it has access to.",
+        description="True when the pull requests behind these figures come from only part of the repositories the connections can see: every credential for at least one GitHub organization carries a repository filter (allowedRepos), or the Revenium GitHub App is installed on selected repositories only. An organization that also has a credential with neither is read in full. When the connections also read some organization in full, this reports false while any organization's repository count is not recorded yet, and it reports false while a selected install with no filter has no repositories recorded.",
     )
     lastSyncedAt: Optional[AwareDatetime] = Field(
         None,
@@ -7747,10 +8700,11 @@ class VcsSyncScopeRead(BaseModel):
     )
     syncedRepositoryCount: Optional[int] = Field(
         None,
-        description='How many repositories the filter covers, null when no filter is active. Zero means a filter is configured whose every entry was rejected as malformed, so nothing is synced.',
+        description='How many repositories the pull requests come from, null when filterActive is false: the filtered entries of every narrowed organization plus every repository of the organizations read in full. An app installed on selected repositories with no filter counts the repositories it was granted; beside a filter on the same organization the larger of the two counts is reported, a lower bound. Zero means a filter is configured whose every entry was rejected as malformed, so nothing is synced.',
     )
     totalRepositoryCount: Optional[int] = Field(
-        None, description='Not populated yet. Always null.'
+        None,
+        description="How many repositories the connections could see when the sync last listed them, counted once per GitHub organization. A token connection with a repository filter is listed again at most weekly. Null when no filter is active or the count is not known yet. Null when an organization is connected only through a GitHub App installed on selected repositories, with or without a filter, because the organization's full count is not known; a token credential on the same organization supplies it. It can be smaller than syncedRepositoryCount when a filter names repositories the connection cannot read.",
     )
     unsupportedReason: Optional[str] = Field(
         None,
@@ -7801,6 +8755,10 @@ class WhoCanHelp(BaseModel):
 
 
 class Reason1(StrEnum):
+    """
+    Why the rule reaches the subject.
+    """
+
     EVERYONE_ON_TEAM = 'EVERYONE_ON_TEAM'
     NAMED_ON_RULE = 'NAMED_ON_RULE'
     IN_DEPARTMENT = 'IN_DEPARTMENT'
@@ -7813,7 +8771,9 @@ class WhyApplies(BaseModel):
     departmentId: Optional[int] = None
     departmentName: Optional[str] = None
     includeDescendants: Optional[bool] = None
-    reason: Optional[Reason1] = None
+    reason: Optional[Reason1] = Field(
+        None, description='Why the rule reaches the subject.'
+    )
 
 
 class V2ApiAgentsGetParametersQuery(BaseModel):
@@ -7824,7 +8784,7 @@ class V2ApiAgentsGetParametersQuery(BaseModel):
     sort: Optional[list[str]] = ['created,DESC', 'id,DESC']
 
 
-class Period2(StrEnum):
+class Period3(StrEnum):
     HOUR = 'HOUR'
     EIGHT_HOURS = 'EIGHT_HOURS'
     TWENTY_FOUR_HOURS = 'TWENTY_FOUR_HOURS'
@@ -7837,7 +8797,7 @@ class Period2(StrEnum):
 
 class V2ApiAgentsDiscoveredGetParametersQuery(BaseModel):
     teamId: str
-    period: Period2
+    period: Period3
     page: Optional[conint(ge=0)] = 0
     size: Optional[conint(ge=1)] = 20
     sort: Optional[list[str]] = None
@@ -7851,6 +8811,7 @@ class V2ApiAiAlertsBudgetsPortfolioGetParametersQuery(BaseModel):
     sort: Optional[list[str]] = None
     teamId: Optional[str] = None
     groupLimit: Optional[int] = None
+    periodTotals: Optional[bool] = None
 
 
 class V2ApiAiAlertsBudgetsProgressGetParametersQuery(BaseModel):
@@ -7862,6 +8823,9 @@ class V2ApiAiAlertsBudgetsProgressGetParametersQuery(BaseModel):
 class V2ApiAiAlertsAnomalyIdBudgetProgressGetParametersQuery(BaseModel):
     now: Optional[str] = None
     includeTrend: Optional[bool] = None
+    groupPage: Optional[int] = None
+    groupSize: Optional[int] = None
+    groupSearch: Optional[str] = None
 
 
 class V2ApiAiControlChangesGetParametersQuery(BaseModel):
@@ -7877,10 +8841,16 @@ class V2ApiAiControlChangesGetParametersQuery(BaseModel):
     size: Optional[int] = 20
 
 
+class Scope2(StrEnum):
+    self = 'self'
+
+
 class V2ApiAiCostControlsGetParametersQuery(BaseModel):
     query: Optional[str] = None
     teamId: str
     createdById: Optional[str] = None
+    scope: Optional[Scope2] = None
+    person: Optional[str] = None
     page: Optional[conint(ge=0)] = 0
     size: Optional[conint(ge=1)] = 10
     sort: Optional[list[str]] = None
@@ -7970,6 +8940,8 @@ class V2ApiAiEnforcementEventsSummaryGetParametersQuery(BaseModel):
     groupValue: Optional[str] = None
     groupBy: Optional[str] = None
     transactionId: Optional[str] = None
+    subscriber: Optional[str] = None
+    departmentId: Optional[str] = None
 
 
 class V2ApiAiEnforcementRulesTeamIdGetParametersQuery(BaseModel):
@@ -7977,11 +8949,15 @@ class V2ApiAiEnforcementRulesTeamIdGetParametersQuery(BaseModel):
     include: Optional[str] = None
     subscriber: Optional[list[str]] = None
     sessionId: Optional[str] = None
+    tool: Optional[str] = None
+    scope: Optional[Scope2] = None
+    person: Optional[str] = None
 
 
 class V2ApiAiEnforcementRulesTeamIdCoverageGetParametersQuery(BaseModel):
-    subscriber: Optional[list[str]] = None
+    subscriber: Optional[str] = None
     departmentId: Optional[str] = None
+    rule: Optional[str] = None
     blockedNowOffset: Optional[str] = None
 
 
@@ -8004,8 +8980,11 @@ class Dimension5(StrEnum):
     AGENT = 'AGENT'
     SUBSCRIBER = 'SUBSCRIBER'
     TASK_TYPE = 'TASK_TYPE'
+    JOB_TYPE = 'JOB_TYPE'
+    TOOL = 'TOOL'
     WORKSPACE = 'WORKSPACE'
     API_KEY = 'API_KEY'
+    MODEL_MAKER = 'MODEL_MAKER'
     DEPARTMENT = 'DEPARTMENT'
 
 
@@ -8027,7 +9006,7 @@ class V2ApiBillingUsersVcsPrHealthGetParametersQuery(BaseModel):
     departmentId: Optional[int] = None
     includeDescendants: Optional[bool] = False
     teamId: Optional[str] = None
-    aiWorkValue: Optional[float] = None
+    includeAttributionCoverage: Optional[bool] = False
 
 
 class V2ApiBillingUsersVcsPrHealthBreakdownGetParametersQuery(BaseModel):
@@ -8143,6 +9122,7 @@ class V2ApiBillingUsersVcsPrsGetParametersQuery(BaseModel):
     includePullRequests: Optional[bool] = False
     prLimit: Optional[int] = 100
     prOffset: Optional[int] = 0
+    includeFirstMergedOnByVendor: Optional[bool] = False
     teamId: Optional[str] = None
 
 
@@ -8204,6 +9184,16 @@ class V2ApiDepartmentsIdAdminsPersonIdDeleteParametersQuery(BaseModel):
     teamId: str
 
 
+class V2ApiDirectoryPersonsSearchPostParametersQuery(BaseModel):
+    teamId: str
+
+
+class V2ApiDirectoryPersonsSearchPostResponse(
+    RootModel[list[DirectoryPersonMatchResponseRead]]
+):
+    root: list[DirectoryPersonMatchResponseRead]
+
+
 class PayState(StrEnum):
     """
     Filter by invoice pay state(s). Accepts a single value or a comma-separated list.
@@ -8216,7 +9206,7 @@ class PayState(StrEnum):
     INVOICE_ONLY = 'INVOICE_ONLY'
 
 
-class State3(StrEnum):
+class State2(StrEnum):
     """
     Filter by invoice state(s). Accepts a single value or a comma-separated list.
     """
@@ -8269,17 +9259,12 @@ class V2ApiInvoicesGetParametersQuery(BaseModel):
     endingAmount: Optional[conint(ge=0)] = Field(
         None, description='Filter by an ending amount.'
     )
-    accountId: Optional[str] = Field(
-        None, description='Filter by a specific account ID.'
-    )
-    accountName: Optional[str] = Field(None, description='Filter by account name.')
-    accountNumber: Optional[str] = Field(None, description='Filter by account number.')
     payStates: Optional[list[PayState]] = Field(
         None,
         description='Filter by invoice pay state(s). Accepts a single value or a comma-separated list.',
         examples=['PAID,UNPAID'],
     )
-    states: Optional[list[State3]] = Field(
+    states: Optional[list[State2]] = Field(
         None,
         description='Filter by invoice state(s). Accepts a single value or a comma-separated list.',
         examples=['FINALIZED,ISSUED'],
@@ -8301,6 +9286,30 @@ class V2ApiInvoicesGetParametersQuery(BaseModel):
 
 class V2ApiInvoicesUnpaidTotalsGetParametersQuery(BaseModel):
     teamId: str
+
+
+class Currency13(StrEnum):
+    USD = 'USD'
+    EUR = 'EUR'
+    CAD = 'CAD'
+    GBP = 'GBP'
+    JPY = 'JPY'
+    CNY = 'CNY'
+    MXN = 'MXN'
+    COP = 'COP'
+    ARS = 'ARS'
+    ZMW = 'ZMW'
+    AUD = 'AUD'
+    ZWG = 'ZWG'
+
+
+class V2ApiInvoicesUnpaidTotalsOrganizationsGetParametersQuery(BaseModel):
+    teamId: str
+    query: Optional[str] = None
+    currency: Optional[Currency13] = 'USD'
+    page: Optional[conint(ge=0)] = 0
+    size: Optional[conint(ge=1)] = 20
+    sort: Optional[list[str]] = None
 
 
 class V2ApiJobsDeleteParametersQuery(BaseModel):
@@ -8448,6 +9457,12 @@ class V2ApiJobsAgenticJobIdOutcomePostParametersQuery(BaseModel):
     teamId: str
 
 
+class V2ApiJobsAgenticJobIdOutcomeMetricsGetParametersQuery(BaseModel):
+    teamId: str
+    page: Optional[int] = 0
+    size: Optional[int] = 100
+
+
 class V2ApiJobsAgenticJobIdOutcomeMetricsPostParametersQuery(BaseModel):
     teamId: str
 
@@ -8464,6 +9479,8 @@ class V2ApiJobsAgenticJobIdRoiGetParametersQuery(BaseModel):
 
 class V2ApiJobsAgenticJobIdTransactionsGetParametersQuery(BaseModel):
     teamId: str
+    cursor: Optional[str] = None
+    size: Optional[int] = 1000
 
 
 class V2ApiMeteringElementDefinitionsGetParametersQuery(BaseModel):
@@ -8540,7 +9557,7 @@ class V2ApiSessionsSessionIdAttributionPostParametersQuery(BaseModel):
 
 class V2ApiSkillsGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     page: Optional[conint(ge=0)] = 0
     size: Optional[conint(ge=1)] = 20
     sort: Optional[list[str]] = ['totalCost,DESC']
@@ -8548,7 +9565,7 @@ class V2ApiSkillsGetParametersQuery(BaseModel):
 
 class V2ApiSkillsSkillIdGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
 
 
 class V2ApiSourcesGetParametersQuery(BaseModel):
@@ -8583,6 +9600,8 @@ class Type23(StrEnum):
     COST_PER_SECOND = 'COST_PER_SECOND'
     VIDEO_COUNT = 'VIDEO_COUNT'
     AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class V2ApiSourcesAiAlertGetParametersQuery(BaseModel):
@@ -8596,12 +9615,41 @@ class V2ApiSourcesAiAlertGetParametersQuery(BaseModel):
     page: Optional[conint(ge=0)] = 0
     size: Optional[conint(ge=1)] = 10
     sort: Optional[list[str]] = None
+    query: Optional[str] = None
+
+
+class MetricType16(StrEnum):
+    TOTAL_COST = 'TOTAL_COST'
+    COST_PER_TRANSACTION = 'COST_PER_TRANSACTION'
+    TOKENS_PER_MINUTE = 'TOKENS_PER_MINUTE'
+    TOKEN_COUNT = 'TOKEN_COUNT'
+    INPUT_TOKEN_COUNT = 'INPUT_TOKEN_COUNT'
+    OUTPUT_TOKEN_COUNT = 'OUTPUT_TOKEN_COUNT'
+    CACHED_TOKEN_COUNT = 'CACHED_TOKEN_COUNT'
+    TOKENS_PER_REQUEST = 'TOKENS_PER_REQUEST'
+    TIME_TO_FIRST_TOKEN = 'TIME_TO_FIRST_TOKEN'
+    DURATION = 'DURATION'
+    ERROR_COUNT = 'ERROR_COUNT'
+    ERROR_RATE = 'ERROR_RATE'
+    QUALITY_RATE = 'QUALITY_RATE'
+    REQUESTS_PER_MINUTE = 'REQUESTS_PER_MINUTE'
+    REQUEST_COUNT = 'REQUEST_COUNT'
+    IMAGE_COUNT = 'IMAGE_COUNT'
+    DURATION_SECONDS = 'DURATION_SECONDS'
+    CHARACTER_COUNT = 'CHARACTER_COUNT'
+    CREDITS_CONSUMED = 'CREDITS_CONSUMED'
+    COST_PER_IMAGE = 'COST_PER_IMAGE'
+    COST_PER_SECOND = 'COST_PER_SECOND'
+    VIDEO_COUNT = 'VIDEO_COUNT'
+    AUDIO_COUNT = 'AUDIO_COUNT'
+    TOOL_CALL_COUNT = 'TOOL_CALL_COUNT'
+    TOOL_COST = 'TOOL_COST'
 
 
 class V2ApiSourcesAiAnomalyGetParametersQuery(BaseModel):
     query: Optional[str] = None
     teamId: str
-    type: Optional[str] = None
+    metricType: Optional[MetricType16] = None
     createdById: Optional[str] = None
     page: Optional[conint(ge=0)] = 0
     size: Optional[conint(ge=1)] = 10
@@ -8654,7 +9702,7 @@ class V2ApiSourcesAiModelsProvidersGetResponse(RootModel[list[str]]):
 
 class V2ApiSourcesMetricsAiCallCountMetricsByAgentsGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     agents: Optional[list[str]] = None
@@ -8879,7 +9927,7 @@ class Group(StrEnum):
 
 class V2ApiSourcesMetricsAiCostMetricByModelGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     models: Optional[list[str]] = None
@@ -8888,7 +9936,7 @@ class V2ApiSourcesMetricsAiCostMetricByModelGetParametersQuery(BaseModel):
 
 class V2ApiSourcesMetricsAiCostMetricByOrganizationGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     group: Optional[Group] = None
@@ -8897,7 +9945,7 @@ class V2ApiSourcesMetricsAiCostMetricByOrganizationGetParametersQuery(BaseModel)
 
 class V2ApiSourcesMetricsAiCostMetricByProductGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     group: Optional[Group] = None
@@ -8906,7 +9954,7 @@ class V2ApiSourcesMetricsAiCostMetricByProductGetParametersQuery(BaseModel):
 
 class V2ApiSourcesMetricsAiCostMetricByProviderGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     group: Optional[Group] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
@@ -8918,13 +9966,13 @@ class V2ApiSourcesMetricsAiCostMetricByProviderOverTimeGetParametersQuery(BaseMo
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     group: Group
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     providers: Optional[list[str]] = None
 
 
 class V2ApiSourcesMetricsAiCostMetricsByAgentsOverTimeGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     group: Optional[Group] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
@@ -8935,7 +9983,7 @@ class V2ApiSourcesMetricsAiCostMetricsBySubscriberCredentialGetParametersQuery(
     BaseModel
 ):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     group: Group
     startDate: Optional[str] = None
     endDate: Optional[str] = None
@@ -8946,7 +9994,7 @@ class V2ApiSourcesMetricsAiPercentageRevenueMetricByOrganizationGetParametersQue
     BaseModel
 ):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     organizations: Optional[list[str]] = None
@@ -8956,7 +10004,7 @@ class V2ApiSourcesMetricsAiPercentageRevenueMetricByProductGetParametersQuery(
     BaseModel
 ):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     products: Optional[list[str]] = None
@@ -8964,7 +10012,7 @@ class V2ApiSourcesMetricsAiPercentageRevenueMetricByProductGetParametersQuery(
 
 class V2ApiSourcesMetricsAiPerformanceMetricByModelGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     group: Optional[Group] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
@@ -8973,7 +10021,7 @@ class V2ApiSourcesMetricsAiPerformanceMetricByModelGetParametersQuery(BaseModel)
 
 class V2ApiSourcesMetricsAiPerformanceMetricByProviderGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     group: Optional[Group] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
@@ -8982,7 +10030,7 @@ class V2ApiSourcesMetricsAiPerformanceMetricByProviderGetParametersQuery(BaseMod
 
 class V2ApiSourcesMetricsAiPerformanceMetricsByAgentsGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     group: Optional[Group] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
@@ -8991,7 +10039,7 @@ class V2ApiSourcesMetricsAiPerformanceMetricsByAgentsGetParametersQuery(BaseMode
 
 class V2ApiSourcesMetricsAiRevenueMetricByOrganizationGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     group: Optional[Group] = None
@@ -9001,7 +10049,7 @@ class V2ApiSourcesMetricsAiRevenueMetricByOrganizationGetParametersQuery(BaseMod
 
 class V2ApiSourcesMetricsAiRevenueMetricByProductGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     group: Optional[Group] = None
@@ -9010,7 +10058,7 @@ class V2ApiSourcesMetricsAiRevenueMetricByProductGetParametersQuery(BaseModel):
 
 class V2ApiSourcesMetricsAiTokensPerMinuteByProviderGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     providers: Optional[list[str]] = None
@@ -9019,7 +10067,7 @@ class V2ApiSourcesMetricsAiTokensPerMinuteByProviderGetParametersQuery(BaseModel
 
 class V2ApiSourcesMetricsAiTotalCostByModelGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     provider: Optional[str] = None
@@ -9028,7 +10076,7 @@ class V2ApiSourcesMetricsAiTotalCostByModelGetParametersQuery(BaseModel):
 
 class V2ApiSourcesMetricsAiTotalCostByProviderOverTimeGetParametersQuery(BaseModel):
     teamId: str
-    period: Optional[Period2] = None
+    period: Optional[Period3] = None
     startDate: Optional[str] = None
     endDate: Optional[str] = None
     providers: Optional[list[str]] = None
@@ -9084,10 +10132,10 @@ class V2ApiSourcesMetricsToolEventsGetParametersQuery(BaseModel):
     productId: Optional[constr(min_length=1, max_length=255)] = Field(
         None, description='Filter by product ID.', examples=['kB17z94']
     )
-    chargeMin: Optional[str] = Field(
+    chargeMin: Optional[confloat(ge=0.0, le=999999.99)] = Field(
         None, description='Minimum charge amount ($).', examples=[0.01]
     )
-    chargeMax: Optional[str] = Field(
+    chargeMax: Optional[confloat(ge=0.0, le=999999.99)] = Field(
         None, description='Maximum charge amount ($).', examples=[5.0]
     )
     teamId: str
@@ -9125,12 +10173,6 @@ class V2ApiTeamsGetParametersQuery(BaseModel):
 
 class V2ApiTeamsIdTagsGetResponse(RootModel[list[str]]):
     root: list[str]
-
-
-class V2ApiTeamsTeamIdCoworkOrgLinksGetResponse(
-    RootModel[list[CoworkOrgLinkResponseRead]]
-):
-    root: list[CoworkOrgLinkResponseRead]
 
 
 class V2ApiTeamsTeamIdSettingsVerifiedDomainsDeleteParametersQuery(BaseModel):
@@ -9199,10 +10241,16 @@ class AIAnomalyResource(BaseModel):
         description='The monitoring strategy of the alert rule. THRESHOLD monitors for absolute values exceeding a threshold, RELATIVE_CHANGE monitors for percentage changes between periods, CUMULATIVE_USAGE monitors for total usage over a period',
         examples=['THRESHOLD'],
     )
+    billingData: Optional[AlertBillingDataResource] = None
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Threshold lowered after the October invoice'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
     )
     created: Optional[str] = Field(
         None,
@@ -9231,21 +10279,21 @@ class AIAnomalyResource(BaseModel):
     )
     filters: Optional[list[AIAnomalyFilter]] = Field(
         None,
-        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated',
+        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated. On create, omit it to save no filters. On update, omit it or send null to keep the saved filters, send an empty list to remove every filter, or send a list to replace them. Unlike groupBy, null does not clear.',
     )
     firing: Optional[bool] = Field(
         None,
-        description='Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now.',
+        description="Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now. For a Department Admin, a rule split by person or by department whose history they can read (not locked) is true only while one of their own people or departments is firing, here and in the rule nested in alert history. A locked rule's state is not shown to a Department Admin: it always reads false for them.",
         examples=[False],
     )
     firingState: Optional[FiringState] = Field(
         None,
-        description='Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current.',
+        description="Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current. A locked rule's state is not shown to a Department Admin: it always reads UNKNOWN for them.",
         examples=['FIRING'],
     )
     groupBy: Optional[GroupBy] = Field(
         None,
-        description='The dimension by which to group monitoring. When specified, the alert rule is evaluated separately for each unique value of this dimension (e.g., per ORGANIZATION, per MODEL, per PRODUCT)',
+        description='The dimension to split the alert rule by. When set, the rule is evaluated separately for each value of the dimension (for example per ORGANIZATION, per MODEL, per PRODUCT). JOB_TYPE is not accepted. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert. On create, omit it or send null to watch one total. On update, omit it to keep the saved grouping, or send null to remove the grouping and watch one total.',
         examples=['MODEL'],
     )
     id: Optional[str] = Field(
@@ -9262,9 +10310,14 @@ class AIAnomalyResource(BaseModel):
         description='The label of the alert rule, automatically set to its name',
         examples=['High Cost Anomaly - GPT-4'],
     )
+    locked: Optional[bool] = Field(
+        None,
+        description="Present only for a Department Admin. True when the alert rule applies to their departments but its figures are not theirs to see: a rule that is not limited to their own departments and is split by, or filtered across the whole team on, a credential, API key, organization, agent or workspace, or a per-department figure that may be another department's. Its alert history is then withheld from them, and whether it is firing is not shown: `firing` reads false, `firingState` reads UNKNOWN and `updated` reads null.",
+        examples=[False],
+    )
     metricType: MetricType = Field(
         ...,
-        description='The AI metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures',
+        description="The metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures. TOOL_COST and TOOL_CALL_COUNT track the priced calls of tools (POST /v2/tool/events) instead of AI calls: only THRESHOLD and CUMULATIVE_USAGE alerts on SDK data take them, they filter and group only by TOOL, AGENT and PRODUCT, and the shortest period is FIFTEEN_MINUTES. A tool alert counts the calls isotope's Tool Costs pages count, leaving out those of a coding assistant's agent unless the team bills that provider at api rates; a tool guardrail's live counter counts every priced call. A PRODUCT filter or grouping matches the product's name here, not its id. Saving a new alert on a tool metric answers 422 for an organization where alerts on tool usage are not switched on",
         examples=['TOTAL_COST'],
     )
     minSampleCount: Optional[int] = Field(
@@ -9284,6 +10337,11 @@ class AIAnomalyResource(BaseModel):
         None,
         description="Email addresses to notify when an alert fires. Multiple addresses can be specified. Each address receives an email notification when the alert rule's condition is met",
         examples=[['admin@example.com', 'ops@example.com']],
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Also email the person this alert measures, at the address the alert is split by. Accepted only on an alert split by person: grouped by SUBSCRIBER, or a TOTAL_COST CUMULATIVE_USAGE budget whose only filter is SUBSCRIBER IS one email. The person gets the fired and the resolved notice and no account is created for them. On create, omit it or send null to leave it off. On update, omit it or send null to keep the saved value, and send false to turn it off; a saved true is cleared when the alert stops being split by person.',
+        examples=[True],
     )
     operatorType: OperatorType = Field(
         ...,
@@ -9313,7 +10371,7 @@ class AIAnomalyResource(BaseModel):
     )
     threshold: float = Field(
         ...,
-        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against',
+        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against. On a CUMULATIVE_USAGE budget the threshold must be greater than 0 when metricType is TOTAL_COST, TOOL_COST, COST_PER_TRANSACTION, COST_PER_IMAGE or COST_PER_SECOND, and 0 or more for every other metric. A request outside that answers 400, except an edit to a CUMULATIVE_USAGE budget that keeps its stored metricType and threshold',
         examples=[100.5],
     )
     triggerAfterPersistsDuration: Optional[TriggerAfterPersistsDuration] = Field(
@@ -9323,13 +10381,22 @@ class AIAnomalyResource(BaseModel):
     )
     updated: Optional[str] = Field(
         None,
-        description='The updated timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
+        description='When the alert rule was last saved (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z). Null when it has not been saved since it was created, and always null for a Department Admin on a locked rule.',
         examples=['2024-09-01T00:00:00Z'],
+    )
+    warnings: Optional[list[ResourceWarning]] = Field(
+        None,
+        description="Present only when this alert rule needs a warning. NO_SPEND_SEEN_FOR_PERSON means a total-cost budget for one person has no spend recorded under its person value and the value matches no person in the team's directory, so it may never be checked; it clears once spend appears under the value or the person is added to the directory. Filled on list, get, create and update; absent when there is nothing to warn about. On list and get it is also absent when the person's spend could not be read just now. On create and update, PERSON_SPEND_NOT_CHECKED means the person's spend could not be read, so the budget was saved without the check. Always absent while the per-person check is not switched on for the team.",
     )
     webhookConfigurations: Optional[list[str]] = Field(
         None,
-        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details',
+        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details. On create, omit it or send null to save no webhooks. On update, omit it or send null to keep the saved webhooks, send an empty list to remove every webhook, or send a list to replace them.',
         examples=[['webhook-config-id-1']],
+    )
+    writable: Optional[bool] = Field(
+        None,
+        description='Present only for a Department Admin. True when they may edit, delete or reset this alert rule, which they may only for an alert they created that watches the total cost of one department they administer, as a whole or split per person. An organization admin may edit, delete or reset every alert rule of the team. When false, the rule reads without its notificationAddresses, slackConfigurations and webhookConfigurations, which are empty, and its subscriber filters name only people in their departments.',
+        examples=[False],
     )
 
 
@@ -9344,10 +10411,16 @@ class AIAnomalyResourceRead(BaseModel):
         description='The monitoring strategy of the alert rule. THRESHOLD monitors for absolute values exceeding a threshold, RELATIVE_CHANGE monitors for percentage changes between periods, CUMULATIVE_USAGE monitors for total usage over a period',
         examples=['THRESHOLD'],
     )
+    billingData: Optional[AlertBillingDataResourceRead] = None
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Threshold lowered after the October invoice'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
     )
     created: Optional[str] = Field(
         None,
@@ -9376,21 +10449,21 @@ class AIAnomalyResourceRead(BaseModel):
     )
     filters: Optional[list[AIAnomalyFilterRead]] = Field(
         None,
-        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated',
+        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated. On create, omit it to save no filters. On update, omit it or send null to keep the saved filters, send an empty list to remove every filter, or send a list to replace them. Unlike groupBy, null does not clear.',
     )
     firing: Optional[bool] = Field(
         None,
-        description='Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now.',
+        description="Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now. For a Department Admin, a rule split by person or by department whose history they can read (not locked) is true only while one of their own people or departments is firing, here and in the rule nested in alert history. A locked rule's state is not shown to a Department Admin: it always reads false for them.",
         examples=[False],
     )
     firingState: Optional[FiringState] = Field(
         None,
-        description='Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current.',
+        description="Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current. A locked rule's state is not shown to a Department Admin: it always reads UNKNOWN for them.",
         examples=['FIRING'],
     )
     groupBy: Optional[GroupBy] = Field(
         None,
-        description='The dimension by which to group monitoring. When specified, the alert rule is evaluated separately for each unique value of this dimension (e.g., per ORGANIZATION, per MODEL, per PRODUCT)',
+        description='The dimension to split the alert rule by. When set, the rule is evaluated separately for each value of the dimension (for example per ORGANIZATION, per MODEL, per PRODUCT). JOB_TYPE is not accepted. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert. On create, omit it or send null to watch one total. On update, omit it to keep the saved grouping, or send null to remove the grouping and watch one total.',
         examples=['MODEL'],
     )
     id: Optional[str] = Field(
@@ -9407,9 +10480,14 @@ class AIAnomalyResourceRead(BaseModel):
         description='The label of the alert rule, automatically set to its name',
         examples=['High Cost Anomaly - GPT-4'],
     )
+    locked: Optional[bool] = Field(
+        None,
+        description="Present only for a Department Admin. True when the alert rule applies to their departments but its figures are not theirs to see: a rule that is not limited to their own departments and is split by, or filtered across the whole team on, a credential, API key, organization, agent or workspace, or a per-department figure that may be another department's. Its alert history is then withheld from them, and whether it is firing is not shown: `firing` reads false, `firingState` reads UNKNOWN and `updated` reads null.",
+        examples=[False],
+    )
     metricType: MetricType = Field(
         ...,
-        description='The AI metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures',
+        description="The metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures. TOOL_COST and TOOL_CALL_COUNT track the priced calls of tools (POST /v2/tool/events) instead of AI calls: only THRESHOLD and CUMULATIVE_USAGE alerts on SDK data take them, they filter and group only by TOOL, AGENT and PRODUCT, and the shortest period is FIFTEEN_MINUTES. A tool alert counts the calls isotope's Tool Costs pages count, leaving out those of a coding assistant's agent unless the team bills that provider at api rates; a tool guardrail's live counter counts every priced call. A PRODUCT filter or grouping matches the product's name here, not its id. Saving a new alert on a tool metric answers 422 for an organization where alerts on tool usage are not switched on",
         examples=['TOTAL_COST'],
     )
     minSampleCount: Optional[int] = Field(
@@ -9429,6 +10507,11 @@ class AIAnomalyResourceRead(BaseModel):
         None,
         description="Email addresses to notify when an alert fires. Multiple addresses can be specified. Each address receives an email notification when the alert rule's condition is met",
         examples=[['admin@example.com', 'ops@example.com']],
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Also email the person this alert measures, at the address the alert is split by. Accepted only on an alert split by person: grouped by SUBSCRIBER, or a TOTAL_COST CUMULATIVE_USAGE budget whose only filter is SUBSCRIBER IS one email. The person gets the fired and the resolved notice and no account is created for them. On create, omit it or send null to leave it off. On update, omit it or send null to keep the saved value, and send false to turn it off; a saved true is cleared when the alert stops being split by person.',
+        examples=[True],
     )
     operatorType: OperatorType = Field(
         ...,
@@ -9458,7 +10541,7 @@ class AIAnomalyResourceRead(BaseModel):
     )
     threshold: float = Field(
         ...,
-        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against',
+        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against. On a CUMULATIVE_USAGE budget the threshold must be greater than 0 when metricType is TOTAL_COST, TOOL_COST, COST_PER_TRANSACTION, COST_PER_IMAGE or COST_PER_SECOND, and 0 or more for every other metric. A request outside that answers 400, except an edit to a CUMULATIVE_USAGE budget that keeps its stored metricType and threshold',
         examples=[100.5],
     )
     triggerAfterPersistsDuration: Optional[TriggerAfterPersistsDuration] = Field(
@@ -9468,13 +10551,22 @@ class AIAnomalyResourceRead(BaseModel):
     )
     updated: Optional[str] = Field(
         None,
-        description='The updated timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
+        description='When the alert rule was last saved (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z). Null when it has not been saved since it was created, and always null for a Department Admin on a locked rule.',
         examples=['2024-09-01T00:00:00Z'],
+    )
+    warnings: Optional[list[ResourceWarningRead]] = Field(
+        None,
+        description="Present only when this alert rule needs a warning. NO_SPEND_SEEN_FOR_PERSON means a total-cost budget for one person has no spend recorded under its person value and the value matches no person in the team's directory, so it may never be checked; it clears once spend appears under the value or the person is added to the directory. Filled on list, get, create and update; absent when there is nothing to warn about. On list and get it is also absent when the person's spend could not be read just now. On create and update, PERSON_SPEND_NOT_CHECKED means the person's spend could not be read, so the budget was saved without the check. Always absent while the per-person check is not switched on for the team.",
     )
     webhookConfigurations: Optional[list[str]] = Field(
         None,
-        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details',
+        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details. On create, omit it or send null to save no webhooks. On update, omit it or send null to keep the saved webhooks, send an empty list to remove every webhook, or send a list to replace them.',
         examples=[['webhook-config-id-1']],
+    )
+    writable: Optional[bool] = Field(
+        None,
+        description='Present only for a Department Admin. True when they may edit, delete or reset this alert rule, which they may only for an alert they created that watches the total cost of one department they administer, as a whole or split per person. An organization admin may edit, delete or reset every alert rule of the team. When false, the rule reads without its notificationAddresses, slackConfigurations and webhookConfigurations, which are empty, and its subscriber filters name only people in their departments.',
+        examples=[False],
     )
 
 
@@ -9493,6 +10585,11 @@ class AIAnomalyResourceWrite(BaseModel):
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Threshold lowered after the October invoice'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
     )
     created: Optional[str] = Field(
         None,
@@ -9521,16 +10618,16 @@ class AIAnomalyResourceWrite(BaseModel):
     )
     filters: Optional[list[AIAnomalyFilterWrite]] = Field(
         None,
-        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated',
+        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated. On create, omit it to save no filters. On update, omit it or send null to keep the saved filters, send an empty list to remove every filter, or send a list to replace them. Unlike groupBy, null does not clear.',
     )
     firing: Optional[bool] = Field(
         None,
-        description='Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now.',
+        description="Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now. For a Department Admin, a rule split by person or by department whose history they can read (not locked) is true only while one of their own people or departments is firing, here and in the rule nested in alert history. A locked rule's state is not shown to a Department Admin: it always reads false for them.",
         examples=[False],
     )
     groupBy: Optional[GroupBy] = Field(
         None,
-        description='The dimension by which to group monitoring. When specified, the alert rule is evaluated separately for each unique value of this dimension (e.g., per ORGANIZATION, per MODEL, per PRODUCT)',
+        description='The dimension to split the alert rule by. When set, the rule is evaluated separately for each value of the dimension (for example per ORGANIZATION, per MODEL, per PRODUCT). JOB_TYPE is not accepted. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert. On create, omit it or send null to watch one total. On update, omit it to keep the saved grouping, or send null to remove the grouping and watch one total.',
         examples=['MODEL'],
     )
     id: Optional[str] = Field(
@@ -9549,7 +10646,7 @@ class AIAnomalyResourceWrite(BaseModel):
     )
     metricType: MetricType = Field(
         ...,
-        description='The AI metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures',
+        description="The metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures. TOOL_COST and TOOL_CALL_COUNT track the priced calls of tools (POST /v2/tool/events) instead of AI calls: only THRESHOLD and CUMULATIVE_USAGE alerts on SDK data take them, they filter and group only by TOOL, AGENT and PRODUCT, and the shortest period is FIFTEEN_MINUTES. A tool alert counts the calls isotope's Tool Costs pages count, leaving out those of a coding assistant's agent unless the team bills that provider at api rates; a tool guardrail's live counter counts every priced call. A PRODUCT filter or grouping matches the product's name here, not its id. Saving a new alert on a tool metric answers 422 for an organization where alerts on tool usage are not switched on",
         examples=['TOTAL_COST'],
     )
     minSampleCount: Optional[int] = Field(
@@ -9569,6 +10666,11 @@ class AIAnomalyResourceWrite(BaseModel):
         None,
         description="Email addresses to notify when an alert fires. Multiple addresses can be specified. Each address receives an email notification when the alert rule's condition is met",
         examples=[['admin@example.com', 'ops@example.com']],
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Also email the person this alert measures, at the address the alert is split by. Accepted only on an alert split by person: grouped by SUBSCRIBER, or a TOTAL_COST CUMULATIVE_USAGE budget whose only filter is SUBSCRIBER IS one email. The person gets the fired and the resolved notice and no account is created for them. On create, omit it or send null to leave it off. On update, omit it or send null to keep the saved value, and send false to turn it off; a saved true is cleared when the alert stops being split by person.',
+        examples=[True],
     )
     operatorType: OperatorType = Field(
         ...,
@@ -9598,7 +10700,7 @@ class AIAnomalyResourceWrite(BaseModel):
     )
     threshold: float = Field(
         ...,
-        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against',
+        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against. On a CUMULATIVE_USAGE budget the threshold must be greater than 0 when metricType is TOTAL_COST, TOOL_COST, COST_PER_TRANSACTION, COST_PER_IMAGE or COST_PER_SECOND, and 0 or more for every other metric. A request outside that answers 400, except an edit to a CUMULATIVE_USAGE budget that keeps its stored metricType and threshold',
         examples=[100.5],
     )
     triggerAfterPersistsDuration: Optional[TriggerAfterPersistsDuration] = Field(
@@ -9608,12 +10710,12 @@ class AIAnomalyResourceWrite(BaseModel):
     )
     updated: Optional[str] = Field(
         None,
-        description='The updated timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
+        description='When the alert rule was last saved (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z). Null when it has not been saved since it was created, and always null for a Department Admin on a locked rule.',
         examples=['2024-09-01T00:00:00Z'],
     )
     webhookConfigurations: Optional[list[str]] = Field(
         None,
-        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details',
+        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details. On create, omit it or send null to save no webhooks. On update, omit it or send null to keep the saved webhooks, send an empty list to remove every webhook, or send a list to replace them.',
         examples=[['webhook-config-id-1']],
     )
 
@@ -10381,6 +11483,41 @@ class ApiErrorRead(BaseModel):
     )
 
 
+class BudgetPeriodTotalsResource(BaseModel):
+    """
+    Totals for one budget period over every budget the request can read, on every page, not only this page. A dollar covered by two budgets counts in both. budgetCount equals ungroupedDollar.budgetCount plus groupedDollar.budgetCount plus every value of otherMetricCounts and notInTotals.
+    """
+
+    budgetCount: int = Field(
+        ...,
+        description='Every budget of this period the request can read, including budgets the items leave out.',
+        examples=[7],
+    )
+    groupedDollar: GroupedDollarTotalsResource = Field(
+        ...,
+        description='Dollar budgets split per group (per person, per customer organization, per department). Never added to ungroupedDollar.',
+    )
+    notInTotals: dict[str, int] = Field(
+        ...,
+        description="Reason code to number of dollar budgets left out of both lines. Empty when none. INVALID_LIMIT: the limit is zero or negative. SPEND_UNAVAILABLE: spend could not be loaded just now. DEPARTMENT_DELETED: the budget's department was deleted. NO_BILLING_DATA: a billed budget whose provider has no billing data yet. BILLING_DATA_STALE: a billed budget whose provider's billing data has stopped updating. NOT_CALCULATED: the budget cannot be calculated, for example a department budget while departments are switched off; the items leave it out.",
+        examples=[{'DEPARTMENT_DELETED': 1, 'INVALID_LIMIT': 1}],
+    )
+    otherMetricCounts: dict[str, int] = Field(
+        ...,
+        description='Metric name to number of budgets, for budgets whose metric is not a dollar metric (TOTAL_COST or TOOL_COST). Empty when none.',
+        examples=[{'COST_PER_TRANSACTION': 1}],
+    )
+    period: Period = Field(
+        ...,
+        description='The budget period these totals cover. A budget on any other period has its own entry.',
+        examples=['MONTHLY'],
+    )
+    ungroupedDollar: UngroupedDollarTotalsResource = Field(
+        ...,
+        description='Dollar budgets with one limit for the whole budget: spent of budgeted.',
+    )
+
+
 class BudgetProgressItemError3(BaseModel):
     """
     Failed budget progress item with error details
@@ -10434,7 +11571,7 @@ class BudgetProgressItemSuccess3(BaseModel):
     )
     spendNotInAnyDepartment: Optional[float] = Field(
         None,
-        description='Spend in this window from calls with no email or from people in no department at the time of the call. Only present for Department budgets. Not covered by this budget, never a group, never alerted.',
+        description="Spend in this window from calls with no email or from people in no department. A call counts in the department held at the time of the call, except on a UTC day a person joined, moved or left. There one department wins the day: the one held at its start if it still exists, else the first department they held that day that still exists, or else the first they held. The winner holds the day from its start until that stay ends, so calls before a join count in it. Today and the window's first partial day are read call by call, so a call after the winner's stay ends counts in the department held at the time; a whole earlier day counts entirely in the winner. Spend made in a department that was later deleted stays with that department as its own group, never here. Only present for Department budgets. Not covered by this budget, never a group, never alerted.",
         examples=[1250.0],
     )
     threshold: Optional[float] = Field(
@@ -10460,6 +11597,11 @@ class BudgetProgressResource(BaseModel):
     )
     currentValue: Optional[float] = Field(
         None, description='Current cumulative value in the window', examples=[750.5]
+    )
+    grossUsage: Optional[float] = Field(
+        None,
+        description='GitHub gross usage, before included credits. Present only on the single budget detail call, and only for a Billed budget that watches all of GitHub Copilot, ungrouped and with no other filter. Absent otherwise.',
+        examples=[15.0],
     )
     metricType: Optional[MetricType3] = Field(
         None, description='Metric type being tracked', examples=['TOTAL_COST']
@@ -10504,7 +11646,7 @@ class ChangeEntryResource(BaseModel):
     )
     fieldChanges: Optional[list[FieldChange]] = Field(
         None,
-        description='What changed, in screen order; empty for a starting state and for a save that changed no setting',
+        description='What changed, in screen order; empty for a starting state, a delete, and a save that changed no setting',
     )
     reason: Optional[str] = Field(
         None,
@@ -10522,7 +11664,7 @@ class ChangeEntryResource(BaseModel):
     subject: Optional[ChangeSubject] = Field(None, description='The item changed')
     summary: Optional[str] = Field(
         None,
-        description='Set only when fieldChanges is empty: `Starting state when change history began`, `First recorded state; earlier values were not recorded`, or `Saved, no setting changed`',
+        description='Set only when fieldChanges is empty: `Starting state when change history began`, `First recorded state; earlier values were not recorded`, or `Saved, no setting changed`; null on a delete',
     )
 
 
@@ -10571,16 +11713,30 @@ class CompiledEnforcementRule(BaseModel):
         description="Whether this department rule covers the caller named by the subscriber parameter or by a sessionId whose session is VERIFIED. True when at least one of the caller's addresses belongs to a department the rule covers and is not left out by the rule's subscriber filters. False when none is covered and no verdict for the caller names the rule. Absent when a verdict for the caller names a rule its directory now places the caller outside, when callerScope.membership is not RESOLVED, on a department rule whose stored department path cannot be read, and on every rule that is not a department rule. It never decides a block: the caller's own entry in departmentBudgetBlocks does.",
         examples=[True],
     )
-    breached: Optional[bool] = None
+    breached: Optional[bool] = Field(
+        None,
+        description="True when the limit is crossed. In a Member's own view it is judged against that person's own amount. In an answer for one named caller with an own amount, outside a conflicted session, it is judged the same way on that person's own spend, and is true for a person at 0 whom the rule blocks.",
+        examples=[False],
+    )
     callerGroupValues: Optional[list[str]] = Field(
         None,
         description="For a rule split by department (groupBy DEPARTMENT with no department filter) that applies to the caller: the IDs of the caller's departments, each the same identifier as a groupBreakdown row's groupValue, sorted. Absent otherwise, including on a department-filtered rule, which is one pooled cap.",
         examples=[['mN3xpQz']],
     )
     compiledAt: Optional[AwareDatetime] = None
+    costControlId: Optional[str] = Field(
+        None,
+        description='The short string ID of the cost control this rule was compiled from: the same value as the `id` of that cost control in GET /v2/api/ai/cost-controls, and the value the ruleId filter on this operation takes. Use it to match a rule to its cost control exactly. Absent on a row whose `source` is ANOMALY, since that row comes from an alert, not a cost control.',
+        examples=['mN3xpQz'],
+    )
+    coversTool: Optional[bool] = Field(
+        None,
+        description="Whether this rule counts the calls of the coding tool the request named. A call is counted under the tool's own name, or, from a seat, under the seat's name. True when the rule's AGENT and PROVIDER filters would count the call under either name, false when they would count it under neither. A JOB_TYPE filter with a value makes it false, because a job-type cap never counts a coding-assistant call. It errs toward true, with one exception: a seat named exactly after another coding tool's label is not counted as covered by a rule whose AGENT filter names that label. Other filters, such as MODEL or SUBSCRIBER, are not judged here. Present only when the request named a recognized tool.",
+        examples=[True],
+    )
     currentValue: Optional[float] = Field(
         None,
-        description="Spend or usage this rule has accumulated in the current window. For a per-person cap scoped to one department (groupBy=SUBSCRIBER plus a DEPARTMENT filter) it is the highest single person's balance in the scope, not the scope's total, because that rule's threshold is per person. `groupBreakdown` carries the per-person figures.",
+        description="Spend or usage this rule has accumulated in the current window. A tool metric (TOOL_CALL_COUNT, TOOL_COST) counts from the rule's creation or its last edit that changed what it counts, so it can be less than the window's whole usage. For a per-person cap scoped to one department (groupBy=SUBSCRIBER plus a DEPARTMENT filter) it is the highest single person's balance in the scope, not the scope's total, because that rule's threshold is per person. `groupBreakdown` carries the per-person figures. In an answer for one named caller with an own amount, outside a conflicted session, it is 0 when none of the named logins counts, and otherwise depends on the budget. On a budget that gives each person their own number it is the spend of the logins the caller named that the budget counts, added together, not the person's total across every login: a person with two logins who names only one of them reads that one login's spend, so this figure, `percentUsed` and `warnPercentUsed` can sit under 100 percent while `breached` is true, because that budget blocks on the total of all their logins. On a per-person budget scoped to a department it is the largest single login's spend among the logins the caller named that the budget counts, because that budget judges each login on its own: two logins at 30 each read 30, not 60. When `spendUnread` is true it is the last figure read, or 0 when no figure is held: nothing was read this window, or the rule's metric, grouping or filters changed after its last figure.",
         examples=[0.05],
     )
     denyMessage: Optional[str] = Field(
@@ -10598,6 +11754,16 @@ class CompiledEnforcementRule(BaseModel):
     groupBy: Optional[GroupBy3] = None
     metricType: Optional[MetricType5] = None
     name: Optional[str] = None
+    notifyOnly: Optional[bool] = Field(
+        None,
+        description='True when this budget only notifies: its action is WARN_ONLY, it has no end date, and it was created after the notify-only opt-in. Such a budget is served only to a request that sends include=notify-only or names it with ruleId, because released clients stop on any crossed rule. Absent when false.',
+        examples=[True],
+    )
+    ownNumbersOnly: Optional[bool] = Field(
+        None,
+        description='Present only when true: the budget gives each person their own number and has no shared amount. `threshold` is then 0 and is not a limit, `warnThreshold` and `percentUsed` are absent and `breached` is false.',
+        examples=[True],
+    )
     percentUsed: Optional[float] = None
     periodType: Optional[PeriodType] = None
     readingAt: Optional[AwareDatetime] = Field(
@@ -10605,9 +11771,14 @@ class CompiledEnforcementRule(BaseModel):
         description='When the alert evaluator last read the per-person figures in groupBreakdown. Present only on rows whose source is ANOMALY, and absent there too when no reading exists yet for the current window.',
         examples=['2026-10-08T21:14:30Z'],
     )
+    ruleHashedId: Optional[str] = Field(
+        None,
+        description="The cost control's short string ID, as GET /v2/api/ai/cost-controls/{id} takes; the same value as `costControlId`, carried in the compiled payload so metering can read it. Null on ANOMALY rows (include=advisory) and on a payload compiled before this field existed.",
+        examples=['mN3xpQz'],
+    )
     ruleId: Optional[int] = Field(
         None,
-        description='The cost control this rule was compiled from, as a numeric ID. Calls that take a rule, such as the ruleId filter on this operation and GET /v2/api/ai/cost-controls/{id}, take the short string ID of the same cost control (such as mN3xpQz) instead, and do not accept this numeric value. Or, when `source` is ANOMALY, the alert this row was compiled from.',
+        description='The cost control this rule was compiled from, as a numeric ID. Calls that take a rule, such as the ruleId filter on this operation and GET /v2/api/ai/cost-controls/{id}, take the short string ID of the same cost control (such as mN3xpQz) instead, and do not accept this numeric value. Or, when `source` is ANOMALY, the alert this row was compiled from. On a cost control row, `costControlId` is the short string ID of the cost control this number names. On an ANOMALY row, `costControlId` is absent.',
         examples=[4211],
     )
     shadowMode: Optional[bool] = None
@@ -10616,15 +11787,29 @@ class CompiledEnforcementRule(BaseModel):
         description='ANOMALY when this row is a notify-only budget (an alert) served because the request sent include=advisory. Absent on every cost-control row.',
         examples=['ANOMALY'],
     )
+    spendReadAt: Optional[AwareDatetime] = Field(
+        None,
+        description='When `currentValue` was last read, present only while it cannot be read. With nothing read yet this window on a pooled rule it is the window start, and `currentValue` is 0. Absent on a rule read this cycle, and on a rule marked `spendUnread` with no figure held.',
+        examples=['2026-11-27T10:00:00Z'],
+    )
+    spendUnread: Optional[bool] = Field(
+        None,
+        description="True when this rule's spend could not be read for at least two minutes: a pooled rule whose spend counter is unreadable, or a rule whose total could not be rebuilt at all. `currentValue` and `breached` are then the last figure read, judged against the current limit, and may be out of date; a later read can be lower. With no figure held (nothing read this window, or the metric, grouping or filters changed since), `currentValue` is 0, `percentUsed` is null and the rule is not breached. Absent when false.",
+        examples=[True],
+    )
     teamId: Optional[int] = Field(
         None,
         description="The team this rule belongs to, as a numeric ID. The teamId path parameter of this operation takes the team's short string ID (such as jR2kmLs) instead, and does not accept this numeric value.",
         examples=[1052],
     )
-    threshold: Optional[float] = None
+    threshold: Optional[float] = Field(
+        None,
+        description="The limit the rule enforces. For a per-person budget in a department, in an answer for one named caller or a person with an own amount, it is that person's own limit; a person at 0 keeps the rule's shared figure here and `breached` is true when the rule blocks them, so a threshold of 0 is never sent for them.",
+        examples=[1500.0],
+    )
     warnBreached: Optional[bool] = Field(
         None,
-        description='True when currentValue has crossed the warning threshold. A warning event, separate from a block event, is recorded when this is true and `breached` is false.',
+        description="True when currentValue has crossed the warning threshold. A warning event, separate from a block event, is recorded when this is true and `breached` is false. In an answer for one named caller with an own amount, outside a conflicted session, it is judged on that person's own spend and warning line.",
         examples=[True],
     )
     warnPercentUsed: Optional[float] = Field(
@@ -10634,7 +11819,7 @@ class CompiledEnforcementRule(BaseModel):
     )
     warnThreshold: Optional[float] = Field(
         None,
-        description='Soft warning threshold. Set only when the cost control has both a warning threshold (`warnThreshold`) and a hard limit (`hardLimit`). Null when only one is set, since `threshold` then carries it.',
+        description="Soft warning threshold. For a per-person budget in a department, in an answer for one named caller, it is that person's own warning line when they have one. Set only when the cost control has both a warning threshold (`warnThreshold`) and a hard limit (`hardLimit`). Null when only one is set, since `threshold` then carries it.",
         examples=[0.5],
     )
     windowEnd: Optional[AwareDatetime] = None
@@ -10646,27 +11831,58 @@ class CompiledEnforcementRule(BaseModel):
     windowStart: Optional[AwareDatetime] = None
 
 
+class CostControlDeleteResponse(BaseModel):
+    """
+    Answer to a budget delete: the fields every v2 delete returns, plus any non-blocking warnings
+    """
+
+    field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    created: Optional[str] = None
+    id: Optional[str] = None
+    message: Optional[str] = Field(
+        None,
+        description='Confirmation of the delete',
+        examples=['Budget with the ID, jR2kmLs, has been successfully deleted'],
+    )
+    resourceType: Optional[str] = None
+    updated: Optional[str] = None
+    warnings: Optional[list[ResourceWarning]] = Field(
+        None,
+        description="Non-blocking warnings raised while deleting the budget. Present only when something needs the caller's attention: DEPARTMENT_BUDGET_DOES_NOT_FIT when the delete leaves a department handing out more over its total than before (only while `budget-fit-check-enabled` is on for the tenant). The budget was still deleted.",
+    )
+
+
 class CostControlResource(BaseModel):
     """
-    Cost control configuration for cost enforcement. A rule in shadow mode records events, sends Slack and email notifications as previews, and blocks nothing. When the threshold is crossed within the rolling window, a non-shadow rule's action is carried out by the Revenium SDK in the customer's application, or the Developer Cost Toolkit in Claude Code, where either enforces the rules.
+    Budget configuration for cost enforcement. A budget in shadow mode records events, sends Slack and email notifications as previews, and blocks nothing. When the threshold is crossed within the rolling window, a non-shadow budget's action is carried out by the Revenium SDK in the customer's application, or the Developer Cost Toolkit in Claude Code, where either enforces the budgets.
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     action: Optional[Action] = Field(
         ...,
-        description='Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
+        description='Enforcement action taken when `hardLimit` is crossed (and budget is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
         examples=['BLOCK'],
     )
     aiAnomaly: Optional[LinkedAlertResource] = None
     aiAnomalyId: Optional[str] = Field(
         None,
-        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. Resending the budget's current link is always accepted. Omit a field to keep its current value. Send null to clear it.",
+        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. A login that reads the whole team may always resend the budget's current link. A Department Admin may link no alert: any id they send is refused as a missing one, and they may still clear the link with null. Omit a field to keep its current value. Send null to clear it.",
         examples=['xK9mPq2'],
     )
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Raised for the Q4 launch'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
+    )
+    copyDepartmentAdmins: Optional[bool] = Field(
+        None,
+        description="Send the person's department admins one daily summary of the warnings sent to people under this budget, so it has nothing in it while notifyMeasuredPerson is off. The choice is saved now; no message is sent yet. Accepted and kept under the same rules as notifyMeasuredPerson, except that sending true does not need a warning line.",
+        examples=[True],
     )
     created: Optional[str] = Field(
         None,
@@ -10675,63 +11891,73 @@ class CostControlResource(BaseModel):
     )
     createdAs: Optional[CreatedAs] = Field(
         None,
-        description='The role the creator acted under. Null with createdBy. A rule created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
+        description='The role the creator acted under. Null with createdBy. A budget created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
         examples=['ADMINISTRATOR'],
     )
     createdBy: Optional[str] = Field(
         None,
-        description='Who created this rule: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for rules created before this was recorded. A Member sees the author\'s role, `administrator` or `department admin`, instead of a name; a Department Admin sees the name only on a rule over a department they administer.',
+        description='Who created this budget: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for budgets created before this was recorded. A Member or Department Admin sees the same author an administrator sees.',
         examples=['user@example.com'],
     )
     denyMessage: Optional[constr(max_length=2000)] = Field(
         None,
-        description="Optional message you write, shown to the AI agent when this rule blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional message you write, shown to the AI agent when this budget blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
         examples=[
             'Blocked by {ruleName}: {spent} of {limit} used this {window}. Ask the user before retrying.'
         ],
     )
     description: Optional[str] = Field(
         None,
-        description="Optional human-readable description of the rule's purpose. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional human-readable description of the budget's purpose. Omit a field to keep its current value. Send null to clear it.",
         examples=['Caps monthly OpenAI spend for the Growth team'],
     )
     enabled: Optional[bool] = Field(
         None,
-        description='Whether the rule is active. Disabled rules are kept for history but are not evaluated.',
+        description='Whether the budget is active. Disabled budgets are kept for history but are not evaluated.',
         examples=[True],
     )
     filters: Optional[list[CostControlFilterResource]] = Field(
         None,
-        description='Optional filter predicates narrowing which AI metric events the rule applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
+        description='Optional filter predicates narrowing which AI metric events the budget applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
     )
     groupBy: Optional[GroupBy4] = Field(
         None,
-        description='Optional dimension to partition the rule evaluation (per-model, per-provider, etc.). Omit a field to keep its current value. Send null to clear it.',
-        examples=['MODEL'],
+        description='Optional dimension to enforce the limit separately for each value. Supported: SUBSCRIBER (per person; on any metric other than TOTAL_COST it needs a DEPARTMENT filter) and DEPARTMENT. Leave it unset for one limit shared by everything the budget matches, and use a filter to limit one value. Any other dimension is refused with a 400 that names it, and a budget on a tool metric takes no groupBy. Omit a field to keep its current value. Send null to clear it.',
+        examples=['SUBSCRIBER'],
     )
     hardLimit: Optional[float] = Field(
         None,
-        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the rule is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
+        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` or `TOOL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the budget is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
         examples=[10.0],
+    )
+    hardLimitAfter: Optional[float] = Field(
+        None,
+        description='The `hardLimit` a period-only raise returns to at `hardLimitUntil`; null when the limit is permanent.',
+        examples=[100.0],
+    )
+    hardLimitUntil: Optional[AwareDatetime] = Field(
+        None,
+        description='The instant (ISO 8601, UTC) a period-only raise ends; null when the limit is permanent.',
+        examples=['2027-01-01T00:00:00Z'],
     )
     id: Optional[str] = Field(
         None,
-        description='The Revenium-generated identifier of the cost control',
+        description='The Revenium-generated identifier of the budget',
         examples=['jR2kmLs'],
     )
     label: Optional[str] = Field(
         None,
-        description="The rule's label (automatically set to the rule name)",
+        description="The budget's label (automatically set to the budget name)",
         examples=['Monthly OpenAI Cap'],
     )
     locked: Optional[bool] = Field(
         None,
-        description="Present only for a Member or Department Admin. True when the rule binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the rule's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a rule split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a rule a Department Admin may update, which they get whole. It gives `createdBy` and `modifiedBy` as the author's role wherever it may not name them.",
+        description="Present only for a Member or Department Admin. True when the budget binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the budget's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a budget split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a budget a Department Admin may update, which they get whole except for `aiAnomaly`, which is never in their answer. `createdBy` and `modifiedBy` read as an administrator sees them.",
         examples=[True],
     )
     metricType: Optional[MetricType6] = Field(
         ...,
-        description='The AI metric the rule evaluates against',
+        description="The metric the budget evaluates against. The tool metrics count tool events (POST /v2/tool/events) and no AI call: TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars. Every other metric counts AI calls and no tool event. A tool metric counts from the budget's creation, or from its last edit that changed what it counts (its filters or window, also while the budget is paused; switching a paused budget back on keeps its count), not from the start of the window. A budget cannot switch to or from a tool metric. The tool metrics are accepted only for organizations where guardrails on tool calls are switched on, and otherwise saving answers 422.",
         examples=['TOTAL_COST'],
     )
     modifiedAs: Optional[ModifiedAs] = Field(
@@ -10741,20 +11967,45 @@ class CostControlResource(BaseModel):
     )
     modifiedBy: Optional[str] = Field(
         None,
-        description='Who last created, changed or deleted this rule, in the same form as createdBy.',
+        description='Who last created, changed or deleted this budget, in the same form as createdBy.',
         examples=['user@example.com via API key 5jW1GD (ci-bot)'],
     )
     name: Optional[str] = Field(
-        ..., description='Display name for this rule', examples=['Monthly OpenAI Cap']
+        ..., description='Display name for this budget', examples=['Monthly OpenAI Cap']
     )
     notificationChannelIds: Optional[list[str]] = Field(
         None,
-        description='Optional notification channels that receive alerts when the rule fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
+        description='Optional notification channels that receive alerts when the budget fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
     )
     notificationEmails: Optional[list[EmailStr]] = Field(
         None,
-        description="Optional email addresses that receive the rule's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode rules email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
+        description="Optional email addresses that receive the budget's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode budgets email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
         max_length=10,
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Tell the person this budget measures, by warning them before the limit stops them. The choice is saved now; no message is sent yet. Sending true is accepted only on a blocking budget (or one paused with a warn-only end date) split by person: grouped by SUBSCRIBER, or limiting one named person with a single SUBSCRIBER IS filter, with a warning line below its hard limit; otherwise the request is refused with a 422. On create, omit it to leave it off. On update, omit it to keep the saved value, and send false to turn it off. A saved value is kept through later edits. Nothing is sent while the budget is not a blocking budget split by person with a warning line below its hard limit, or while it is in shadow mode, switched off or paused.',
+        examples=[True],
+    )
+    ownNumbersOnly: Optional[bool] = Field(
+        None,
+        description="Present only when true: the budget gives each person their own number and has no shared amount; a `hardLimit` or `warnThreshold` stored on it is not enforced; each person's own number applies instead. Read-only: a request that sends it is ignored.",
+        examples=[True],
+    )
+    periodEndAction: Optional[PeriodEndAction] = Field(
+        None,
+        description='What happens at `hardLimitUntil` to a period-only raise; null when the limit is permanent.',
+        examples=['RESTORE_LIMIT'],
+    )
+    periodEndsAt: Optional[AwareDatetime] = Field(
+        None,
+        description="When the rule's current `windowType` period ends (ISO 8601, UTC), which is when a period-only raise made now would return.",
+        examples=['2027-01-01T00:00:00Z'],
+    )
+    periodOnly: Optional[PeriodOnly] = Field(
+        None,
+        description='Update only; refused on create (400). Department Admins may send it on the budgets they may write. One rule: what is scheduled happens unless `PERMANENT` is sent. Omitted or null, it gives no instruction and changes nothing about a pending return; the pending action is read from `periodEndAction`. `RESTORE_LIMIT` makes the `hardLimit` sent in the same update last until the current `windowType` period ends (UTC, see `periodEndsAt`), then puts back the limit the budget had before. A first `RESTORE_LIMIT` needs a `hardLimit` above the current one in the same update (400), a budget that already has a limit (422), and no `windowType` or `metricType` change (400). While a return is pending: a different `hardLimit`, with `RESTORE_LIMIT` or with no instruction, changes the amount and keeps `hardLimitAfter` and `hardLimitUntil`, and must stay above `hardLimitAfter` (400; it may be below the current one); the current `hardLimit` alone changes nothing; `hardLimit: null` and a `windowType` or `metricType` change need `PERMANENT` (400). `PERMANENT` cancels a pending return, keeping the current or the sent `hardLimit` for good, and unlocks those changes in the same update; with nothing pending it changes nothing. Between `hardLimitUntil` and the automatic return (about a minute) a change of `hardLimit`, `windowType`, `metricType`, `groupBy` or any filter, or any `periodOnly`, is refused with 409; other fields apply. A daily budget raised at 23:59 UTC returns at midnight. The return is recorded in the change history as a system change. Switching the budget off keeps the return; deleting it drops it. `RETURN_TO_SHARED_LIMIT` is for a personal limit (one Subscriber IS filter) carved from a team rule that leaves its person out by name with the same metric, period and other filters (422 otherwise); it needs no `hardLimit`, may not come with a `groupBy` or filter change (400, and while it is pending such a change needs `PERMANENT`), and a Department Admin who may not change every matching team rule gets 403. A `hardLimit` change with no instruction keeps a pending `RETURN_TO_SHARED_LIMIT` exactly as stored, its approved rules included, and needs no such approval. When the period ends, the person is put back under the matching rules approved with the request and the personal limit is deleted; it is kept, and only the return dropped, when none of those rules is left or another rule still leaves the person out.',
+        examples=['RESTORE_LIMIT'],
     )
     resourceType: Optional[str] = Field(
         None,
@@ -10763,13 +12014,13 @@ class CostControlResource(BaseModel):
     )
     shadowMode: Optional[bool] = Field(
         None,
-        description='When true, the rule records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
+        description='When true, the budget records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
         examples=[True],
     )
     team: Optional[ResourceMetadata] = None
     teamId: Optional[str] = Field(
         ...,
-        description='The Revenium-generated identifier of the team that owns this rule',
+        description='The Revenium-generated identifier of the team that owns this budget',
         examples=['a91XJp'],
     )
     updated: Optional[str] = Field(
@@ -10777,10 +12028,19 @@ class CostControlResource(BaseModel):
         description='The updated timestamp (ISO 8601 extended date-time format)',
         examples=['2026-04-21T00:00:00Z'],
     )
+    warnOnlyUntil: Optional[AwareDatetime] = Field(
+        None,
+        description="The instant (ISO 8601, UTC) a `WARN_ONLY` rule switches back to `BLOCK` by itself; null when it has no end date. Blocking resumes within about two and a half minutes after it. A date shown from it is that instant in UTC. Accepted on update only, when the rule's action after the update is `WARN_ONLY`, the instant is in the future and the rule is a shape that may block. Changing the action to anything else clears it, and the switch back is recorded in the change history as a system change. On create, only null or an omitted field is accepted. Omit a field to keep its current value. Send null to clear it.",
+        examples=['2026-12-01T00:00:00Z'],
+    )
     warnThreshold: Optional[float] = Field(
         None,
-        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST`, whole counts for token/error metrics. Omit a field to keep its current value. Send null to clear it.',
+        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST` and `TOOL_COST`, whole counts for the other metrics. Omit a field to keep its current value. Send null to clear it.',
         examples=[8.0],
+    )
+    warnings: Optional[list[ResourceWarning]] = Field(
+        None,
+        description="Present only on the answer to create and update, and only when this budget needs a warning. NO_SPEND_SEEN_FOR_PERSON means a total-cost budget for one person has no spend recorded under its person value and the value matches no person in the team's directory, so it may never be checked; it clears once spend appears under the value or the person is added to the directory. PERSON_SPEND_NOT_CHECKED means the person's spend could not be read just now, so the budget was saved without the check. Absent when there is nothing to warn about, and on get and list. Always absent while the per-person check is not switched on for the team.",
     )
     windowType: Optional[WindowType] = Field(
         ...,
@@ -10791,25 +12051,35 @@ class CostControlResource(BaseModel):
 
 class CostControlResourceRead(BaseModel):
     """
-    Cost control configuration for cost enforcement. A rule in shadow mode records events, sends Slack and email notifications as previews, and blocks nothing. When the threshold is crossed within the rolling window, a non-shadow rule's action is carried out by the Revenium SDK in the customer's application, or the Developer Cost Toolkit in Claude Code, where either enforces the rules.
+    Budget configuration for cost enforcement. A budget in shadow mode records events, sends Slack and email notifications as previews, and blocks nothing. When the threshold is crossed within the rolling window, a non-shadow budget's action is carried out by the Revenium SDK in the customer's application, or the Developer Cost Toolkit in Claude Code, where either enforces the budgets.
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     action: Optional[Action] = Field(
         ...,
-        description='Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
+        description='Enforcement action taken when `hardLimit` is crossed (and budget is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
         examples=['BLOCK'],
     )
     aiAnomaly: Optional[LinkedAlertResourceRead] = None
     aiAnomalyId: Optional[str] = Field(
         None,
-        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. Resending the budget's current link is always accepted. Omit a field to keep its current value. Send null to clear it.",
+        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. A login that reads the whole team may always resend the budget's current link. A Department Admin may link no alert: any id they send is refused as a missing one, and they may still clear the link with null. Omit a field to keep its current value. Send null to clear it.",
         examples=['xK9mPq2'],
     )
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Raised for the Q4 launch'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
+    )
+    copyDepartmentAdmins: Optional[bool] = Field(
+        None,
+        description="Send the person's department admins one daily summary of the warnings sent to people under this budget, so it has nothing in it while notifyMeasuredPerson is off. The choice is saved now; no message is sent yet. Accepted and kept under the same rules as notifyMeasuredPerson, except that sending true does not need a warning line.",
+        examples=[True],
     )
     created: Optional[str] = Field(
         None,
@@ -10818,63 +12088,73 @@ class CostControlResourceRead(BaseModel):
     )
     createdAs: Optional[CreatedAs] = Field(
         None,
-        description='The role the creator acted under. Null with createdBy. A rule created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
+        description='The role the creator acted under. Null with createdBy. A budget created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
         examples=['ADMINISTRATOR'],
     )
     createdBy: Optional[str] = Field(
         None,
-        description='Who created this rule: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for rules created before this was recorded. A Member sees the author\'s role, `administrator` or `department admin`, instead of a name; a Department Admin sees the name only on a rule over a department they administer.',
+        description='Who created this budget: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for budgets created before this was recorded. A Member or Department Admin sees the same author an administrator sees.',
         examples=['user@example.com'],
     )
     denyMessage: Optional[constr(max_length=2000)] = Field(
         None,
-        description="Optional message you write, shown to the AI agent when this rule blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional message you write, shown to the AI agent when this budget blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
         examples=[
             'Blocked by {ruleName}: {spent} of {limit} used this {window}. Ask the user before retrying.'
         ],
     )
     description: Optional[str] = Field(
         None,
-        description="Optional human-readable description of the rule's purpose. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional human-readable description of the budget's purpose. Omit a field to keep its current value. Send null to clear it.",
         examples=['Caps monthly OpenAI spend for the Growth team'],
     )
     enabled: Optional[bool] = Field(
         None,
-        description='Whether the rule is active. Disabled rules are kept for history but are not evaluated.',
+        description='Whether the budget is active. Disabled budgets are kept for history but are not evaluated.',
         examples=[True],
     )
     filters: Optional[list[CostControlFilterResource]] = Field(
         None,
-        description='Optional filter predicates narrowing which AI metric events the rule applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
+        description='Optional filter predicates narrowing which AI metric events the budget applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
     )
     groupBy: Optional[GroupBy4] = Field(
         None,
-        description='Optional dimension to partition the rule evaluation (per-model, per-provider, etc.). Omit a field to keep its current value. Send null to clear it.',
-        examples=['MODEL'],
+        description='Optional dimension to enforce the limit separately for each value. Supported: SUBSCRIBER (per person; on any metric other than TOTAL_COST it needs a DEPARTMENT filter) and DEPARTMENT. Leave it unset for one limit shared by everything the budget matches, and use a filter to limit one value. Any other dimension is refused with a 400 that names it, and a budget on a tool metric takes no groupBy. Omit a field to keep its current value. Send null to clear it.',
+        examples=['SUBSCRIBER'],
     )
     hardLimit: Optional[float] = Field(
         None,
-        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the rule is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
+        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` or `TOOL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the budget is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
         examples=[10.0],
+    )
+    hardLimitAfter: Optional[float] = Field(
+        None,
+        description='The `hardLimit` a period-only raise returns to at `hardLimitUntil`; null when the limit is permanent.',
+        examples=[100.0],
+    )
+    hardLimitUntil: Optional[AwareDatetime] = Field(
+        None,
+        description='The instant (ISO 8601, UTC) a period-only raise ends; null when the limit is permanent.',
+        examples=['2027-01-01T00:00:00Z'],
     )
     id: Optional[str] = Field(
         None,
-        description='The Revenium-generated identifier of the cost control',
+        description='The Revenium-generated identifier of the budget',
         examples=['jR2kmLs'],
     )
     label: Optional[str] = Field(
         None,
-        description="The rule's label (automatically set to the rule name)",
+        description="The budget's label (automatically set to the budget name)",
         examples=['Monthly OpenAI Cap'],
     )
     locked: Optional[bool] = Field(
         None,
-        description="Present only for a Member or Department Admin. True when the rule binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the rule's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a rule split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a rule a Department Admin may update, which they get whole. It gives `createdBy` and `modifiedBy` as the author's role wherever it may not name them.",
+        description="Present only for a Member or Department Admin. True when the budget binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the budget's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a budget split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a budget a Department Admin may update, which they get whole except for `aiAnomaly`, which is never in their answer. `createdBy` and `modifiedBy` read as an administrator sees them.",
         examples=[True],
     )
     metricType: Optional[MetricType6] = Field(
         ...,
-        description='The AI metric the rule evaluates against',
+        description="The metric the budget evaluates against. The tool metrics count tool events (POST /v2/tool/events) and no AI call: TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars. Every other metric counts AI calls and no tool event. A tool metric counts from the budget's creation, or from its last edit that changed what it counts (its filters or window, also while the budget is paused; switching a paused budget back on keeps its count), not from the start of the window. A budget cannot switch to or from a tool metric. The tool metrics are accepted only for organizations where guardrails on tool calls are switched on, and otherwise saving answers 422.",
         examples=['TOTAL_COST'],
     )
     modifiedAs: Optional[ModifiedAs] = Field(
@@ -10884,20 +12164,40 @@ class CostControlResourceRead(BaseModel):
     )
     modifiedBy: Optional[str] = Field(
         None,
-        description='Who last created, changed or deleted this rule, in the same form as createdBy.',
+        description='Who last created, changed or deleted this budget, in the same form as createdBy.',
         examples=['user@example.com via API key 5jW1GD (ci-bot)'],
     )
     name: Optional[str] = Field(
-        ..., description='Display name for this rule', examples=['Monthly OpenAI Cap']
+        ..., description='Display name for this budget', examples=['Monthly OpenAI Cap']
     )
     notificationChannelIds: Optional[list[str]] = Field(
         None,
-        description='Optional notification channels that receive alerts when the rule fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
+        description='Optional notification channels that receive alerts when the budget fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
     )
     notificationEmails: Optional[list[EmailStr]] = Field(
         None,
-        description="Optional email addresses that receive the rule's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode rules email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
+        description="Optional email addresses that receive the budget's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode budgets email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
         max_length=10,
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Tell the person this budget measures, by warning them before the limit stops them. The choice is saved now; no message is sent yet. Sending true is accepted only on a blocking budget (or one paused with a warn-only end date) split by person: grouped by SUBSCRIBER, or limiting one named person with a single SUBSCRIBER IS filter, with a warning line below its hard limit; otherwise the request is refused with a 422. On create, omit it to leave it off. On update, omit it to keep the saved value, and send false to turn it off. A saved value is kept through later edits. Nothing is sent while the budget is not a blocking budget split by person with a warning line below its hard limit, or while it is in shadow mode, switched off or paused.',
+        examples=[True],
+    )
+    ownNumbersOnly: Optional[bool] = Field(
+        None,
+        description="Present only when true: the budget gives each person their own number and has no shared amount; a `hardLimit` or `warnThreshold` stored on it is not enforced; each person's own number applies instead. Read-only: a request that sends it is ignored.",
+        examples=[True],
+    )
+    periodEndAction: Optional[PeriodEndAction] = Field(
+        None,
+        description='What happens at `hardLimitUntil` to a period-only raise; null when the limit is permanent.',
+        examples=['RESTORE_LIMIT'],
+    )
+    periodEndsAt: Optional[AwareDatetime] = Field(
+        None,
+        description="When the rule's current `windowType` period ends (ISO 8601, UTC), which is when a period-only raise made now would return.",
+        examples=['2027-01-01T00:00:00Z'],
     )
     resourceType: Optional[str] = Field(
         None,
@@ -10906,13 +12206,13 @@ class CostControlResourceRead(BaseModel):
     )
     shadowMode: Optional[bool] = Field(
         None,
-        description='When true, the rule records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
+        description='When true, the budget records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
         examples=[True],
     )
     team: Optional[ResourceMetadataRead] = None
     teamId: Optional[str] = Field(
         ...,
-        description='The Revenium-generated identifier of the team that owns this rule',
+        description='The Revenium-generated identifier of the team that owns this budget',
         examples=['a91XJp'],
     )
     updated: Optional[str] = Field(
@@ -10920,10 +12220,19 @@ class CostControlResourceRead(BaseModel):
         description='The updated timestamp (ISO 8601 extended date-time format)',
         examples=['2026-04-21T00:00:00Z'],
     )
+    warnOnlyUntil: Optional[AwareDatetime] = Field(
+        None,
+        description="The instant (ISO 8601, UTC) a `WARN_ONLY` rule switches back to `BLOCK` by itself; null when it has no end date. Blocking resumes within about two and a half minutes after it. A date shown from it is that instant in UTC. Accepted on update only, when the rule's action after the update is `WARN_ONLY`, the instant is in the future and the rule is a shape that may block. Changing the action to anything else clears it, and the switch back is recorded in the change history as a system change. On create, only null or an omitted field is accepted. Omit a field to keep its current value. Send null to clear it.",
+        examples=['2026-12-01T00:00:00Z'],
+    )
     warnThreshold: Optional[float] = Field(
         None,
-        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST`, whole counts for token/error metrics. Omit a field to keep its current value. Send null to clear it.',
+        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST` and `TOOL_COST`, whole counts for the other metrics. Omit a field to keep its current value. Send null to clear it.',
         examples=[8.0],
+    )
+    warnings: Optional[list[ResourceWarningRead]] = Field(
+        None,
+        description="Present only on the answer to create and update, and only when this budget needs a warning. NO_SPEND_SEEN_FOR_PERSON means a total-cost budget for one person has no spend recorded under its person value and the value matches no person in the team's directory, so it may never be checked; it clears once spend appears under the value or the person is added to the directory. PERSON_SPEND_NOT_CHECKED means the person's spend could not be read just now, so the budget was saved without the check. Absent when there is nothing to warn about, and on get and list. Always absent while the per-person check is not switched on for the team.",
     )
     windowType: Optional[WindowType] = Field(
         ...,
@@ -10934,25 +12243,35 @@ class CostControlResourceRead(BaseModel):
 
 class CostControlResourceWrite(BaseModel):
     """
-    Cost control configuration for cost enforcement. A rule in shadow mode records events, sends Slack and email notifications as previews, and blocks nothing. When the threshold is crossed within the rolling window, a non-shadow rule's action is carried out by the Revenium SDK in the customer's application, or the Developer Cost Toolkit in Claude Code, where either enforces the rules.
+    Budget configuration for cost enforcement. A budget in shadow mode records events, sends Slack and email notifications as previews, and blocks nothing. When the threshold is crossed within the rolling window, a non-shadow budget's action is carried out by the Revenium SDK in the customer's application, or the Developer Cost Toolkit in Claude Code, where either enforces the budgets.
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     action: Optional[Action] = Field(
         ...,
-        description='Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
+        description='Enforcement action taken when `hardLimit` is crossed (and budget is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
         examples=['BLOCK'],
     )
     aiAnomaly: Optional[LinkedAlertResourceWrite] = None
     aiAnomalyId: Optional[str] = Field(
         None,
-        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. Resending the budget's current link is always accepted. Omit a field to keep its current value. Send null to clear it.",
+        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. A login that reads the whole team may always resend the budget's current link. A Department Admin may link no alert: any id they send is refused as a missing one, and they may still clear the link with null. Omit a field to keep its current value. Send null to clear it.",
         examples=['xK9mPq2'],
     )
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Raised for the Q4 launch'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
+    )
+    copyDepartmentAdmins: Optional[bool] = Field(
+        None,
+        description="Send the person's department admins one daily summary of the warnings sent to people under this budget, so it has nothing in it while notifyMeasuredPerson is off. The choice is saved now; no message is sent yet. Accepted and kept under the same rules as notifyMeasuredPerson, except that sending true does not need a warning line.",
+        examples=[True],
     )
     created: Optional[str] = Field(
         None,
@@ -10961,63 +12280,73 @@ class CostControlResourceWrite(BaseModel):
     )
     createdAs: Optional[CreatedAs] = Field(
         None,
-        description='The role the creator acted under. Null with createdBy. A rule created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
+        description='The role the creator acted under. Null with createdBy. A budget created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
         examples=['ADMINISTRATOR'],
     )
     createdBy: Optional[str] = Field(
         None,
-        description='Who created this rule: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for rules created before this was recorded. A Member sees the author\'s role, `administrator` or `department admin`, instead of a name; a Department Admin sees the name only on a rule over a department they administer.',
+        description='Who created this budget: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for budgets created before this was recorded. A Member or Department Admin sees the same author an administrator sees.',
         examples=['user@example.com'],
     )
     denyMessage: Optional[constr(max_length=2000)] = Field(
         None,
-        description="Optional message you write, shown to the AI agent when this rule blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional message you write, shown to the AI agent when this budget blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
         examples=[
             'Blocked by {ruleName}: {spent} of {limit} used this {window}. Ask the user before retrying.'
         ],
     )
     description: Optional[str] = Field(
         None,
-        description="Optional human-readable description of the rule's purpose. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional human-readable description of the budget's purpose. Omit a field to keep its current value. Send null to clear it.",
         examples=['Caps monthly OpenAI spend for the Growth team'],
     )
     enabled: Optional[bool] = Field(
         None,
-        description='Whether the rule is active. Disabled rules are kept for history but are not evaluated.',
+        description='Whether the budget is active. Disabled budgets are kept for history but are not evaluated.',
         examples=[True],
     )
     filters: Optional[list[CostControlFilterResource]] = Field(
         None,
-        description='Optional filter predicates narrowing which AI metric events the rule applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
+        description='Optional filter predicates narrowing which AI metric events the budget applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
     )
     groupBy: Optional[GroupBy4] = Field(
         None,
-        description='Optional dimension to partition the rule evaluation (per-model, per-provider, etc.). Omit a field to keep its current value. Send null to clear it.',
-        examples=['MODEL'],
+        description='Optional dimension to enforce the limit separately for each value. Supported: SUBSCRIBER (per person; on any metric other than TOTAL_COST it needs a DEPARTMENT filter) and DEPARTMENT. Leave it unset for one limit shared by everything the budget matches, and use a filter to limit one value. Any other dimension is refused with a 400 that names it, and a budget on a tool metric takes no groupBy. Omit a field to keep its current value. Send null to clear it.',
+        examples=['SUBSCRIBER'],
     )
     hardLimit: Optional[float] = Field(
         None,
-        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the rule is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
+        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` or `TOOL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the budget is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
         examples=[10.0],
+    )
+    hardLimitAfter: Optional[float] = Field(
+        None,
+        description='The `hardLimit` a period-only raise returns to at `hardLimitUntil`; null when the limit is permanent.',
+        examples=[100.0],
+    )
+    hardLimitUntil: Optional[AwareDatetime] = Field(
+        None,
+        description='The instant (ISO 8601, UTC) a period-only raise ends; null when the limit is permanent.',
+        examples=['2027-01-01T00:00:00Z'],
     )
     id: Optional[str] = Field(
         None,
-        description='The Revenium-generated identifier of the cost control',
+        description='The Revenium-generated identifier of the budget',
         examples=['jR2kmLs'],
     )
     label: Optional[str] = Field(
         None,
-        description="The rule's label (automatically set to the rule name)",
+        description="The budget's label (automatically set to the budget name)",
         examples=['Monthly OpenAI Cap'],
     )
     locked: Optional[bool] = Field(
         None,
-        description="Present only for a Member or Department Admin. True when the rule binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the rule's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a rule split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a rule a Department Admin may update, which they get whole. It gives `createdBy` and `modifiedBy` as the author's role wherever it may not name them.",
+        description="Present only for a Member or Department Admin. True when the budget binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the budget's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a budget split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a budget a Department Admin may update, which they get whole except for `aiAnomaly`, which is never in their answer. `createdBy` and `modifiedBy` read as an administrator sees them.",
         examples=[True],
     )
     metricType: Optional[MetricType6] = Field(
         ...,
-        description='The AI metric the rule evaluates against',
+        description="The metric the budget evaluates against. The tool metrics count tool events (POST /v2/tool/events) and no AI call: TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars. Every other metric counts AI calls and no tool event. A tool metric counts from the budget's creation, or from its last edit that changed what it counts (its filters or window, also while the budget is paused; switching a paused budget back on keeps its count), not from the start of the window. A budget cannot switch to or from a tool metric. The tool metrics are accepted only for organizations where guardrails on tool calls are switched on, and otherwise saving answers 422.",
         examples=['TOTAL_COST'],
     )
     modifiedAs: Optional[ModifiedAs] = Field(
@@ -11027,20 +12356,40 @@ class CostControlResourceWrite(BaseModel):
     )
     modifiedBy: Optional[str] = Field(
         None,
-        description='Who last created, changed or deleted this rule, in the same form as createdBy.',
+        description='Who last created, changed or deleted this budget, in the same form as createdBy.',
         examples=['user@example.com via API key 5jW1GD (ci-bot)'],
     )
     name: Optional[constr(min_length=1)] = Field(
-        ..., description='Display name for this rule', examples=['Monthly OpenAI Cap']
+        ..., description='Display name for this budget', examples=['Monthly OpenAI Cap']
     )
     notificationChannelIds: Optional[list[str]] = Field(
         None,
-        description='Optional notification channels that receive alerts when the rule fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
+        description='Optional notification channels that receive alerts when the budget fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
     )
     notificationEmails: Optional[list[EmailStr]] = Field(
         None,
-        description="Optional email addresses that receive the rule's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode rules email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
+        description="Optional email addresses that receive the budget's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode budgets email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
         max_length=10,
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Tell the person this budget measures, by warning them before the limit stops them. The choice is saved now; no message is sent yet. Sending true is accepted only on a blocking budget (or one paused with a warn-only end date) split by person: grouped by SUBSCRIBER, or limiting one named person with a single SUBSCRIBER IS filter, with a warning line below its hard limit; otherwise the request is refused with a 422. On create, omit it to leave it off. On update, omit it to keep the saved value, and send false to turn it off. A saved value is kept through later edits. Nothing is sent while the budget is not a blocking budget split by person with a warning line below its hard limit, or while it is in shadow mode, switched off or paused.',
+        examples=[True],
+    )
+    ownNumbersOnly: Optional[bool] = Field(
+        None,
+        description="Present only when true: the budget gives each person their own number and has no shared amount; a `hardLimit` or `warnThreshold` stored on it is not enforced; each person's own number applies instead. Read-only: a request that sends it is ignored.",
+        examples=[True],
+    )
+    periodEndsAt: Optional[AwareDatetime] = Field(
+        None,
+        description="When the rule's current `windowType` period ends (ISO 8601, UTC), which is when a period-only raise made now would return.",
+        examples=['2027-01-01T00:00:00Z'],
+    )
+    periodOnly: Optional[PeriodOnly] = Field(
+        None,
+        description='Update only; refused on create (400). Department Admins may send it on the budgets they may write. One rule: what is scheduled happens unless `PERMANENT` is sent. Omitted or null, it gives no instruction and changes nothing about a pending return; the pending action is read from `periodEndAction`. `RESTORE_LIMIT` makes the `hardLimit` sent in the same update last until the current `windowType` period ends (UTC, see `periodEndsAt`), then puts back the limit the budget had before. A first `RESTORE_LIMIT` needs a `hardLimit` above the current one in the same update (400), a budget that already has a limit (422), and no `windowType` or `metricType` change (400). While a return is pending: a different `hardLimit`, with `RESTORE_LIMIT` or with no instruction, changes the amount and keeps `hardLimitAfter` and `hardLimitUntil`, and must stay above `hardLimitAfter` (400; it may be below the current one); the current `hardLimit` alone changes nothing; `hardLimit: null` and a `windowType` or `metricType` change need `PERMANENT` (400). `PERMANENT` cancels a pending return, keeping the current or the sent `hardLimit` for good, and unlocks those changes in the same update; with nothing pending it changes nothing. Between `hardLimitUntil` and the automatic return (about a minute) a change of `hardLimit`, `windowType`, `metricType`, `groupBy` or any filter, or any `periodOnly`, is refused with 409; other fields apply. A daily budget raised at 23:59 UTC returns at midnight. The return is recorded in the change history as a system change. Switching the budget off keeps the return; deleting it drops it. `RETURN_TO_SHARED_LIMIT` is for a personal limit (one Subscriber IS filter) carved from a team rule that leaves its person out by name with the same metric, period and other filters (422 otherwise); it needs no `hardLimit`, may not come with a `groupBy` or filter change (400, and while it is pending such a change needs `PERMANENT`), and a Department Admin who may not change every matching team rule gets 403. A `hardLimit` change with no instruction keeps a pending `RETURN_TO_SHARED_LIMIT` exactly as stored, its approved rules included, and needs no such approval. When the period ends, the person is put back under the matching rules approved with the request and the personal limit is deleted; it is kept, and only the return dropped, when none of those rules is left or another rule still leaves the person out.',
+        examples=['RESTORE_LIMIT'],
     )
     resourceType: Optional[str] = Field(
         None,
@@ -11049,13 +12398,13 @@ class CostControlResourceWrite(BaseModel):
     )
     shadowMode: Optional[bool] = Field(
         None,
-        description='When true, the rule records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
+        description='When true, the budget records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
         examples=[True],
     )
     team: Any = None
     teamId: Optional[str] = Field(
         ...,
-        description='The Revenium-generated identifier of the team that owns this rule',
+        description='The Revenium-generated identifier of the team that owns this budget',
         examples=['a91XJp'],
     )
     updated: Optional[str] = Field(
@@ -11063,9 +12412,14 @@ class CostControlResourceWrite(BaseModel):
         description='The updated timestamp (ISO 8601 extended date-time format)',
         examples=['2026-04-21T00:00:00Z'],
     )
+    warnOnlyUntil: Optional[AwareDatetime] = Field(
+        None,
+        description="The instant (ISO 8601, UTC) a `WARN_ONLY` rule switches back to `BLOCK` by itself; null when it has no end date. Blocking resumes within about two and a half minutes after it. A date shown from it is that instant in UTC. Accepted on update only, when the rule's action after the update is `WARN_ONLY`, the instant is in the future and the rule is a shape that may block. Changing the action to anything else clears it, and the switch back is recorded in the change history as a system change. On create, only null or an omitted field is accepted. Omit a field to keep its current value. Send null to clear it.",
+        examples=['2026-12-01T00:00:00Z'],
+    )
     warnThreshold: Optional[float] = Field(
         None,
-        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST`, whole counts for token/error metrics. Omit a field to keep its current value. Send null to clear it.',
+        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST` and `TOOL_COST`, whole counts for the other metrics. Omit a field to keep its current value. Send null to clear it.',
         examples=[8.0],
     )
     windowType: Optional[WindowType] = Field(
@@ -11076,63 +12430,136 @@ class CostControlResourceWrite(BaseModel):
 
 
 class CoverageDepartment(BaseModel):
-    id: Optional[int] = None
+    id: Optional[int] = Field(
+        None, description="The department's numeric id.", examples=[173]
+    )
     memberCount: Optional[int] = Field(
         None,
         description='People whose current primary department is this one or one under it.',
     )
-    name: Optional[str] = None
-    path: Optional[list[DepartmentPathEntry]] = None
+    name: Optional[str] = Field(None, examples=['Mobile'])
+    path: Optional[list[DepartmentPathEntry]] = Field(
+        None, description='From the top department down to this one.'
+    )
 
 
 class CoveragePersonDepartment(BaseModel):
-    id: Optional[int] = None
-    memberSince: Optional[str] = None
-    name: Optional[str] = None
-    path: Optional[list[DepartmentPathEntry]] = None
+    id: Optional[int] = Field(
+        None, description="The department's numeric id.", examples=[173]
+    )
+    memberSince: Optional[str] = Field(
+        None,
+        description="When the person's current primary membership started, ISO-8601 UTC.",
+        examples=['2026-11-12T07:41:20Z'],
+    )
+    name: Optional[str] = Field(None, examples=['Mobile'])
+    path: Optional[list[DepartmentPathEntry]] = Field(
+        None, description='From the top department down to this one.'
+    )
 
 
 class CoverageRecentEvents(BaseModel):
     memberLimits: Optional[CoverageMemberLimits] = None
     perPersonScope: Optional[PerPersonScope] = None
-    rules: Optional[list[CoverageRuleEvents]] = None
+    rules: Optional[list[CoverageRuleEvents]] = Field(
+        None, description='One entry per rule with a visible figure, zeros included.'
+    )
     totals: Optional[CoverageEventTotals] = None
 
 
 class CoverageStackRow(BaseModel):
-    action: Optional[Action3] = None
-    affected: Optional[Affected] = None
+    action: Optional[Action3] = Field(
+        None,
+        description='What the rule does once over. A rule in Shadow is in the SHADOW section and only records what it would have done.',
+    )
+    affected: Optional[Affected] = Field(None, description='Who the rule binds.')
     asOf: Optional[str] = None
-    balance: Optional[float] = None
-    callCondition: Optional[CallCondition] = None
-    clearOptions: Optional[list[ClearOptionEntry]] = None
+    balance: Optional[float] = Field(
+        None,
+        description="Spend counted so far in the current window, in the rule's metric unit. Not the amount over the limit: that is balance minus limit.",
+    )
+    callCondition: Optional[CallCondition] = Field(
+        None,
+        description='The calls the rule counts and blocks: every call, or only those its rows describe.',
+    )
+    clearOptions: Optional[list[ClearOptionEntry]] = Field(
+        None,
+        description='Only on a BLOCKING_NOW row, never for a Member: the ways to clear the block and whether the viewer may take each.',
+    )
     denyMessage: Optional[str] = None
-    enforcedBy: Optional[EnforcedBy] = None
-    kind: Optional[Kind1] = None
+    enforcedBy: Optional[EnforcedBy] = Field(
+        None,
+        description='What stands in front of the calls to stop them: the SDK, the Claude Code laptop hook, the Claude Cowork gate, or NONE, when nothing does and the rule can only warn.',
+    )
+    hardLimitAfter: Optional[float] = Field(
+        None,
+        description='The hard limit a pending RESTORE_LIMIT raise returns to. Sent only while that return is pending.',
+    )
+    hardLimitUntil: Optional[str] = Field(
+        None,
+        description='ISO instant a period-only raise of the rule ends. Sent whenever a return is pending, also once the instant has passed and until the return has run.',
+    )
+    kind: Optional[Kind1] = Field(
+        None,
+        description='What the row is: CAP for a cost control, ALERT for an alert that watches the subject.',
+    )
     limit: Optional[float] = None
     linkedAlert: Optional[CoverageLinkedAlertResource] = None
     locked: Optional[bool] = Field(
         None,
         description='True: balance, percentUsed and projectedExhaustionAt are absent.',
     )
-    mayChange: Optional[bool] = None
-    measures: Optional[Measures] = None
-    metricType: Optional[str] = None
-    name: Optional[str] = None
-    percentUsed: Optional[float] = None
+    mayChange: Optional[bool] = Field(
+        None, description='Whether the viewer may edit the rule.'
+    )
+    measures: Optional[Measures] = Field(
+        None, description='Whose spend the limit is read against.'
+    )
+    metricType: Optional[str] = Field(
+        None, description="The rule's metric.", examples=['TOTAL_COST']
+    )
+    name: Optional[str] = Field(None, examples=['Monthly AI spend'])
+    percentUsed: Optional[float] = Field(
+        None,
+        description='Balance over limit as a ratio (0.62 is 62%, 1.09 is 109%).',
+        examples=[0.62],
+    )
+    periodEndAction: Optional[PeriodEndAction2] = Field(
+        None,
+        description='What happens at hardLimitUntil: RESTORE_LIMIT or RETURN_TO_SHARED_LIMIT. Sent only while a return is pending.',
+    )
+    periodEndsAt: Optional[str] = Field(
+        None,
+        description="ISO instant the rule's current period ends (UTC), which is when a period-only raise made now would return. It is the start of the next period, computed at the read's asOf, so it is one nanosecond after windowEnd, the inclusive end of the compiled period, and stays right on a switched-off row, whose windowEnd is asOf. Sent on cost control rows, switched-off ones included; not sent on alert rows.",
+    )
     periodType: Optional[str] = None
     projectedExhaustionAt: Optional[str] = None
-    ruleId: Optional[str] = None
-    section: Optional[Section] = None
-    setAboveViewer: Optional[bool] = None
+    ruleId: Optional[str] = Field(
+        None, description="The rule's hashed id.", examples=['r8Kq2Lm']
+    )
+    section: Optional[Section] = Field(
+        None, description='The stack section the row is shown in.'
+    )
+    setAboveViewer: Optional[bool] = Field(
+        None,
+        description='True for a scoped viewer when the rule was set above them, so they cannot change it.',
+    )
     setBy: Optional[SetByResource] = None
-    status: Optional[Status2] = None
+    status: Optional[Status2] = Field(
+        None, description="The row's standing for the subject."
+    )
+    stillBlockedBy: Optional[list[str]] = Field(
+        None,
+        description='Person mode, on a BLOCKING_NOW row only: the ids of the other BLOCKING_NOW rows, in stack order. They keep blocking the person if this rule is raised, put in Shadow, made warn only or turned off; empty when this rule is the only one the viewer sees blocking them. Rules hidden from the viewer are never listed (they count in verdict.unreadRuleCount).',
+    )
     warnLimit: Optional[float] = None
     warnOnlyUntil: Optional[str] = Field(
         None,
         description='ISO instant the rule returns to blocking. Sent only on a WARN_ONLY section row whose end date is still ahead.',
     )
-    whyApplies: Optional[WhyApplies] = None
+    whyApplies: Optional[WhyApplies] = Field(
+        None, description='Why the rule reaches the subject.'
+    )
     windowEnd: Optional[str] = None
     windowStart: Optional[str] = None
 
@@ -11144,9 +12571,11 @@ class CoverageVerdictResource(BaseModel):
         description="What the engine's block response names for a call every listed rule's call condition covers, in the same order, at most 10.",
     )
     nearest: Optional[NearestRule] = None
-    nothingCanBlockReasons: Optional[list[NothingCanBlockReason]] = None
+    nothingCanBlockReasons: Optional[list[NothingCanBlockReason]] = Field(
+        None, description='Only with state NOTHING_CAN_BLOCK: why no rule can block.'
+    )
     ruleEditedAfterReadingAt: Optional[str] = None
-    state: Optional[State] = None
+    state: Optional[State] = Field(None, description='The banner state.')
     unreadRuleCount: Optional[int] = Field(
         None,
         description='Rows whose figure could not be read, plus rules that apply but the viewer may not see (they have no row). The banner is never green while this is above 0.',
@@ -11468,13 +12897,13 @@ class EnforcementEventHistoryPageResourceRead(BaseModel):
 
 class EnforcementEventResourceRead(BaseModel):
     """
-    Enforcement event: a record that a cost control was evaluated against incoming AI usage. An event where the limit was reached means the request was blocked (`ENFORCEMENT_VIOLATION`) or would have been blocked if shadow mode were disabled (`ENFORCEMENT_SHADOW_VIOLATION`). A warn-tier event means the rule's warning line was crossed without the cap being reached (`ENFORCEMENT_WARN`, or `ENFORCEMENT_SHADOW_WARN` in shadow mode); nothing was blocked. Use `level` to tell the two tiers apart, and the endpoint's `level` query parameter to select them. It defaults to events where the limit was reached only. `rawDetails` holds the full event text for any field that could not be read.
+    Enforcement event: a record that a budget was evaluated against incoming AI usage. An event where the limit was reached means the request was blocked (`ENFORCEMENT_VIOLATION`) or would have been blocked if shadow mode were disabled (`ENFORCEMENT_SHADOW_VIOLATION`). A warn-tier event means the budget's warning line was crossed without the limit being reached (`ENFORCEMENT_WARN`, or `ENFORCEMENT_SHADOW_WARN` in shadow mode); nothing was blocked. Use `level` to tell the two tiers apart, and the endpoint's `level` query parameter to select them. It defaults to events where the limit was reached only. `rawDetails` holds the full event text for any field that could not be read.
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     action: Optional[Action4] = Field(
         None,
-        description='The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.',
+        description='The enforcement action declared by the budget at the time of evaluation. An older budget can report an action that is no longer accepted on create or update; it has no effect.',
         examples=['BLOCK'],
     )
     apiKeyHint: Optional[str] = Field(
@@ -11494,17 +12923,17 @@ class EnforcementEventResourceRead(BaseModel):
     )
     groupBy: Optional[GroupBy7] = Field(
         None,
-        description='Which dimension `groupValue` names. Null for a pooled rule, and for events written before this field existed.',
+        description='Which dimension `groupValue` names. Null for a pooled budget, and for events written before this field existed.',
         examples=['SUBSCRIBER'],
     )
     groupLabel: Optional[str] = Field(
         None,
-        description="Display name of the object `groupValue` identifies. On a rule grouped by department this is the department's name. For every other dimension, and whenever the department cannot be resolved (renamed away, deleted, or owned by another team), it repeats `groupValue`, so you can compare the two and show the identifier once. Null exactly when `groupValue` is null. Display only: send `groupValue` back when you filter.",
+        description="Display name of the object `groupValue` identifies. On a budget grouped by department this is the department's name. For every other dimension, and whenever the department cannot be resolved (renamed away, deleted, or owned by another team), it repeats `groupValue`, so you can compare the two and show the identifier once. Null exactly when `groupValue` is null. Display only: send `groupValue` back when you filter.",
         examples=['Data Science'],
     )
     groupValue: Optional[str] = Field(
         None,
-        description='For a rule grouped by subscriber or department, the group this event belongs to: the subscriber key (usually an email address) or the Revenium-generated identifier of the department. Null for a pooled rule, and for events written before this field existed.',
+        description='For a budget grouped by subscriber or department, the group this event belongs to: the subscriber key (usually an email address) or the Revenium-generated identifier of the department. Null for a pooled budget, and for events written before this field existed.',
         examples=['jane@acme.com'],
     )
     id: Optional[str] = Field(
@@ -11518,15 +12947,17 @@ class EnforcementEventResourceRead(BaseModel):
         examples=[False],
     )
     label: Optional[str] = Field(
-        None, description='Display label (the rule name when known)'
+        None, description='Display label (the budget name when known)'
     )
     level: Optional[Level] = Field(
         None,
-        description="Which tier of the rule this event records. `HARD` when it records a cap breach, or a would-be breach in shadow mode. `WARN` when it records a warning-line crossing, where nothing was blocked. Warn events are excluded from the endpoint's default listing.",
+        description="Which tier of the budget this event records. `HARD` when it records a limit breach, or a would-be breach in shadow mode. `WARN` when it records a warning-line crossing, where nothing was blocked. Warn events are excluded from the endpoint's default listing.",
         examples=['HARD'],
     )
     metricType: Optional[MetricType9] = Field(
-        None, description='The metric the rule was evaluating', examples=['TOTAL_COST']
+        None,
+        description='The metric the budget was evaluating',
+        examples=['TOTAL_COST'],
     )
     model: Optional[str] = Field(
         None,
@@ -11540,7 +12971,7 @@ class EnforcementEventResourceRead(BaseModel):
     )
     outcome: Optional[Outcome] = Field(
         None,
-        description='What this event records having happened, as opposed to `action`, which is the action the rule was configured with. `BLOCKED` when the request was refused, `WARNED` when a warning line was crossed and nothing was refused, and `WOULD_BLOCK` or `WOULD_WARN` when a shadow-mode rule did neither. Null on older events. Use `operation` for those.',
+        description='What this event records having happened, as opposed to `action`, which is the action the budget was configured with. `BLOCKED` when the request was refused, `WARNED` when a warning line was crossed and nothing was refused, and `WOULD_BLOCK` or `WOULD_WARN` when a shadow-mode budget did neither. Null on older events. Use `operation` for those.',
         examples=['BLOCKED'],
     )
     provider: Optional[str] = Field(
@@ -11559,41 +12990,41 @@ class EnforcementEventResourceRead(BaseModel):
     )
     ruleDeleted: Optional[bool] = Field(
         None,
-        description='True when the cost control (rule) that `ruleId` names has since been deleted. False when the rule still exists, and false when `ruleId` is null.',
+        description='True when the budget that `ruleId` names has since been deleted. False when the budget still exists, and false when `ruleId` is null.',
         examples=[False],
     )
     ruleId: Optional[str] = Field(
         None,
-        description='Revenium-generated identifier of the cost control this event was produced by. Null when the rule was deleted and could not be matched by name.',
+        description='Revenium-generated identifier of the budget this event was produced by. Null when the budget was deleted and could not be matched by name.',
         examples=['jR2kmLs'],
     )
     ruleName: Optional[str] = Field(
         None,
-        description='Display name of the cost control that was violated.',
+        description='Display name of the budget that was violated.',
         examples=['Monthly OpenAI Cap'],
     )
     subscriberEmail: Optional[str] = Field(
         None,
-        description='Email address of the person the rule was evaluated for. Carried beside `groupValue`, never instead of it, because a subscriber known by an opaque id has that id as the group key and would otherwise appear with no address at all. For a subscriber known only by email, `groupValue` and this field hold the same address, so show it once if you display both. Null on events written before this field existed, and on a request that carried no subscriber email.',
+        description='Email address of the person the budget was evaluated for. Carried beside `groupValue`, never instead of it, because a subscriber known by an opaque id has that id as the group key and would otherwise appear with no address at all. For a subscriber known only by email, `groupValue` and this field hold the same address, so show it once if you display both. Null on events written before this field existed, and on a request that carried no subscriber email.',
         examples=['jane@acme.com'],
     )
     tenantId: Optional[str] = Field(
         None,
-        description='Your account identifier for the request that triggered the rule. On a grouped rule the group is reported separately in `groupValue`.',
+        description='Your account identifier for the request that triggered the budget. On a grouped budget the group is reported separately in `groupValue`.',
     )
     threshold: Optional[float] = Field(
         None,
-        description='The configured hard limit the rule evaluated against',
+        description='The configured hard limit the budget evaluated against',
         examples=[100.0],
     )
     tier: Optional[Tier] = Field(
         None,
-        description='Which line this event crossed: `HARD` for the cap, `WARN` for the warning line. Differs from `level` only when a non-blocking rule crosses its cap: nothing was blocked, so `level` is `WARN`.',
+        description='Which line this event crossed: `HARD` for the limit, `WARN` for the warning line. Differs from `level` only when a non-blocking budget crosses its limit: nothing was blocked, so `level` is `WARN`.',
         examples=['HARD'],
     )
     transactionId: Optional[str] = Field(
         None,
-        description='Identifier of the AI request the rule was evaluated against. An enforced block refuses the request before it is metered, so on such an event this names the request that tripped the rule rather than a stored transaction. Null on events written before this field existed.',
+        description='Identifier of the AI request the budget was evaluated against. An enforced block refuses the request before it is metered, so on such an event this names the request that tripped the budget rather than a stored transaction. Null on events written before this field existed.',
         examples=['a3f1c8e2-5b60-4d19-9a77-0f2b4c6d8e10'],
     )
     updated: Optional[str] = Field(
@@ -11624,7 +13055,7 @@ class EnforcementEventUncountedPagedModelRead(BaseModel):
 class EnforcementRuleRosterResource(BaseModel):
     blockedCount: Optional[int] = Field(
         None,
-        description='How many of the whole roster are over the cap. Ignores search, band, page and size, so filtering to one band does not change the other two counts.',
+        description='How many of the whole roster are over the cap. Ignores search, band, page and size, so filtering to one band does not change the other counts.',
         examples=[3],
     )
     compiledAt: Optional[str] = Field(
@@ -11636,6 +13067,11 @@ class EnforcementRuleRosterResource(BaseModel):
         None,
         description="The rule's own grouping, SUBSCRIBER or DEPARTMENT. Never null: a rule that groups on nothing has no roster and the endpoint answers 404 instead.",
         examples=['SUBSCRIBER'],
+    )
+    notCheckedCount: int = Field(
+        ...,
+        description="How many of the whole roster are shown but never checked against the cap: a person who has left the rule's department, or a deleted department. Their spend still counts toward the rule. Ignores search, band, page and size, like the other counts.",
+        examples=[2],
     )
     page: Optional[int] = Field(
         None, description='Zero based page index, echoed.', examples=[0]
@@ -11668,7 +13104,7 @@ class EnforcementRuleRosterResource(BaseModel):
     )
     underCount: Optional[int] = Field(
         None,
-        description='How many of the whole roster are under the warning threshold.',
+        description='How many of the whole roster are checked against the cap and under the warning threshold. A row never checked is counted in notCheckedCount instead.',
         examples=[34],
     )
     warnThreshold: Optional[float] = Field(
@@ -11714,6 +13150,16 @@ class EnforcementRulesPayload(BaseModel):
     )
     rules: Optional[list[CompiledEnforcementRule]] = None
     session: Optional[SessionIdentityResource] = None
+    teamHashid: Optional[str] = Field(
+        None,
+        description="The team's short string ID, the teamId path parameter of this operation. Null on an advisory-only answer and on a payload compiled before this field existed.",
+        examples=['jR2kmLs'],
+    )
+    tool: Optional[Tool] = Field(
+        None,
+        description='The coding tool this answer judged, as the canonical id. Absent when the request sent no tool or one this server does not recognize.',
+        examples=['codex-cli'],
+    )
 
 
 class EntityModelAIAnomalyResourceRead(BaseModel):
@@ -11723,10 +13169,16 @@ class EntityModelAIAnomalyResourceRead(BaseModel):
         description='The monitoring strategy of the alert rule. THRESHOLD monitors for absolute values exceeding a threshold, RELATIVE_CHANGE monitors for percentage changes between periods, CUMULATIVE_USAGE monitors for total usage over a period',
         examples=['THRESHOLD'],
     )
+    billingData: Optional[AlertBillingDataResourceRead] = None
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Threshold lowered after the October invoice'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
     )
     created: Optional[str] = Field(
         None,
@@ -11755,21 +13207,21 @@ class EntityModelAIAnomalyResourceRead(BaseModel):
     )
     filters: Optional[list[AIAnomalyFilterRead]] = Field(
         None,
-        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated',
+        description='Filter criteria to limit the scope of what the alert rule monitors. Each filter specifies a dimension (e.g., ORGANIZATION, PRODUCT, MODEL), an operator (e.g., IS, CONTAINS), and a value to match. The IN ("is one of") operator takes a list in `values` instead and matches any listed entry. Only metrics matching all filters are evaluated. On create, omit it to save no filters. On update, omit it or send null to keep the saved filters, send an empty list to remove every filter, or send a list to replace them. Unlike groupBy, null does not clear.',
     )
     firing: Optional[bool] = Field(
         None,
-        description='Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now.',
+        description="Whether the alert rule is currently triggered: true means its condition is met and notifications have been sent. Set by Revenium and ignored if you send it on create or update. It may lag the real state, so read firingState to know whether the alert rule is firing now. For a Department Admin, a rule split by person or by department whose history they can read (not locked) is true only while one of their own people or departments is firing, here and in the rule nested in alert history. A locked rule's state is not shown to a Department Admin: it always reads false for them.",
         examples=[False],
     )
     firingState: Optional[FiringState] = Field(
         None,
-        description='Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current.',
+        description="Whether this alert rule is firing right now: FIRING, NOT_FIRING, or UNKNOWN when it could not be read just now. Filled on list and get only; absent elsewhere, including the rule nested in alert history. A disabled rule can keep its last state; check `enabled` first. Prefer this over `firing`, which is not kept current. A locked rule's state is not shown to a Department Admin: it always reads UNKNOWN for them.",
         examples=['FIRING'],
     )
     groupBy: Optional[GroupBy8] = Field(
         None,
-        description='The dimension by which to group monitoring. When specified, the alert rule is evaluated separately for each unique value of this dimension (e.g., per ORGANIZATION, per MODEL, per PRODUCT)',
+        description='The dimension to split the alert rule by. When set, the rule is evaluated separately for each value of the dimension (for example per ORGANIZATION, per MODEL, per PRODUCT). JOB_TYPE is not accepted. TOOL is accepted only on a TOOL_COST or TOOL_CALL_COUNT alert. On create, omit it or send null to watch one total. On update, omit it to keep the saved grouping, or send null to remove the grouping and watch one total.',
         examples=['MODEL'],
     )
     id: Optional[str] = Field(
@@ -11786,9 +13238,14 @@ class EntityModelAIAnomalyResourceRead(BaseModel):
         description='The label of the alert rule, automatically set to its name',
         examples=['High Cost Anomaly - GPT-4'],
     )
+    locked: Optional[bool] = Field(
+        None,
+        description="Present only for a Department Admin. True when the alert rule applies to their departments but its figures are not theirs to see: a rule that is not limited to their own departments and is split by, or filtered across the whole team on, a credential, API key, organization, agent or workspace, or a per-department figure that may be another department's. Its alert history is then withheld from them, and whether it is firing is not shown: `firing` reads false, `firingState` reads UNKNOWN and `updated` reads null.",
+        examples=[False],
+    )
     metricType: MetricType10 = Field(
         ...,
-        description='The AI metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures',
+        description="The metric to monitor. Cost metrics track spending, token metrics track usage, performance metrics track latency and duration, error metrics track failures. TOOL_COST and TOOL_CALL_COUNT track the priced calls of tools (POST /v2/tool/events) instead of AI calls: only THRESHOLD and CUMULATIVE_USAGE alerts on SDK data take them, they filter and group only by TOOL, AGENT and PRODUCT, and the shortest period is FIFTEEN_MINUTES. A tool alert counts the calls isotope's Tool Costs pages count, leaving out those of a coding assistant's agent unless the team bills that provider at api rates; a tool guardrail's live counter counts every priced call. A PRODUCT filter or grouping matches the product's name here, not its id. Saving a new alert on a tool metric answers 422 for an organization where alerts on tool usage are not switched on",
         examples=['TOTAL_COST'],
     )
     minSampleCount: Optional[int] = Field(
@@ -11808,6 +13265,11 @@ class EntityModelAIAnomalyResourceRead(BaseModel):
         None,
         description="Email addresses to notify when an alert fires. Multiple addresses can be specified. Each address receives an email notification when the alert rule's condition is met",
         examples=[['admin@example.com', 'ops@example.com']],
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Also email the person this alert measures, at the address the alert is split by. Accepted only on an alert split by person: grouped by SUBSCRIBER, or a TOTAL_COST CUMULATIVE_USAGE budget whose only filter is SUBSCRIBER IS one email. The person gets the fired and the resolved notice and no account is created for them. On create, omit it or send null to leave it off. On update, omit it or send null to keep the saved value, and send false to turn it off; a saved true is cleared when the alert stops being split by person.',
+        examples=[True],
     )
     operatorType: OperatorType = Field(
         ...,
@@ -11837,7 +13299,7 @@ class EntityModelAIAnomalyResourceRead(BaseModel):
     )
     threshold: float = Field(
         ...,
-        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against',
+        description='The numeric threshold value that fires the alert. For percentage-based rules (when isPercentage is true), this represents the percentage value (e.g., 50 for 50%). For absolute value rules, this is the metric value to compare against. On a CUMULATIVE_USAGE budget the threshold must be greater than 0 when metricType is TOTAL_COST, TOOL_COST, COST_PER_TRANSACTION, COST_PER_IMAGE or COST_PER_SECOND, and 0 or more for every other metric. A request outside that answers 400, except an edit to a CUMULATIVE_USAGE budget that keeps its stored metricType and threshold',
         examples=[100.5],
     )
     triggerAfterPersistsDuration: Optional[TriggerAfterPersistsDuration] = Field(
@@ -11847,13 +13309,22 @@ class EntityModelAIAnomalyResourceRead(BaseModel):
     )
     updated: Optional[str] = Field(
         None,
-        description='The updated timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
+        description='When the alert rule was last saved (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z). Null when it has not been saved since it was created, and always null for a Department Admin on a locked rule.',
         examples=['2024-09-01T00:00:00Z'],
+    )
+    warnings: Optional[list[ResourceWarningRead]] = Field(
+        None,
+        description="Present only when this alert rule needs a warning. NO_SPEND_SEEN_FOR_PERSON means a total-cost budget for one person has no spend recorded under its person value and the value matches no person in the team's directory, so it may never be checked; it clears once spend appears under the value or the person is added to the directory. Filled on list, get, create and update; absent when there is nothing to warn about. On list and get it is also absent when the person's spend could not be read just now. On create and update, PERSON_SPEND_NOT_CHECKED means the person's spend could not be read, so the budget was saved without the check. Always absent while the per-person check is not switched on for the team.",
     )
     webhookConfigurations: Optional[list[str]] = Field(
         None,
-        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details',
+        description='Webhook configuration IDs to notify when an alert fires. Each configuration represents a webhook endpoint that receives a POST request with alert details. On create, omit it or send null to save no webhooks. On update, omit it or send null to keep the saved webhooks, send an empty list to remove every webhook, or send a list to replace them.',
         examples=[['webhook-config-id-1']],
+    )
+    writable: Optional[bool] = Field(
+        None,
+        description='Present only for a Department Admin. True when they may edit, delete or reset this alert rule, which they may only for an alert they created that watches the total cost of one department they administer, as a whole or split per person. An organization admin may edit, delete or reset every alert rule of the team. When false, the rule reads without its notificationAddresses, slackConfigurations and webhookConfigurations, which are empty, and its subscriber filters name only people in their departments.',
+        examples=[False],
     )
 
 
@@ -12457,22 +13928,22 @@ class EntityModelBudgetPortfolioItemResource(BaseModel):
     )
     currentValue: Optional[float] = Field(
         None,
-        description='Current cumulative value in the window. For a grouped budget, every group added together; worstPercentUsed is the figure the per-group alert uses. Null only when unavailable is set',
+        description="Current cumulative value in the window. For a grouped budget, every group added together, a deleted department's group included; worstPercentUsed is the figure the per-group alert uses. Null only when unavailable is set",
         examples=[850.0],
     )
     departmentFilter: Optional[BudgetDepartmentFilterResource] = None
     groupCount: Optional[int] = Field(
         None,
-        description='Grouped budgets only: how many groups the period has, before any groupLimit cap',
+        description="Grouped budgets only: how many groups the period has, before any groupLimit cap, a deleted department's group included",
         examples=[3],
     )
     groups: Optional[list[BudgetGroupResult]] = Field(
         None,
-        description='Per-group budget breakdown (only present for grouped alerts). When groupLimit is set, only the groupLimit highest groups, highest first; otherwise every group in query order',
+        description="Per-group budget breakdown (only present for grouped alerts). When groupLimit is set, only the groupLimit highest groups, highest first, with live groups filling it before any deleted department's group; otherwise every group in query order",
     )
     groupsOverLimit: Optional[int] = Field(
         None,
-        description='Grouped budgets only: groups whose currentValue is at or above the threshold (threshold above zero)',
+        description="Grouped budgets only: groups whose currentValue is at or above the threshold (threshold above zero). A deleted department's group is never counted",
         examples=[0],
     )
     metricType: Optional[MetricType11] = Field(
@@ -12494,12 +13965,12 @@ class EntityModelBudgetPortfolioItemResource(BaseModel):
     )
     risk: Optional[Risk] = Field(
         None,
-        description='Risk level based on usage percentage. For a grouped budget, from its highest group. Null only when unavailable is set',
+        description="Risk level based on usage percentage. For a grouped budget, from its highest group, never a deleted department's group; LOW when every group is a deleted department. Null only when unavailable is set",
         examples=['MEDIUM'],
     )
     spendNotInAnyDepartment: Optional[float] = Field(
         None,
-        description='Spend in this window from calls with no email or from people in no department at the time of the call. Not covered by this budget, never a group, never alerted.',
+        description="Spend in this window from calls with no email or from people in no department. A call counts in the department held at the time of the call, except on a UTC day a person joined, moved or left. There one department wins the day: the one held at its start if it still exists, else the first department they held that day that still exists, or else the first they held. The winner holds the day from its start until that stay ends, so calls before a join count in it. Today and the window's first partial day are read call by call, so a call after the winner's stay ends counts in the department held at the time; a whole earlier day counts entirely in the winner. Spend made in a department that was later deleted stays with that department as its own group, never here. Not covered by this budget, never a group, never alerted.",
         examples=[1250.0],
     )
     threshold: Optional[float] = Field(
@@ -12511,7 +13982,7 @@ class EntityModelBudgetPortfolioItemResource(BaseModel):
     )
     worstPercentUsed: Optional[float] = Field(
         None,
-        description="Grouped budgets only: the highest group's currentValue / threshold, the figure the per-group alert uses. Null for an ungrouped budget or a zero threshold; 0 when the budget has no groups yet",
+        description="Grouped budgets only: the highest group's currentValue / threshold, the figure the per-group alert uses. A deleted department's group is never the highest. Null for an ungrouped budget or a zero threshold; 0 when the budget has no groups yet or every group is a deleted department",
         examples=[0.9],
     )
 
@@ -12520,19 +13991,29 @@ class EntityModelCostControlResourceRead(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     action: Optional[Action5] = Field(
         ...,
-        description='Enforcement action taken when `hardLimit` is crossed (and rule is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
+        description='Enforcement action taken when `hardLimit` is crossed (and budget is not in shadow mode). Only `BLOCK` and `WARN_ONLY` are accepted on create and update.',
         examples=['BLOCK'],
     )
     aiAnomaly: Optional[LinkedAlertResourceRead] = None
     aiAnomalyId: Optional[str] = Field(
         None,
-        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. Resending the budget's current link is always accepted. Omit a field to keep its current value. Send null to clear it.",
+        description="The id of one active alert of the budget's team to link to this budget. A link only adds that alert's changes to the budget's change history; it does not change when the budget or the alert fires. A login that reads the whole team may always resend the budget's current link. A Department Admin may link no alert: any id they send is refused as a missing one, and they may still clear the link with null. Omit a field to keep its current value. Send null to clear it.",
         examples=['xK9mPq2'],
     )
     changeReason: Optional[constr(max_length=500)] = Field(
         None,
         description='Why you are making this change. Optional plain text, trimmed, up to 500 characters; an empty value means no reason. Write-only: it is never returned on this item. Read it back as `reason` on the change history entries and in the change history CSV export, and as `lastChangeReason` on the change history summary while it is the newest change, where a Member or Department Admin who sees the budget reads it too. A reason sent with a save that changes nothing is dropped, unless the save is recorded anyway because a different person or API key made it.',
         examples=['Raised for the Q4 launch'],
+    )
+    confirmPerson: Optional[str] = Field(
+        None,
+        description="Saves a one-person budget whose person has no recorded spend and is not in the team's directory. Send the person value the 400 PERSON_NOT_RECORDED answer named. Any other value is no confirmation, and it is ignored when the check does not apply. Never stored or returned. Sending it on the first try skips the typo question for that request.",
+        examples=['newhire@acme.com'],
+    )
+    copyDepartmentAdmins: Optional[bool] = Field(
+        None,
+        description="Send the person's department admins one daily summary of the warnings sent to people under this budget, so it has nothing in it while notifyMeasuredPerson is off. The choice is saved now; no message is sent yet. Accepted and kept under the same rules as notifyMeasuredPerson, except that sending true does not need a warning line.",
+        examples=[True],
     )
     created: Optional[str] = Field(
         None,
@@ -12541,63 +14022,73 @@ class EntityModelCostControlResourceRead(BaseModel):
     )
     createdAs: Optional[CreatedAs] = Field(
         None,
-        description='The role the creator acted under. Null with createdBy. A rule created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
+        description='The role the creator acted under. Null with createdBy. A budget created before roles were recorded reads ADMINISTRATOR, the only role that could create one then.',
         examples=['ADMINISTRATOR'],
     )
     createdBy: Optional[str] = Field(
         None,
-        description='Who created this rule: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for rules created before this was recorded. A Member sees the author\'s role, `administrator` or `department admin`, instead of a name; a Department Admin sees the name only on a rule over a department they administer.',
+        description='Who created this budget: the user\'s email address; for an API key, its owner\'s email followed by "via API key" and the key\'s id and name; "Revenium Support" when Revenium staff made the change. Empty for budgets created before this was recorded. A Member or Department Admin sees the same author an administrator sees.',
         examples=['user@example.com'],
     )
     denyMessage: Optional[constr(max_length=2000)] = Field(
         None,
-        description="Optional message you write, shown to the AI agent when this rule blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional message you write, shown to the AI agent when this budget blocks or warns on a request. Revenium's budget gate shows this message to the agent and fills in these placeholders: `{model}`, `{spent}`, `{limit}`, `{window}`, `{percentUsed}`, `{ruleName}`. The action directive shown alongside it is added by Revenium, not this field. Omit a field to keep its current value. Send null to clear it.",
         examples=[
             'Blocked by {ruleName}: {spent} of {limit} used this {window}. Ask the user before retrying.'
         ],
     )
     description: Optional[str] = Field(
         None,
-        description="Optional human-readable description of the rule's purpose. Omit a field to keep its current value. Send null to clear it.",
+        description="Optional human-readable description of the budget's purpose. Omit a field to keep its current value. Send null to clear it.",
         examples=['Caps monthly OpenAI spend for the Growth team'],
     )
     enabled: Optional[bool] = Field(
         None,
-        description='Whether the rule is active. Disabled rules are kept for history but are not evaluated.',
+        description='Whether the budget is active. Disabled budgets are kept for history but are not evaluated.',
         examples=[True],
     )
     filters: Optional[list[CostControlFilterResource]] = Field(
         None,
-        description='Optional filter predicates narrowing which AI metric events the rule applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
+        description='Optional filter predicates narrowing which AI metric events the budget applies to. PATCH: passing an empty list clears all filters; passing a non-empty list replaces the set.',
     )
     groupBy: Optional[GroupBy9] = Field(
         None,
-        description='Optional dimension to partition the rule evaluation (per-model, per-provider, etc.). Omit a field to keep its current value. Send null to clear it.',
-        examples=['MODEL'],
+        description='Optional dimension to enforce the limit separately for each value. Supported: SUBSCRIBER (per person; on any metric other than TOTAL_COST it needs a DEPARTMENT filter) and DEPARTMENT. Leave it unset for one limit shared by everything the budget matches, and use a filter to limit one value. Any other dimension is refused with a 400 that names it, and a budget on a tool metric takes no groupBy. Omit a field to keep its current value. Send null to clear it.',
+        examples=['SUBSCRIBER'],
     )
     hardLimit: Optional[float] = Field(
         None,
-        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the rule is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
+        description="Hard enforcement threshold in the metric's native unit: **dollars** for `metricType=TOTAL_COST` or `TOOL_COST` (e.g. `10` = $10/window), or a whole count for `metricType=TOKEN_COUNT` / `ERROR_COUNT` / etc. When crossed and the budget is not in shadow mode, the declared `action` is executed. Omit a field to keep its current value. Send null to clear it.",
         examples=[10.0],
+    )
+    hardLimitAfter: Optional[float] = Field(
+        None,
+        description='The `hardLimit` a period-only raise returns to at `hardLimitUntil`; null when the limit is permanent.',
+        examples=[100.0],
+    )
+    hardLimitUntil: Optional[AwareDatetime] = Field(
+        None,
+        description='The instant (ISO 8601, UTC) a period-only raise ends; null when the limit is permanent.',
+        examples=['2027-01-01T00:00:00Z'],
     )
     id: Optional[str] = Field(
         None,
-        description='The Revenium-generated identifier of the cost control',
+        description='The Revenium-generated identifier of the budget',
         examples=['jR2kmLs'],
     )
     label: Optional[str] = Field(
         None,
-        description="The rule's label (automatically set to the rule name)",
+        description="The budget's label (automatically set to the budget name)",
         examples=['Monthly OpenAI Cap'],
     )
     locked: Optional[bool] = Field(
         None,
-        description="Present only for a Member or Department Admin. True when the rule binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the rule's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a rule split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a rule a Department Admin may update, which they get whole. It gives `createdBy` and `modifiedBy` as the author's role wherever it may not name them.",
+        description="Present only for a Member or Department Admin. True when the budget binds them but its figure is not theirs to see: a per-person limit on a metric other than cost inside a department, whose total is one person's balance, or a per-department limit on a metric other than cost. Its spend is not shown to them anywhere. False when they may see the budget's spend: in full when every figure on it is theirs, including the total of a shared limit they are under, such as a company-wide limit or a limit on a department above theirs, or only their own rows on a budget split per person or per department. Their answer also leaves out `notificationChannelIds`, `notificationEmails`, `aiAnomaly` and any person a filter names outside their scope, except on a budget a Department Admin may update, which they get whole except for `aiAnomaly`, which is never in their answer. `createdBy` and `modifiedBy` read as an administrator sees them.",
         examples=[True],
     )
     metricType: Optional[MetricType12] = Field(
         ...,
-        description='The AI metric the rule evaluates against',
+        description="The metric the budget evaluates against. The tool metrics count tool events (POST /v2/tool/events) and no AI call: TOOL_CALL_COUNT one per event, TOOL_COST the event's charge in dollars. Every other metric counts AI calls and no tool event. A tool metric counts from the budget's creation, or from its last edit that changed what it counts (its filters or window, also while the budget is paused; switching a paused budget back on keeps its count), not from the start of the window. A budget cannot switch to or from a tool metric. The tool metrics are accepted only for organizations where guardrails on tool calls are switched on, and otherwise saving answers 422.",
         examples=['TOTAL_COST'],
     )
     modifiedAs: Optional[ModifiedAs] = Field(
@@ -12607,20 +14098,40 @@ class EntityModelCostControlResourceRead(BaseModel):
     )
     modifiedBy: Optional[str] = Field(
         None,
-        description='Who last created, changed or deleted this rule, in the same form as createdBy.',
+        description='Who last created, changed or deleted this budget, in the same form as createdBy.',
         examples=['user@example.com via API key 5jW1GD (ci-bot)'],
     )
     name: Optional[str] = Field(
-        ..., description='Display name for this rule', examples=['Monthly OpenAI Cap']
+        ..., description='Display name for this budget', examples=['Monthly OpenAI Cap']
     )
     notificationChannelIds: Optional[list[str]] = Field(
         None,
-        description='Optional notification channels that receive alerts when the rule fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
+        description='Optional notification channels that receive alerts when the budget fires. Use slack:<Slack configuration ID> or webhook:<webhook ID>, from the Slack and webhook settings pages. PATCH: passing an empty list clears all channels; passing a non-empty list replaces the set; omitting the field leaves the persisted set unchanged.',
     )
     notificationEmails: Optional[list[EmailStr]] = Field(
         None,
-        description="Optional email addresses that receive the rule's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode rules email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
+        description="Optional email addresses that receive the budget's warn and block notices, at most 10. Addresses are trimmed and lowercased, and duplicates collapse. Shadow-mode budgets email a preview, as Slack does. PATCH: passing an empty list clears the addresses; passing a non-empty list replaces them; omitting the field or passing JSON `null` leaves them unchanged.",
         max_length=10,
+    )
+    notifyMeasuredPerson: Optional[bool] = Field(
+        None,
+        description='Tell the person this budget measures, by warning them before the limit stops them. The choice is saved now; no message is sent yet. Sending true is accepted only on a blocking budget (or one paused with a warn-only end date) split by person: grouped by SUBSCRIBER, or limiting one named person with a single SUBSCRIBER IS filter, with a warning line below its hard limit; otherwise the request is refused with a 422. On create, omit it to leave it off. On update, omit it to keep the saved value, and send false to turn it off. A saved value is kept through later edits. Nothing is sent while the budget is not a blocking budget split by person with a warning line below its hard limit, or while it is in shadow mode, switched off or paused.',
+        examples=[True],
+    )
+    ownNumbersOnly: Optional[bool] = Field(
+        None,
+        description="Present only when true: the budget gives each person their own number and has no shared amount; a `hardLimit` or `warnThreshold` stored on it is not enforced; each person's own number applies instead. Read-only: a request that sends it is ignored.",
+        examples=[True],
+    )
+    periodEndAction: Optional[PeriodEndAction3] = Field(
+        None,
+        description='What happens at `hardLimitUntil` to a period-only raise; null when the limit is permanent.',
+        examples=['RESTORE_LIMIT'],
+    )
+    periodEndsAt: Optional[AwareDatetime] = Field(
+        None,
+        description="When the rule's current `windowType` period ends (ISO 8601, UTC), which is when a period-only raise made now would return.",
+        examples=['2027-01-01T00:00:00Z'],
     )
     resourceType: Optional[str] = Field(
         None,
@@ -12629,13 +14140,13 @@ class EntityModelCostControlResourceRead(BaseModel):
     )
     shadowMode: Optional[bool] = Field(
         None,
-        description='When true, the rule records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
+        description='When true, the budget records events, sends Slack and email notifications as previews, and blocks nothing; webhooks do not fire. Use it to validate limits before enforcing them.',
         examples=[True],
     )
     team: Optional[ResourceMetadataRead] = None
     teamId: Optional[str] = Field(
         ...,
-        description='The Revenium-generated identifier of the team that owns this rule',
+        description='The Revenium-generated identifier of the team that owns this budget',
         examples=['a91XJp'],
     )
     updated: Optional[str] = Field(
@@ -12643,10 +14154,19 @@ class EntityModelCostControlResourceRead(BaseModel):
         description='The updated timestamp (ISO 8601 extended date-time format)',
         examples=['2026-04-21T00:00:00Z'],
     )
+    warnOnlyUntil: Optional[AwareDatetime] = Field(
+        None,
+        description="The instant (ISO 8601, UTC) a `WARN_ONLY` rule switches back to `BLOCK` by itself; null when it has no end date. Blocking resumes within about two and a half minutes after it. A date shown from it is that instant in UTC. Accepted on update only, when the rule's action after the update is `WARN_ONLY`, the instant is in the future and the rule is a shape that may block. Changing the action to anything else clears it, and the switch back is recorded in the change history as a system change. On create, only null or an omitted field is accepted. Omit a field to keep its current value. Send null to clear it.",
+        examples=['2026-12-01T00:00:00Z'],
+    )
     warnThreshold: Optional[float] = Field(
         None,
-        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST`, whole counts for token/error metrics. Omit a field to keep its current value. Send null to clear it.',
+        description='Optional soft threshold that triggers a warning without blocking. Unit matches `hardLimit`: dollars for `TOTAL_COST` and `TOOL_COST`, whole counts for the other metrics. Omit a field to keep its current value. Send null to clear it.',
         examples=[8.0],
+    )
+    warnings: Optional[list[ResourceWarningRead]] = Field(
+        None,
+        description="Present only on the answer to create and update, and only when this budget needs a warning. NO_SPEND_SEEN_FOR_PERSON means a total-cost budget for one person has no spend recorded under its person value and the value matches no person in the team's directory, so it may never be checked; it clears once spend appears under the value or the person is added to the directory. PERSON_SPEND_NOT_CHECKED means the person's spend could not be read just now, so the budget was saved without the check. Absent when there is nothing to warn about, and on get and list. Always absent while the per-person check is not switched on for the team.",
     )
     windowType: Optional[WindowType] = Field(
         ...,
@@ -12871,7 +14391,7 @@ class EntityModelEnforcementEventResourceRead(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     action: Optional[Action6] = Field(
         None,
-        description='The enforcement action declared by the rule at the time of evaluation. An older rule can report an action that is no longer accepted on create or update; it has no effect.',
+        description='The enforcement action declared by the budget at the time of evaluation. An older budget can report an action that is no longer accepted on create or update; it has no effect.',
         examples=['BLOCK'],
     )
     apiKeyHint: Optional[str] = Field(
@@ -12891,17 +14411,17 @@ class EntityModelEnforcementEventResourceRead(BaseModel):
     )
     groupBy: Optional[GroupBy10] = Field(
         None,
-        description='Which dimension `groupValue` names. Null for a pooled rule, and for events written before this field existed.',
+        description='Which dimension `groupValue` names. Null for a pooled budget, and for events written before this field existed.',
         examples=['SUBSCRIBER'],
     )
     groupLabel: Optional[str] = Field(
         None,
-        description="Display name of the object `groupValue` identifies. On a rule grouped by department this is the department's name. For every other dimension, and whenever the department cannot be resolved (renamed away, deleted, or owned by another team), it repeats `groupValue`, so you can compare the two and show the identifier once. Null exactly when `groupValue` is null. Display only: send `groupValue` back when you filter.",
+        description="Display name of the object `groupValue` identifies. On a budget grouped by department this is the department's name. For every other dimension, and whenever the department cannot be resolved (renamed away, deleted, or owned by another team), it repeats `groupValue`, so you can compare the two and show the identifier once. Null exactly when `groupValue` is null. Display only: send `groupValue` back when you filter.",
         examples=['Data Science'],
     )
     groupValue: Optional[str] = Field(
         None,
-        description='For a rule grouped by subscriber or department, the group this event belongs to: the subscriber key (usually an email address) or the Revenium-generated identifier of the department. Null for a pooled rule, and for events written before this field existed.',
+        description='For a budget grouped by subscriber or department, the group this event belongs to: the subscriber key (usually an email address) or the Revenium-generated identifier of the department. Null for a pooled budget, and for events written before this field existed.',
         examples=['jane@acme.com'],
     )
     id: Optional[str] = Field(
@@ -12915,15 +14435,17 @@ class EntityModelEnforcementEventResourceRead(BaseModel):
         examples=[False],
     )
     label: Optional[str] = Field(
-        None, description='Display label (the rule name when known)'
+        None, description='Display label (the budget name when known)'
     )
     level: Optional[Level] = Field(
         None,
-        description="Which tier of the rule this event records. `HARD` when it records a cap breach, or a would-be breach in shadow mode. `WARN` when it records a warning-line crossing, where nothing was blocked. Warn events are excluded from the endpoint's default listing.",
+        description="Which tier of the budget this event records. `HARD` when it records a limit breach, or a would-be breach in shadow mode. `WARN` when it records a warning-line crossing, where nothing was blocked. Warn events are excluded from the endpoint's default listing.",
         examples=['HARD'],
     )
     metricType: Optional[MetricType13] = Field(
-        None, description='The metric the rule was evaluating', examples=['TOTAL_COST']
+        None,
+        description='The metric the budget was evaluating',
+        examples=['TOTAL_COST'],
     )
     model: Optional[str] = Field(
         None,
@@ -12937,7 +14459,7 @@ class EntityModelEnforcementEventResourceRead(BaseModel):
     )
     outcome: Optional[Outcome] = Field(
         None,
-        description='What this event records having happened, as opposed to `action`, which is the action the rule was configured with. `BLOCKED` when the request was refused, `WARNED` when a warning line was crossed and nothing was refused, and `WOULD_BLOCK` or `WOULD_WARN` when a shadow-mode rule did neither. Null on older events. Use `operation` for those.',
+        description='What this event records having happened, as opposed to `action`, which is the action the budget was configured with. `BLOCKED` when the request was refused, `WARNED` when a warning line was crossed and nothing was refused, and `WOULD_BLOCK` or `WOULD_WARN` when a shadow-mode budget did neither. Null on older events. Use `operation` for those.',
         examples=['BLOCKED'],
     )
     provider: Optional[str] = Field(
@@ -12956,41 +14478,41 @@ class EntityModelEnforcementEventResourceRead(BaseModel):
     )
     ruleDeleted: Optional[bool] = Field(
         None,
-        description='True when the cost control (rule) that `ruleId` names has since been deleted. False when the rule still exists, and false when `ruleId` is null.',
+        description='True when the budget that `ruleId` names has since been deleted. False when the budget still exists, and false when `ruleId` is null.',
         examples=[False],
     )
     ruleId: Optional[str] = Field(
         None,
-        description='Revenium-generated identifier of the cost control this event was produced by. Null when the rule was deleted and could not be matched by name.',
+        description='Revenium-generated identifier of the budget this event was produced by. Null when the budget was deleted and could not be matched by name.',
         examples=['jR2kmLs'],
     )
     ruleName: Optional[str] = Field(
         None,
-        description='Display name of the cost control that was violated.',
+        description='Display name of the budget that was violated.',
         examples=['Monthly OpenAI Cap'],
     )
     subscriberEmail: Optional[str] = Field(
         None,
-        description='Email address of the person the rule was evaluated for. Carried beside `groupValue`, never instead of it, because a subscriber known by an opaque id has that id as the group key and would otherwise appear with no address at all. For a subscriber known only by email, `groupValue` and this field hold the same address, so show it once if you display both. Null on events written before this field existed, and on a request that carried no subscriber email.',
+        description='Email address of the person the budget was evaluated for. Carried beside `groupValue`, never instead of it, because a subscriber known by an opaque id has that id as the group key and would otherwise appear with no address at all. For a subscriber known only by email, `groupValue` and this field hold the same address, so show it once if you display both. Null on events written before this field existed, and on a request that carried no subscriber email.',
         examples=['jane@acme.com'],
     )
     tenantId: Optional[str] = Field(
         None,
-        description='Your account identifier for the request that triggered the rule. On a grouped rule the group is reported separately in `groupValue`.',
+        description='Your account identifier for the request that triggered the budget. On a grouped budget the group is reported separately in `groupValue`.',
     )
     threshold: Optional[float] = Field(
         None,
-        description='The configured hard limit the rule evaluated against',
+        description='The configured hard limit the budget evaluated against',
         examples=[100.0],
     )
     tier: Optional[Tier] = Field(
         None,
-        description='Which line this event crossed: `HARD` for the cap, `WARN` for the warning line. Differs from `level` only when a non-blocking rule crosses its cap: nothing was blocked, so `level` is `WARN`.',
+        description='Which line this event crossed: `HARD` for the limit, `WARN` for the warning line. Differs from `level` only when a non-blocking budget crosses its limit: nothing was blocked, so `level` is `WARN`.',
         examples=['HARD'],
     )
     transactionId: Optional[str] = Field(
         None,
-        description='Identifier of the AI request the rule was evaluated against. An enforced block refuses the request before it is metered, so on such an event this names the request that tripped the rule rather than a stored transaction. Null on events written before this field existed.',
+        description='Identifier of the AI request the budget was evaluated against. An enforced block refuses the request before it is metered, so on such an event this names the request that tripped the budget rather than a stored transaction. Null on events written before this field existed.',
         examples=['a3f1c8e2-5b60-4d19-9a77-0f2b4c6d8e10'],
     )
     updated: Optional[str] = Field(
@@ -13022,22 +14544,6 @@ class EntityModelIngestionFailureResourceRead(BaseModel):
 
 class EntityModelInvoiceResourceRead(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    account: Optional[ResourceMetadataRead] = None
-    accountNumber: Optional[str] = Field(
-        None,
-        description='The account number for the billing account',
-        examples=['ACC-12345'],
-    )
-    accountReliefState: Optional[str] = Field(
-        None,
-        description='The relief state of the billing account indicating if payment relief has been requested or granted',
-        examples=['REQUESTED'],
-    )
-    accountState: Optional[AccountState] = Field(
-        None,
-        description='The current state of the billing account',
-        examples=['ACTIVATED'],
-    )
     created: Optional[str] = Field(
         None,
         description='The creation timestamp in ISO 8601 extended date-time format',
@@ -13113,7 +14619,7 @@ class EntityModelInvoiceResourceRead(BaseModel):
         description='The start date of the billing period covered by this invoice in ISO 8601 extended date-time format',
         examples=['2024-09-01T00:00:00Z'],
     )
-    state: Optional[State2] = Field(
+    state: Optional[State1] = Field(
         None,
         description='The current state of the invoice in its lifecycle',
         examples=['ISSUED'],
@@ -13166,8 +14672,43 @@ class EntityModelInvoiceResourceRead(BaseModel):
     )
 
 
+class EntityModelJobOutcomeMetricResource(BaseModel):
+    field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    active: bool = Field(
+        ...,
+        description='False when this value was later corrected. The correcting value has `active: true` and carries the correction `reason`; it is listed after the value it replaced.',
+        examples=[True],
+    )
+    key: str = Field(
+        ...,
+        description='The metric this value belongs to.',
+        examples=['claims_processed'],
+    )
+    provenance: Provenance2 = Field(
+        ...,
+        description='How the value was established, as you supplied it.',
+        examples=['MEASURED'],
+    )
+    reason: Optional[str] = Field(
+        None,
+        description='The reason supplied with the value. Always set on a correction; a first value carries one only when the caller or an outcome update supplied it.',
+        examples=['recount'],
+    )
+    recordedAt: AwareDatetime = Field(
+        ...,
+        description='The time you supplied with the value, or the time it was recorded when you supplied none. ISO 8601.',
+        examples=['2026-12-01T11:00:00Z'],
+    )
+    recordedBy: str = Field(
+        ..., description='Who recorded the value.', examples=['service:invoice-bot']
+    )
+    source: str = Field(..., description='Where the value came from.', examples=['sdk'])
+    value: float = Field(..., description='The recorded value.', examples=[600])
+
+
 class EntityModelJobResourceRead(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    agent: Optional[JobAgentResourceRead] = None
     agenticJobId: str = Field(
         ...,
         description='Original telemetry job identifier',
@@ -13950,6 +15491,11 @@ class EntityModelUserResourceRead(BaseModel):
         None,
         description='What the signed-in user may see in each of their teams. Present only on the current user (GET /v2/api/users/me).',
     )
+    canAuthorReports: Optional[bool] = Field(
+        None,
+        description='Whether a Read Only user may create saved reports and edit and delete the ones they created. It opens no other write and has no effect on any other role. Only modifiable by Account Administrators; omit it to leave it unchanged.',
+        examples=[False],
+    )
     canViewPromptData: Optional[bool] = Field(
         None,
         description='Whether the user can view captured prompt data (system prompts, messages, and responses). This flag only affects non-admin users; Account Administrators (ROLE_TENANT_ADMIN) have implicit access regardless of this setting. Only modifiable by Account Administrators.',
@@ -13965,6 +15511,7 @@ class EntityModelUserResourceRead(BaseModel):
         description='The ID of the default team to load on login',
         examples=['a91XJp'],
     )
+    department: Optional[UserDepartmentResourceRead] = None
     email: constr(min_length=1) = Field(
         ...,
         description='The email address of the user',
@@ -14066,11 +15613,23 @@ class InvoicePagedModelRead(BaseModel):
 
 
 class FieldEmbedded14(BaseModel):
+    jobOutcomeMetricResourceList: Optional[
+        list[EntityModelJobOutcomeMetricResource]
+    ] = None
+
+
+class JobOutcomeMetricPagedModel(BaseModel):
+    field_embedded: Optional[FieldEmbedded14] = Field(None, alias='_embedded')
+    field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    page: Optional[PageMetadata] = None
+
+
+class FieldEmbedded15(BaseModel):
     jobResourceList: Optional[list[EntityModelJobResourceRead]] = None
 
 
 class JobPagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded14] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded15] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -14081,6 +15640,7 @@ class JobResource(BaseModel):
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    agent: Optional[JobAgentResource] = None
     agenticJobId: str = Field(
         ...,
         description='Original telemetry job identifier',
@@ -14194,6 +15754,7 @@ class JobResourceRead(BaseModel):
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    agent: Optional[JobAgentResourceRead] = None
     agenticJobId: str = Field(
         ...,
         description='Original telemetry job identifier',
@@ -14377,14 +15938,14 @@ class JobTypeEconomicsResource(BaseModel):
     )
 
 
-class FieldEmbedded15(BaseModel):
+class FieldEmbedded16(BaseModel):
     meteringElementDefinitionResourceList: Optional[
         list[EntityModelMeteringElementDefinitionResourceRead]
     ] = None
 
 
 class MeteringElementDefinitionPagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded15] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded16] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -14554,12 +16115,12 @@ class MeteringElementDefinitionResourceWrite(BaseModel):
     )
 
 
-class FieldEmbedded16(BaseModel):
+class FieldEmbedded17(BaseModel):
     organizationResourceList: Optional[list[EntityModelOrganizationResourceRead]] = None
 
 
 class OrganizationPagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded16] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded17] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -14811,6 +16372,21 @@ class OrganizationResourceRead(BaseModel):
         None,
         description="The organization's website URL",
         examples=['https://www.weyland-yutani.com'],
+    )
+
+
+class OrganizationUnpaidTotalResourceRead(BaseModel):
+    """
+    Outstanding invoice balance a consuming organization owes a team
+    """
+
+    organization: Optional[ResourceMetadataRead] = Field(
+        None, description='The consuming organization that owes the balance'
+    )
+    totalAmount: Optional[float] = Field(
+        None,
+        description='Amount still owed in the requested currency: the full total of each unpaid invoice plus the unpaid remainder of each partially paid one. Zero when nothing is outstanding',
+        examples=[1250.0],
     )
 
 
@@ -15179,7 +16755,7 @@ class RatingAggregationRead(BaseModel):
     )
 
 
-class FieldEmbedded19(BaseModel):
+class FieldEmbedded21(BaseModel):
     refundResourceList: Optional[list[EntityModelRefundResourceRead]] = None
 
 
@@ -15188,9 +16764,63 @@ class RefundPagedModelRead(BaseModel):
     Paged model for Refunds
     """
 
-    field_embedded: Optional[FieldEmbedded19] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded21] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
+
+
+class RefundResourceRead(BaseModel):
+    """
+    A refund applied to an invoice
+    """
+
+    field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    amount: float = Field(..., description='The refund amount', examples=[100.0])
+    asset: Optional[ResourceMetadataRead] = None
+    created: Optional[str] = Field(
+        None,
+        description='The creation timestamp in ISO 8601 extended date-time format',
+        examples=['2024-09-01T00:00:00Z'],
+    )
+    createdByUser: Optional[ResourceMetadataRead] = None
+    currency: Currency8 = Field(
+        ..., description='The currency code of the refund amount', examples=['USD']
+    )
+    id: Optional[str] = Field(
+        None, description='The unique identifier of the refund', examples=['3kTMd']
+    )
+    invoice: Optional[ResourceMetadataRead] = None
+    issuedDate: Optional[str] = Field(
+        None,
+        description='The date the refund was applied to an invoice, in ISO 8601 extended date-time format',
+        examples=['2024-09-30T23:59:59Z'],
+    )
+    label: Optional[str] = Field(
+        None,
+        description="The refund's label (automatically derived from the amount and currency)",
+        examples=['Refund 100.00 USD'],
+    )
+    notes: Optional[str] = Field(
+        None,
+        description='Optional notes describing the reason for the refund',
+        examples=['Customer requested a refund'],
+    )
+    product: Optional[ResourceMetadataRead] = None
+    resourceType: Optional[str] = Field(
+        None,
+        description='The type of object (automatically set by the system)',
+        examples=['refund'],
+    )
+    timestamp: Optional[str] = Field(
+        None,
+        description='The timestamp the refund was issued, in ISO 8601 extended date-time format',
+        examples=['2024-09-01T00:00:00Z'],
+    )
+    updated: Optional[str] = Field(
+        None,
+        description='The last update timestamp in ISO 8601 extended date-time format',
+        examples=['2024-09-01T00:00:00Z'],
+    )
 
 
 class SessionAttributionRequest(BaseModel):
@@ -15221,7 +16851,7 @@ class SessionAttributionRequest(BaseModel):
     )
     source: Optional[Source10] = Field(
         None,
-        description="Source coding assistant. Omit to leave the stored source unchanged; a brand-new interval with no source recorded defaults to 'other'.",
+        description="Source coding assistant: claude-code, gemini-cli, codex, cursor, copilot or other. For Cursor, now Grok Build, cursor-ide, CursorIde, grok-build and their spellings are accepted too, in any letter case, and are stored and returned as cursor. Omit to leave the stored source unchanged; a brand-new interval with no source recorded defaults to 'other'.",
         examples=['claude-code'],
     )
     splits: Optional[list[SplitEntry]] = Field(
@@ -15278,32 +16908,32 @@ class SessionAttributionResource(BaseModel):
     workMode: Optional[str] = None
 
 
-class FieldEmbedded20(BaseModel):
+class FieldEmbedded22(BaseModel):
     skillUsageResourceList: Optional[list[EntityModelSkillUsageResourceRead]] = None
 
 
 class SkillUsagePagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded20] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded22] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
 
-class FieldEmbedded21(BaseModel):
+class FieldEmbedded23(BaseModel):
     sourceResourceList: Optional[list[EntityModelSourceResourceRead]] = None
 
 
 class SourcePagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded21] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded23] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
 
-class FieldEmbedded22(BaseModel):
+class FieldEmbedded24(BaseModel):
     subscriberResourceList: Optional[list[EntityModelSubscriberResourceRead]] = None
 
 
 class SubscriberPagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded22] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded24] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -15314,12 +16944,6 @@ class SubscriptionResource(BaseModel):
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    account: Optional[ResourceMetadata] = None
-    accountId: Optional[str] = Field(
-        None,
-        description='The ID of a billing account to link to this subscription. Optional.',
-        examples=['af75417c71d24e708f506596ce5ab675'],
-    )
     additionalInvoiceRecipients: Optional[list[str]] = Field(
         None,
         description="Extra email addresses that receive this subscription's invoices",
@@ -15516,12 +17140,6 @@ class SubscriptionResourceRead(BaseModel):
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    account: Optional[ResourceMetadataRead] = None
-    accountId: Optional[str] = Field(
-        None,
-        description='The ID of a billing account to link to this subscription. Optional.',
-        examples=['af75417c71d24e708f506596ce5ab675'],
-    )
     additionalInvoiceRecipients: Optional[list[str]] = Field(
         None,
         description="Extra email addresses that receive this subscription's invoices",
@@ -15718,12 +17336,6 @@ class SubscriptionResourceWrite(BaseModel):
     """
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    account: Any = None
-    accountId: Optional[str] = Field(
-        None,
-        description='The ID of a billing account to link to this subscription. Optional.',
-        examples=['af75417c71d24e708f506596ce5ab675'],
-    )
     additionalInvoiceRecipients: Optional[list[str]] = Field(
         None,
         description="Extra email addresses that receive this subscription's invoices",
@@ -15914,12 +17526,27 @@ class SubscriptionResourceWrite(BaseModel):
     )
 
 
-class FieldEmbedded24(BaseModel):
+class FieldEmbedded26(BaseModel):
+    changes: Optional[list[ChangeEntryResource]] = None
+
+
+class TeamChangePagedModel(BaseModel):
+    field_embedded: Optional[FieldEmbedded26] = Field(None, alias='_embedded')
+    field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    historyStartsAt: Optional[str] = Field(
+        None,
+        description="When the team's earliest recorded change of the listed item types was saved, independent of the window and the page; null when the team has none",
+        examples=['2026-10-22T21:03:55.120Z'],
+    )
+    page: Optional[PageMetadata] = None
+
+
+class FieldEmbedded27(BaseModel):
     toolEventResourceList: Optional[list[EntityModelToolEventResourceRead]] = None
 
 
 class ToolEventPagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded24] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded27] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -15963,7 +17590,7 @@ class ToolPricingRead(BaseModel):
     Tool pricing configuration
     """
 
-    currency: Optional[Currency10] = Field(
+    currency: Optional[Currency11] = Field(
         'USD', description='Currency code', examples=['USD']
     )
     elements: Optional[list[ToolPricingElementRead]] = Field(
@@ -15971,12 +17598,12 @@ class ToolPricingRead(BaseModel):
     )
 
 
-class FieldEmbedded25(BaseModel):
+class FieldEmbedded28(BaseModel):
     userResourceList: Optional[list[EntityModelUserResourceRead]] = None
 
 
 class UserPagedModelRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded25] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded28] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -16357,6 +17984,7 @@ class VcsPrHealthResponseRead(BaseModel):
         None,
         description="Days without activity after which an open pull request counts as aging. Comes from your team's PR Health settings.",
     )
+    attributionCoverage: Optional[VcsPrAttributionCoverageRead] = None
     causes: Optional[list[VcsPrHealthCauseCountRead]] = Field(
         None,
         description='Open pull request counts per action-queue cause, always all seven causes in queue order. The causes other than AUTOMATION add up to openPrs plus draftPrs, and AUTOMATION equals automationPrs.',
@@ -16411,6 +18039,10 @@ class VcsPrHealthResponseRead(BaseModel):
     startDate: Optional[date_aliased] = Field(
         None,
         description='First day of the requested window (inclusive), as a yyyy-MM-dd date.',
+    )
+    syncScope: Optional[VcsSyncScopeRead] = Field(
+        None,
+        description="What the pull request sync covers for this source, the same object the merged pull request summary returns. When filterActive is true the pull request counts, and so avgCostPerMergedPr, cover only syncedRepositoryCount repositories, because of a repository filter or a GitHub App installed on selected repositories, out of totalRepositoryCount when that is known, while the spend divided by them is the whole team's.",
     )
     totals: Optional[VcsPrHealthTotalsRead] = Field(
         None,
@@ -16477,6 +18109,11 @@ class VcsPrsSummaryResponseRead(BaseModel):
     dailyRows: Optional[list[VcsPrDailyMemberRead]] = Field(
         None,
         description='Per-person rows per day, ISO week or month, depending on granularity. Present only with granularity of day, week or month.',
+    )
+    firstMergedOnByVendor: Optional[dict[str, Any]] = Field(
+        None,
+        description='Present only with includeFirstMergedOnByVendor=true. For each tool in totalPrsMergedByVendor, the first day between startDate and endDate with a merged pull request marked as made with that tool, keyed like totalPrsMergedByVendor. An empty object when no tool is marked in the window, including with groupBy=repository, which does not fill totalPrsMergedByVendor.',
+        examples=[{'ClaudeCode': '2026-10-02'}],
     )
     granularity: Optional[str] = Field(
         None,
@@ -16586,6 +18223,16 @@ class AIAlertResource(BaseModel):
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     anomaly: Optional[AIAnomalyResource] = None
+    changeUnit: Optional[ChangeUnit] = Field(
+        None,
+        description="PERCENT for PERCENT_INCREASE and PERCENT_DECREASE, ABSOLUTE for INCREASES_BY and DECREASES_BY. Stored, not derived, because the rule's operator can be edited later. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.",
+        examples=['PERCENT'],
+    )
+    changeValue: Optional[float] = Field(
+        None,
+        description='Signed change of triggeredValue against previousPeriodValue: percent (current - previous) * 100 / previous, absolute current - previous, 10 places HALF_UP. Negative when the value fell, whatever the operator. Absent on a PERCENT firing whose previous total was zero, so no percent exists. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=[14515.8804340547],
+    )
     created: Optional[str] = Field(
         None,
         description='The creation timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
@@ -16614,6 +18261,26 @@ class AIAlertResource(BaseModel):
         None,
         description="The AI alert's label (automatically set to a constant value)",
         examples=['ai_alert_metadata'],
+    )
+    measuredPeriodEnd: Optional[str] = Field(
+        None,
+        description='End of the current period. On a Model maker threshold firing it is the end of the window whose spend was received by Revenium, excluded. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=['2026-10-07T00:00:00Z'],
+    )
+    measuredPeriodStart: Optional[str] = Field(
+        None,
+        description='Start of the current period; triggeredValue is the total from here to measuredPeriodEnd. On a Model maker threshold firing it is the start of the window whose spend was received by Revenium. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=['2026-10-06T00:00:00Z'],
+    )
+    previousPeriodStart: Optional[str] = Field(
+        None,
+        description='Start of the previous period, which ends at measuredPeriodStart. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=['2026-10-05T00:00:00Z'],
+    )
+    previousPeriodValue: Optional[float] = Field(
+        None,
+        description="The previous period's total the change rule compared, rounded to 10 places, including the cached total when the engine used it. Zero when an absolute rule fired from an empty period, or when a percent rule's previous total rounded to zero at 10 places; changeValue is then absent. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.",
+        examples=[0.11244573],
     )
     resolved: Optional[bool] = Field(
         None, description='Whether the alert has been resolved', examples=[False]
@@ -16635,7 +18302,9 @@ class AIAlertResource(BaseModel):
         examples=['2025-09-01T00:00:00Z'],
     )
     triggeredValue: float = Field(
-        ..., description='The metric value that fired the alert', examples=[125.5]
+        ...,
+        description="The measured value when the alert fired. Threshold rule: the metric over the rule's rolling window ending at the newest usage, a percent for a QUALITY_RATE rule. Model maker threshold rule on a period of an hour or less: the spend received by Revenium between measuredPeriodStart and measuredPeriodEnd. Change rule: the current period's total over measuredPeriodStart to measuredPeriodEnd; the change itself is changeValue. Cumulative or budget rule: the running total since the period started or was last reset. Provider-sourced rule: the value over the provider's synced window.",
+        examples=[125.5],
     )
     updated: Optional[str] = Field(
         None,
@@ -16651,6 +18320,16 @@ class AIAlertResourceRead(BaseModel):
 
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     anomaly: Optional[AIAnomalyResourceRead] = None
+    changeUnit: Optional[ChangeUnit] = Field(
+        None,
+        description="PERCENT for PERCENT_INCREASE and PERCENT_DECREASE, ABSOLUTE for INCREASES_BY and DECREASES_BY. Stored, not derived, because the rule's operator can be edited later. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.",
+        examples=['PERCENT'],
+    )
+    changeValue: Optional[float] = Field(
+        None,
+        description='Signed change of triggeredValue against previousPeriodValue: percent (current - previous) * 100 / previous, absolute current - previous, 10 places HALF_UP. Negative when the value fell, whatever the operator. Absent on a PERCENT firing whose previous total was zero, so no percent exists. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=[14515.8804340547],
+    )
     created: Optional[str] = Field(
         None,
         description='The creation timestamp (ISO 8601 extended date-time format, e.g., 2024-09-01T00:00:00Z)',
@@ -16680,6 +18359,26 @@ class AIAlertResourceRead(BaseModel):
         description="The AI alert's label (automatically set to a constant value)",
         examples=['ai_alert_metadata'],
     )
+    measuredPeriodEnd: Optional[str] = Field(
+        None,
+        description='End of the current period. On a Model maker threshold firing it is the end of the window whose spend was received by Revenium, excluded. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=['2026-10-07T00:00:00Z'],
+    )
+    measuredPeriodStart: Optional[str] = Field(
+        None,
+        description='Start of the current period; triggeredValue is the total from here to measuredPeriodEnd. On a Model maker threshold firing it is the start of the window whose spend was received by Revenium. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=['2026-10-06T00:00:00Z'],
+    )
+    previousPeriodStart: Optional[str] = Field(
+        None,
+        description='Start of the previous period, which ends at measuredPeriodStart. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.',
+        examples=['2026-10-05T00:00:00Z'],
+    )
+    previousPeriodValue: Optional[float] = Field(
+        None,
+        description="The previous period's total the change rule compared, rounded to 10 places, including the cached total when the engine used it. Zero when an absolute rule fired from an empty period, or when a percent rule's previous total rounded to zero at 10 places; changeValue is then absent. Absent on budget firings, on threshold firings other than a Model maker rule, and on change firings recorded before this field existed.",
+        examples=[0.11244573],
+    )
     resolved: Optional[bool] = Field(
         None, description='Whether the alert has been resolved', examples=[False]
     )
@@ -16700,7 +18399,9 @@ class AIAlertResourceRead(BaseModel):
         examples=['2025-09-01T00:00:00Z'],
     )
     triggeredValue: float = Field(
-        ..., description='The metric value that fired the alert', examples=[125.5]
+        ...,
+        description="The measured value when the alert fired. Threshold rule: the metric over the rule's rolling window ending at the newest usage, a percent for a QUALITY_RATE rule. Model maker threshold rule on a period of an hour or less: the spend received by Revenium between measuredPeriodStart and measuredPeriodEnd. Change rule: the current period's total over measuredPeriodStart to measuredPeriodEnd; the change itself is changeValue. Cumulative or budget rule: the running total since the period started or was last reset. Provider-sourced rule: the value over the provider's synced window.",
+        examples=[125.5],
     )
     updated: Optional[str] = Field(
         None,
@@ -16899,6 +18600,10 @@ class BudgetPortfolioItemPagedModel(BaseModel):
     field_embedded: Optional[FieldEmbedded4] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadata] = None
+    periodTotals: Optional[list[BudgetPeriodTotalsResource]] = Field(
+        None,
+        description="Present only on page 0 of a request with periodTotals=true; absent otherwise. One entry per budget period present: spend and limit totals and at-risk and limit-reached counts over every budget the request can read, on every page, not only this page. A dollar covered by two budgets counts in both. Budgets split per group are a separate line with no limit total, because each group has its own limit. The at-risk (70% to 100% used) and limit-reached (over 100%) counts use the same rule as each item's risk.",
+    )
 
 
 class FieldEmbedded5(BaseModel):
@@ -16922,20 +18627,33 @@ class CostControlPagedModelRead(BaseModel):
 
 
 class CoveragePerson(BaseModel):
-    aliases: Optional[list[CoverageAlias]] = None
+    aliases: Optional[list[CoverageAlias]] = Field(
+        None,
+        description="The person's other linked addresses, lower-cased. Each counts toward the person's limits.",
+    )
     department: Optional[CoveragePersonDepartment] = None
     displayName: Optional[str] = None
     email: Optional[str] = None
+    excludedBy: Optional[list[ExcludedByRule]] = Field(
+        None,
+        description='Rules the viewer may see that would reach this person but leave them out by name (a people row `IS_NOT` one of their addresses or ids), so they have no row. Absent when there are none.',
+    )
     identity: Optional[Identity] = Field(
         None,
         description='BARE_IDENTITY: the value matched nobody in the directory, so no department rule can apply.',
     )
-    subscriberIds: Optional[list[str]] = None
+    subscriberIds: Optional[list[str]] = Field(
+        None,
+        description='The subscriber ids the person is metered under, exactly as stored.',
+        examples=[['sub_tomas']],
+    )
 
 
 class CoverageSubjectResource(BaseModel):
     department: Optional[CoverageDepartment] = None
-    notes: Optional[list[Note]] = None
+    notes: Optional[list[Note]] = Field(
+        None, description='Facts about the subject the page shows beside the answer.'
+    )
     person: Optional[CoveragePerson] = None
     query: Optional[str] = Field(
         None,
@@ -16985,7 +18703,14 @@ class EnforcementCoverageResource(BaseModel):
     """
 
     blockedNow: Optional[CoverageBlockedNowResource] = None
-    foldedCounts: Optional[FoldedCounts] = None
+    foldedCounts: Optional[FoldedCounts] = Field(
+        None,
+        description='Rows folded out of the stack: alerts that watch the whole team (administrators and Read Only only) and the SWITCHED_OFF rows.',
+    )
+    linkedRuleHidden: Optional[bool] = Field(
+        None,
+        description='Present only when `rule` was sent: true when that rule applies but the viewer may not see it, so it has no row; false when it has a row, does not apply, or is unknown.',
+    )
     recentChanges: Optional[list[RecentChangeResource]] = Field(
         None,
         description="At most the five newest changes to the stack's rules and their current linked alerts, newest first, from the change history (never from enforcement events); starting states are never listed. Empty when nothing changed.",
@@ -16995,9 +18720,18 @@ class EnforcementCoverageResource(BaseModel):
         None,
         description='Every rule that applies, in display order. The page never re-sorts it.',
     )
-    subject: Optional[CoverageSubjectResource] = None
-    verdict: Optional[CoverageVerdictResource] = None
-    whoCanHelp: Optional[WhoCanHelp] = None
+    subject: Optional[CoverageSubjectResource] = Field(
+        None,
+        description='Who or what was checked, as the read resolved it: `person` set in person mode, `department` in department mode.',
+    )
+    verdict: Optional[CoverageVerdictResource] = Field(
+        None,
+        description='The banner: what blocks now, or why nothing can, and the nearest limit.',
+    )
+    whoCanHelp: Optional[WhoCanHelp] = Field(
+        None,
+        description='Names of the people who may change the rules: never an address, never Revenium staff.',
+    )
 
 
 class FieldEmbedded11(BaseModel):
@@ -17014,12 +18748,6 @@ class EnforcementEventPagedModelRead(BaseModel):
 
 class EntityModelSubscriptionResource(BaseModel):
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
-    account: Optional[ResourceMetadata] = None
-    accountId: Optional[str] = Field(
-        None,
-        description='The ID of a billing account to link to this subscription. Optional.',
-        examples=['af75417c71d24e708f506596ce5ab675'],
-    )
     additionalInvoiceRecipients: Optional[list[str]] = Field(
         None,
         description="Extra email addresses that receive this subscription's invoices",
@@ -17262,12 +18990,24 @@ class EntityModelToolResourceRead(BaseModel):
     )
 
 
-class FieldEmbedded17(BaseModel):
+class FieldEmbedded18(BaseModel):
+    organizationUnpaidTotalResourceList: Optional[
+        list[OrganizationUnpaidTotalResourceRead]
+    ] = None
+
+
+class OrganizationUnpaidTotalPagedModelRead(BaseModel):
+    field_embedded: Optional[FieldEmbedded18] = Field(None, alias='_embedded')
+    field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
+    page: Optional[PageMetadataRead] = None
+
+
+class FieldEmbedded19(BaseModel):
     toolResourceList: Optional[list[EntityModelToolResourceRead]] = None
 
 
 class PagedModelEntityModelToolResourceRead(BaseModel):
-    field_embedded: Optional[FieldEmbedded17] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded19] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadataRead] = None
 
@@ -17316,7 +19056,7 @@ class Plan(BaseModel):
         description='The name of the plan for identification and display purposes',
         examples=['Professional Plan'],
     )
-    period: Optional[Period] = Field(
+    period: Optional[Period1] = Field(
         None,
         description='The billing period unit. Defines the recurring billing cycle (e.g., MONTH for monthly billing). Valid values: DAY, MONTH, YEAR, TEST_MINUTE, TEST_MINUTE_WITH_SYNTHETIC_METERING, NONE. NONE means the plan has no recurring billing cycle: Revenium does not invoice it on a schedule, and a subscription to it cannot be given a future start date. TEST_MINUTE and TEST_MINUTE_WITH_SYNTHETIC_METERING are test periods that run billing on a one-minute cycle so you can check how your bills calculate without waiting for a real period.',
         examples=['MONTH'],
@@ -17389,7 +19129,7 @@ class PlanRead(BaseModel):
         description='The name of the plan for identification and display purposes',
         examples=['Professional Plan'],
     )
-    period: Optional[Period] = Field(
+    period: Optional[Period1] = Field(
         None,
         description='The billing period unit. Defines the recurring billing cycle (e.g., MONTH for monthly billing). Valid values: DAY, MONTH, YEAR, TEST_MINUTE, TEST_MINUTE_WITH_SYNTHETIC_METERING, NONE. NONE means the plan has no recurring billing cycle: Revenium does not invoice it on a schedule, and a subscription to it cannot be given a future start date. TEST_MINUTE and TEST_MINUTE_WITH_SYNTHETIC_METERING are test periods that run billing on a one-minute cycle so you can check how your bills calculate without waiting for a real period.',
         examples=['MONTH'],
@@ -17600,7 +19340,7 @@ class ProductResource(BaseModel):
     )
     sourceIds: Optional[list[str]] = Field(
         None,
-        description='The source IDs associated with the product',
+        description='The source IDs associated with the product. On update, leave it out or send null to keep the current sources, send a list to replace them, or send an empty list to remove them all.',
         examples=[
             ['af75417c71d24e708f506596ce5ab675', 'bf86528d82e54f1a7df96ca7de747786']
         ],
@@ -17811,7 +19551,7 @@ class ProductResourceRead(BaseModel):
     )
     sourceIds: Optional[list[str]] = Field(
         None,
-        description='The source IDs associated with the product',
+        description='The source IDs associated with the product. On update, leave it out or send null to keep the current sources, send a list to replace them, or send an empty list to remove them all.',
         examples=[
             ['af75417c71d24e708f506596ce5ab675', 'bf86528d82e54f1a7df96ca7de747786']
         ],
@@ -17855,12 +19595,12 @@ class ProductResourceRead(BaseModel):
     )
 
 
-class FieldEmbedded23(BaseModel):
+class FieldEmbedded25(BaseModel):
     subscriptionResourceList: Optional[list[EntityModelSubscriptionResource]] = None
 
 
 class SubscriptionPagedModel(BaseModel):
-    field_embedded: Optional[FieldEmbedded23] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded25] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadata] = None
 
@@ -17870,7 +19610,7 @@ class ToolPricing(BaseModel):
     Tool pricing configuration
     """
 
-    currency: Optional[Currency10] = Field(
+    currency: Optional[Currency11] = Field(
         'USD', description='Currency code', examples=['USD']
     )
     elements: Optional[list[ToolPricingElement]] = Field(
@@ -18111,7 +19851,7 @@ class EntityModelProductResource(BaseModel):
     )
     sourceIds: Optional[list[str]] = Field(
         None,
-        description='The source IDs associated with the product',
+        description='The source IDs associated with the product. On update, leave it out or send null to keep the current sources, send a list to replace them, or send an empty list to remove them all.',
         examples=[
             ['af75417c71d24e708f506596ce5ab675', 'bf86528d82e54f1a7df96ca7de747786']
         ],
@@ -18155,12 +19895,12 @@ class EntityModelProductResource(BaseModel):
     )
 
 
-class FieldEmbedded18(BaseModel):
+class FieldEmbedded20(BaseModel):
     productResourceList: Optional[list[EntityModelProductResource]] = None
 
 
 class ProductPagedModel(BaseModel):
-    field_embedded: Optional[FieldEmbedded18] = Field(None, alias='_embedded')
+    field_embedded: Optional[FieldEmbedded20] = Field(None, alias='_embedded')
     field_links: Optional[dict[str, Link]] = Field(None, alias='_links')
     page: Optional[PageMetadata] = None
 
@@ -18206,7 +19946,7 @@ class BudgetProgressItemResponse1(BaseModel):
     Budget progress item response (success or error)
     """
 
-    ok: Literal['0']
+    ok: Literal['BudgetProgressItemSuccess']
 
 
 class BudgetProgressItemResponse2(BaseModel):
@@ -18214,7 +19954,7 @@ class BudgetProgressItemResponse2(BaseModel):
     Budget progress item response (success or error)
     """
 
-    ok: Literal['1']
+    ok: Literal['BudgetProgressItemError']
 
 
 class BudgetProgressItemSuccess(

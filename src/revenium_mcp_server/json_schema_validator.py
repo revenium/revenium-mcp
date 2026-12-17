@@ -8,6 +8,7 @@ from typing import Any, Dict, List
 
 from loguru import logger
 
+from .alert_metrics import BUCKETED_METRICS
 from .alert_operators import (
     CHANGE_OPERATORS,
     FILTER_IN_OPERATOR_NOTE,
@@ -19,9 +20,11 @@ from .common.change_reason import (
     CHANGE_REASON_FIELD,
     change_reason_field_schema,
 )
+from .common.person_confirmation import CONFIRM_PERSON_FIELD, confirm_person_field_schema
 from .common.customer_filters import CUSTOMER_FILTERS_DESCRIPTION
 from .common.subscription_create_fields import UNAPPLIED_DATES_RULE, UNSTORED_FIELDS_RULE
 from .plan_contract import platform_plan_currencies
+from .validators import detection_rule_metrics
 
 # Using custom validation logic for MCP tool parameters
 # This provides better error messages and agent-friendly feedback
@@ -900,6 +903,9 @@ class JSONSchemaValidator:
 
     def _build_alerts_schema(self) -> Dict[str, Any]:
         """Build JSON schema for manage_alerts tool."""
+        # Imported here: the alerts package imports the validators while it loads.
+        from .alerts.update_fidelity import ALERT_FILTER_DIMENSIONS, advertised_metrics  # noqa: PLC0415
+
         return {
             "$schema": "http://json-schema.org/draft-07/schema#",
             "title": "Manage Alerts Parameters",
@@ -998,15 +1004,7 @@ class JSONSchemaValidator:
                                     },
                                     "metric": {
                                         "type": "string",
-                                        "enum": [
-                                            "total_cost",
-                                            "cost_per_transaction",
-                                            "token_count",
-                                            "input_tokens",
-                                            "output_tokens",
-                                            "requests_per_minute",
-                                            "error_rate",
-                                        ],
+                                        "enum": list(detection_rule_metrics()),
                                     },
                                     "operator": {
                                         "type": "string",
@@ -1054,20 +1052,7 @@ class JSONSchemaValidator:
                                 "properties": {
                                     "dimension": {
                                         "type": "string",
-                                        "enum": [
-                                            "PRODUCT",
-                                            "ORGANIZATION",
-                                            "SUBSCRIBER",
-                                            "MODEL",
-                                            "PROVIDER",
-                                            "TASK_TYPE",
-                                            "TRACE_ID",
-                                            "SUBSCRIPTION_ID",
-                                            "PRODUCT_ID",
-                                            "AGENT",
-                                            "SUBSCRIBER_CREDENTIAL_NAME",
-                                            "SUBSCRIBER_CREDENTIAL",
-                                        ],
+                                        "enum": list(ALERT_FILTER_DIMENSIONS),
                                         "description": "Filter dimension to apply",
                                     },
                                     "operator": {
@@ -1107,6 +1092,7 @@ class JSONSchemaValidator:
                             ),
                         },
                         CHANGE_REASON_FIELD: change_reason_field_schema(),
+                        CONFIRM_PERSON_FIELD: confirm_person_field_schema(),
                     },
                     "description": "Alert/anomaly data",
                 },
@@ -1128,20 +1114,7 @@ class JSONSchemaValidator:
                         "properties": {
                             "dimension": {
                                 "type": "string",
-                                "enum": [
-                                    "PRODUCT",
-                                    "ORGANIZATION",
-                                    "SUBSCRIBER",
-                                    "MODEL",
-                                    "PROVIDER",
-                                    "TASK_TYPE",
-                                    "TRACE_ID",
-                                    "SUBSCRIPTION_ID",
-                                    "PRODUCT_ID",
-                                    "AGENT",
-                                    "SUBSCRIBER_CREDENTIAL_NAME",
-                                    "SUBSCRIBER_CREDENTIAL",
-                                ],
+                                "enum": list(ALERT_FILTER_DIMENSIONS),
                                 "description": "Filter dimension to apply",
                             },
                             "operator": {
@@ -1180,18 +1153,7 @@ class JSONSchemaValidator:
                 "query": {"type": "string", "description": "Natural language query for alerts"},
                 "metric": {
                     "type": "string",
-                    "enum": [
-                        "TOTAL_COST",
-                        "COST_PER_TRANSACTION",
-                        "TOKEN_COUNT",
-                        "INPUT_TOKEN_COUNT",
-                        "OUTPUT_TOKEN_COUNT",
-                        "CACHED_TOKEN_COUNT",
-                        "TOKENS_PER_MINUTE",
-                        "REQUESTS_PER_MINUTE",
-                        "ERROR_RATE",
-                        "ERROR_COUNT",
-                    ],
+                    "enum": advertised_metrics(BUCKETED_METRICS),
                     "description": "Metric type for get_examples action",
                 },
                 "anomaly_ids": {

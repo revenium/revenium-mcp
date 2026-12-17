@@ -733,6 +733,22 @@ class TestSubscriptionManagerUpdate:
         sub_manager.update_handler.update_with_merge.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["account", "accountId"])
+    async def test_update_refuses_the_account_fields_the_platform_removed(
+        self, sub_manager, mock_client, field
+    ):
+        sub_manager.update_handler.update_with_merge = AsyncMock(return_value={"id": "sub1"})
+
+        with pytest.raises(ToolError) as exc_info:
+            await sub_manager.update_subscription(
+                {"subscription_id": "sub1", "subscription_data": {"name": "R", field: "acc-1"}}
+            )
+
+        assert exc_info.value.value == [field]
+        assert f"would not store {field}" in str(exc_info.value)
+        sub_manager.update_handler.update_with_merge.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("subscription_data", [[{"name": "R"}], "name=R"])
     async def test_update_whose_data_is_not_an_object_is_refused(
         self, sub_manager, mock_client, subscription_data

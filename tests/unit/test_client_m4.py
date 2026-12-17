@@ -3325,6 +3325,7 @@ class TestJobIdPathsOnTheWire:
             "/outcome/metrics",
             ([{"key": "quality_rate", "value": 0.9}],),
         ),
+        ("get_job_outcome_metrics", "GET", "/outcome/metrics", ()),
     ]
 
     @pytest.mark.asyncio
@@ -3359,6 +3360,101 @@ class TestJobIdPathsOnTheWire:
         assert sent == [
             (method, f"/profitstream/v2/api/jobs/{segment}{suffix}?teamId=team_abc")
         ]
+
+
+class TestJobTransactionsPagingOnTheWire:
+    """get_job_transactions sends the cursor and size it is given, and nothing else."""
+
+    @staticmethod
+    def _recording_client():
+        client = _client()
+        sent = []
+
+        def answer(request):
+            sent.append(dict(request.url.params))
+            return httpx.Response(200, json={"transactions": [], "hasMore": False, "cursor": None})
+
+        client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        return client, sent
+
+    @pytest.mark.asyncio
+    async def test_the_first_page_sends_only_the_team(self):
+        client, sent = self._recording_client()
+
+        await client.get_job_transactions("job_123")
+
+        assert sent == [{"teamId": "team_abc"}]
+
+    @pytest.mark.asyncio
+    async def test_cursor_and_size_are_sent_as_given(self):
+        client, sent = self._recording_client()
+
+        await client.get_job_transactions("job_123", cursor="MTc2NzIyNTYwMDAwMHw0Mg==", size=250)
+
+        assert sent == [{"teamId": "team_abc", "cursor": "MTc2NzIyNTYwMDAwMHw0Mg==", "size": "250"}]
+
+
+class TestJobOutcomeMetricsPagingOnTheWire:
+    """get_job_outcome_metrics reads the job's outcome/metrics path and sends page
+    and size only when it is given them."""
+
+    @staticmethod
+    def _recording_client(content=b'{"page": {"number": 0, "size": 100}}'):
+        client = _client()
+        sent = []
+
+        def answer(request):
+            sent.append((request.method, request.url.path, dict(request.url.params)))
+            return httpx.Response(
+                200, content=content, headers={"Content-Type": "application/json"}
+            )
+
+        client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        return client, sent
+
+    @pytest.mark.asyncio
+    async def test_the_first_page_sends_only_the_team(self):
+        client, sent = self._recording_client()
+
+        await client.get_job_outcome_metrics("job_123")
+
+        assert sent == [
+            ("GET", "/profitstream/v2/api/jobs/job_123/outcome/metrics", {"teamId": "team_abc"})
+        ]
+
+    @pytest.mark.asyncio
+    async def test_page_and_size_are_sent_as_given(self):
+        client, sent = self._recording_client()
+
+        await client.get_job_outcome_metrics("job_123", page=2, size=50)
+
+        assert sent == [
+            (
+                "GET",
+                "/profitstream/v2/api/jobs/job_123/outcome/metrics",
+                {"teamId": "team_abc", "page": "2", "size": "50"},
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_page_zero_is_sent_rather_than_dropped(self):
+        client, sent = self._recording_client()
+
+        await client.get_job_outcome_metrics("job_123", page=0)
+
+        assert sent[0][2] == {"teamId": "team_abc", "page": "0"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("content", "decoded"), [(b"[]", []), (b"null", None)], ids=["array", "null"]
+    )
+    async def test_a_body_that_is_not_an_object_is_returned_uncoerced(self, content, decoded):
+        client, _ = self._recording_client(content)
+
+        body = await client.get_job_outcome_metrics("job_123")
+
+        assert body == decoded
+        assert type(body) is type(decoded)
 
 
 class TestSessionAttributionPathOnTheWire:

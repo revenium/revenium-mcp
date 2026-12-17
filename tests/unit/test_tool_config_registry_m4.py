@@ -1943,6 +1943,26 @@ class TestManageCostControlsJsonPreprocessing:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("sent, expected", [("true", True), ("false", False), (True, True)])
+    async def test_include_notify_only_reaches_the_tool_as_a_boolean(self, sent, expected):
+        registry = _make_registry()
+        registered_fn = await _get_registered_closure(registry, "_register_manage_cost_controls")
+
+        captured_args: dict = {}
+
+        async def fake_execution(tool_name, action, arguments, tool_class):
+            captured_args.update(arguments)
+            return [MagicMock()]
+
+        with patch(
+            "src.revenium_mcp_server.common.tool_execution.standardized_tool_execution",
+            new=fake_execution,
+        ):
+            await registered_fn(action="get_enforcement_rules", include_notify_only=sent)
+
+        assert captured_args["include_notify_only"] is expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sent, expected", [("true", True), ("false", False), (True, True)])
     async def test_include_advisory_reaches_the_tool_as_a_boolean(self, sent, expected):
         registry = _make_registry()
         registered_fn = await _get_registered_closure(registry, "_register_manage_cost_controls")
@@ -3308,6 +3328,43 @@ class TestManageJobsClosureParameters:
 
         assert "session_id" not in captured
 
+    @staticmethod
+    async def _arguments_reaching_the_handler(**call):
+        registry = _make_registry(profile="business")
+        closure = await _get_registered_closure(registry, "_register_manage_jobs")
+        captured: dict = {}
+
+        async def fake_execution(tool_name, action, arguments, tool_class):
+            captured.update(arguments)
+            return [MagicMock()]
+
+        with patch(
+            "src.revenium_mcp_server.common.tool_execution.standardized_tool_execution",
+            new=fake_execution,
+        ):
+            await closure(**call)
+        return captured
+
+    @pytest.mark.asyncio
+    async def test_cursor_and_size_reach_get_job_transactions(self):
+        """FRONT-4529: the next page is read by sending back the cursor an answer gave."""
+        captured = await self._arguments_reaching_the_handler(
+            action="get_job_transactions", job_id="j1", cursor="YWZ0ZXJ8MTAwMA==", size="250"
+        )
+
+        assert captured["cursor"] == "YWZ0ZXJ8MTAwMA=="
+        assert captured["size"] == 250
+
+    @pytest.mark.asyncio
+    async def test_paging_the_caller_did_not_send_is_not_invented(self):
+        """No default page or size is filled in, so get_job_transactions can tell a
+        page the caller asked for from none, and the platform's own size applies."""
+        captured = await self._arguments_reaching_the_handler(
+            action="get_job_transactions", job_id="j1"
+        )
+
+        assert not {"page", "size", "cursor"} & captured.keys()
+
 
 class TestSubscriberCredentialsClosureParameters:
     @pytest.mark.asyncio
@@ -3690,6 +3747,41 @@ class TestManageAlertsProviderAndGroupLimit:
         assert calls[0]["provider"] == "anthropic"
         assert calls[1]["group_limit"] == 10
         assert "provider" not in calls[2] and "group_limit" not in calls[2]
+
+
+class TestAlertsPeriodTotals:
+    """BACK-7509: period_totals reaches get_budget_portfolio, which the read tool serves."""
+
+    @pytest.mark.asyncio
+    async def test_both_alert_tools_declare_it(self):
+        from fastmcp import FastMCP
+
+        mcp = FastMCP("alerts-period-totals")
+        await _make_registry()._register_manage_alerts(mcp)
+        tools = {tool.name: tool for tool in await mcp.list_tools(run_middleware=False)}
+        assert "period_totals" in tools["get_alerts"].parameters["properties"]
+        assert "period_totals" in tools["manage_alerts"].parameters["properties"]
+
+    @pytest.mark.asyncio
+    async def test_a_string_is_read_as_a_boolean_and_absence_sends_nothing(self):
+        registered_fn = await _get_registered_closure(_make_registry(), "_register_manage_alerts")
+        calls: list = []
+
+        async def fake_execution(tool_name, action, arguments, tool_class):
+            calls.append(arguments)
+            return [MagicMock()]
+
+        with patch(
+            "src.revenium_mcp_server.common.tool_execution.standardized_tool_execution",
+            new=fake_execution,
+        ):
+            await registered_fn(action="get_budget_portfolio", period_totals="true")
+            await registered_fn(action="get_budget_portfolio", params={"period_totals": "false"})
+            await registered_fn(action="get_budget_portfolio")
+
+        assert calls[0]["period_totals"] is True
+        assert calls[1]["period_totals"] is False
+        assert "period_totals" not in calls[2]
 
 
 class TestManageAlertsBudgetGroupPages:

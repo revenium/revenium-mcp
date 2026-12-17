@@ -1,6 +1,6 @@
-"""How the MCP groups alert metrics, and the prerequisites ``QUALITY_RATE`` carries.
+"""How the MCP groups alert metrics, shows their figures, and the prerequisites ``QUALITY_RATE`` carries.
 
-Two separate problems live here.
+Three separate problems live here.
 
 **Bucketing.** The capability output groups metrics so an agent can find the one it
 wants. Every site used to derive those groups by substring — ``"RATE" in metric`` meant
@@ -11,7 +11,14 @@ is the explicit mapping that decides instead. :func:`bucket_metrics` falls back 
 old substring heuristic for a name the mapping does not hold, and that catches only a
 name containing one of the :data:`_FALLBACK_SUBSTRINGS`. Any other new metric
 (``REQUEST_COUNT`` would be one, without its entry below) is dropped from the capability
-output until it gets an explicit entry here.
+output until it gets an explicit entry here. ``TOOL_COST`` and ``TOOL_CALL_COUNT`` have a
+bucket of their own rather than joining cost and requests: they count tool events, not AI
+calls, and take their own alert types and scopes (``alerts/update_fidelity.py``).
+
+**Units.** A bucket does not decide how a figure reads. :func:`format_alert_value` prints
+every metric whose name holds ``COST`` in dollars and any other as a plain number, the
+split the platform's own notifications make (``AlertMetricValueFormat.value``, hypercurrent
+``release/v2.29.0``), so ``TOOL_COST`` reads in dollars and ``TOOL_CALL_COUNT`` as a count.
 
 **Prerequisites.** ``QUALITY_RATE`` is not a metric an agent can enable the way it
 enables a cost alert. The platform evaluates it from job outcome facts, not from AI
@@ -53,6 +60,8 @@ every metric ``models.MetricType`` advertises in an explicit bucket here.
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .common.money import render_rounded_amount, render_rounded_dollars
+
 # The metric the platform evaluates from job outcome facts.
 QUALITY_RATE: str = "QUALITY_RATE"
 
@@ -70,32 +79,37 @@ QUALITY_RATE_FILTER_DIMENSION: str = "TASK_TYPE"
 # the platform's IS before the call goes out (see AnomalyManager.create_anomaly).
 EXACT_MATCH_FILTER_OPERATORS: Tuple[str, ...] = ("IS", "EQUALS", "EQUAL")
 
+@dataclass(frozen=True)
+class _MetricBucket:
+    quick_reference_label: str
+    metrics: Tuple[str, ...]
+
+
 # Explicit metric -> bucket mapping. Beats substring matching: ERROR_RATE is a quality
 # metric even though its name carries RATE, and QUALITY_RATE is not a performance metric.
+_BUCKETS: Dict[str, _MetricBucket] = {
+    "cost_metrics": _MetricBucket("cost", ("TOTAL_COST", "COST_PER_TRANSACTION")),
+    "token_metrics": _MetricBucket(
+        "tokens",
+        ("TOKEN_COUNT", "INPUT_TOKEN_COUNT", "OUTPUT_TOKEN_COUNT", "CACHED_TOKEN_COUNT"),
+    ),
+    "performance_metrics": _MetricBucket(
+        "performance", ("TOKENS_PER_MINUTE", "REQUESTS_PER_MINUTE", "REQUEST_COUNT")
+    ),
+    "quality_metrics": _MetricBucket("quality", ("ERROR_RATE", "ERROR_COUNT", QUALITY_RATE)),
+    # ToolMetricVocabulary.countsToolEvents (hypercurrent release/v2.29.0).
+    "tool_metrics": _MetricBucket("tool", ("TOOL_COST", "TOOL_CALL_COUNT")),
+}
+
 METRIC_BUCKETS: Dict[str, Tuple[str, ...]] = {
-    "cost_metrics": (
-        "TOTAL_COST",
-        "COST_PER_TRANSACTION",
-    ),
-    "token_metrics": (
-        "TOKEN_COUNT",
-        "INPUT_TOKEN_COUNT",
-        "OUTPUT_TOKEN_COUNT",
-        "CACHED_TOKEN_COUNT",
-    ),
-    "performance_metrics": (
-        "TOKENS_PER_MINUTE",
-        "REQUESTS_PER_MINUTE",
-        "REQUEST_COUNT",
-    ),
-    "quality_metrics": (
-        "ERROR_RATE",
-        "ERROR_COUNT",
-        QUALITY_RATE,
-    ),
+    name: bucket.metrics for name, bucket in _BUCKETS.items()
 }
 
 BUCKET_NAMES: Tuple[str, ...] = tuple(METRIC_BUCKETS)
+
+BUCKETED_METRICS: Tuple[str, ...] = tuple(
+    metric for metrics in METRIC_BUCKETS.values() for metric in metrics
+)
 
 _BUCKET_BY_METRIC: Dict[str, str] = {
     metric: bucket for bucket, metrics in METRIC_BUCKETS.items() for metric in metrics
@@ -139,6 +153,26 @@ QUALITY_RATE_PREREQUISITES: Tuple[str, ...] = (
 )
 
 
+def is_money_metric(metric: Any) -> bool:
+    """Whether the figures of ``metric`` are dollars."""
+    return "COST" in str(metric or "").upper()
+
+
+def format_alert_value(value: float, metric_type: Any) -> str:
+    """One figure of an alert or budget on ``metric_type``: dollars through render_rounded_dollars
+    (cents from a dollar up, six decimals below); anything else through render_rounded_amount
+    (six decimals, or two significant digits when smaller) with thousands separators.
+
+    No K or M shortening: a $1,023.49 overshoot of a $1,000 limit must not
+    read 1.0K beside "> 1.0K".
+    """
+    if is_money_metric(metric_type):
+        return render_rounded_dollars(value)
+    if float(value).is_integer():
+        return f"{int(value):,}"
+    return render_rounded_amount(value, min_decimals=0, grouped=True)
+
+
 def bucket_metrics(metrics: Iterable[str]) -> Dict[str, List[str]]:
     """Group ``metrics`` into the advertised buckets, explicit mapping first.
 
@@ -152,6 +186,14 @@ def bucket_metrics(metrics: Iterable[str]) -> Dict[str, List[str]]:
         if bucket is not None:
             grouped[bucket].append(metric)
     return grouped
+
+
+def quick_reference_metrics(buckets: Mapping[str, List[str]]) -> Dict[str, List[str]]:
+    """The bucketed metrics under their quick-reference names; a bucket ``buckets`` lacks is empty."""
+    return {
+        bucket.quick_reference_label: list(buckets.get(name, []))
+        for name, bucket in _BUCKETS.items()
+    }
 
 
 def bucket_for_metric(metric: str) -> Optional[str]:

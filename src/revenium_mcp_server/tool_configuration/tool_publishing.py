@@ -15,8 +15,11 @@ from fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from ..common.called_tool import serving_call_to
+from ..common.department_aliases import DEPRECATED_ACTION_ALIASES
 from ..common.error_handling import ErrorCodes, raise_refusal
+from ..common.tool_execution import advertised_actions, refuse_metering_write_for_caller
 from ..common.tool_surface import ToolDomain, ToolSide, domain_for
+from ..tools_decomposed.tool_registry import get_tool_class
 
 EntryPoint = Callable[..., Awaitable[Any]]
 F = TypeVar("F", bound=EntryPoint)
@@ -31,15 +34,29 @@ def annotations_for(domain: ToolDomain, side: ToolSide) -> ToolAnnotations:
     return ToolAnnotations(title=title, destructive_hint=True, open_world_hint=True)
 
 
-def refuse_sibling_action(domain: ToolDomain, side: ToolSide, action: str) -> None:
+async def _domain_advertises_read(domain: ToolDomain, action: str) -> bool:
+    advertised = await advertised_actions(domain.key, get_tool_class(domain.key))
+    # An unreadable action list keeps the redirect, so a real read never runs on the write tool.
+    if not advertised:
+        return True
+    return action in advertised or DEPRECATED_ACTION_ALIASES.get(action) in advertised
+
+
+async def refuse_sibling_action(domain: ToolDomain, side: ToolSide, action: str) -> None:
     """Refuse an action the sibling tool serves, naming that tool.
 
     An action the domain does not advertise is left to its class, which
-    refuses it with the list of actions it accepts.
+    refuses it with the list of actions it accepts. A name that only looks
+    like a read, by its prefix, is redirected only when the domain advertises it.
+    A metering write this server cannot run gets the refusal the sibling would
+    give, not a pointer to it.
     """
     serving_side = domain.serving_side(action)
     if domain.write_name is None or serving_side is None or serving_side is side:
         return
+    if serving_side is ToolSide.READ and not await _domain_advertises_read(domain, action):
+        return
+    await refuse_metering_write_for_caller(domain.key, action, get_tool_class(domain.key))
     tool_name = domain.name_for(side)
     sibling = domain.name_for(serving_side)
     kind = "changes data" if side is ToolSide.READ else "only reads"
@@ -78,7 +95,7 @@ def side_entry_point(
     async def guarded(*args: Any, **kwargs: Any) -> Any:
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        refuse_sibling_action(domain, side, str(bound.arguments.get("action")))
+        await refuse_sibling_action(domain, side, str(bound.arguments.get("action")))
         with serving_call_to(public_name):
             return await entry_point(*args, **kwargs)
 

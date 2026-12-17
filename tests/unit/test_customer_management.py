@@ -46,6 +46,7 @@ from src.revenium_mcp_server.tools_decomposed.customer_management import (
     _format_create_warnings,
     _format_department_removal_text,
     _format_departments_text,
+    auto_generated_customer_data,
     department_id_to_filter_value,
 )
 from src.revenium_mcp_server.tools_decomposed.coding_assistant_billing_fields import (
@@ -67,6 +68,7 @@ from src.revenium_mcp_server.tools_decomposed.pr_health_settings_fields import (
     PR_HEALTH_OMITTED_FIELDS_NOTE,
 )
 from src.revenium_mcp_server.client import ReveniumAPIError
+from src.revenium_mcp_server.common.customer_fields import USER_LAST_NAME_FROM_EMAIL
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
 from src.revenium_mcp_server.common.metadata_format import malformed_metadata_message
 from src.revenium_mcp_server.common.tool_execution import standardized_tool_execution
@@ -796,7 +798,7 @@ class TestSubscriberManagerCreate:
         ],
     )
     async def test_create_subscriber_without_organization_is_refused_not_guessed(
-        self, subscriber_manager, mock_client, listed_organizations, organization_ids
+        self, customer_mgmt, mock_client, listed_organizations, organization_ids
     ):
         mock_client.get_organizations.return_value = {}
         mock_client._extract_embedded_data.return_value = listed_organizations
@@ -804,13 +806,14 @@ class TestSubscriberManagerCreate:
         subscriber_data = {"email": "a.b@example.com", "firstName": "A", "lastName": "B"}
         if organization_ids is not _MISSING:
             subscriber_data["organizationIds"] = organization_ids
-        with patch(
+        with patch.object(customer_mgmt, "get_client", AsyncMock(return_value=mock_client)), patch(
             "src.revenium_mcp_server.tools_decomposed.customer_management.get_config_value",
             return_value=None,
         ):
             with pytest.raises(ToolError) as exc_info:
-                await subscriber_manager.create_subscriber(
-                    {"subscriber_data": subscriber_data}
+                await customer_mgmt.handle_action(
+                    "create",
+                    {"resource_type": "subscribers", "subscriber_data": subscriber_data},
                 )
         message = exc_info.value.message
         assert exc_info.value.error_code == ErrorCodes.VALIDATION_ERROR
@@ -845,17 +848,17 @@ class TestSubscriberManagerCreate:
         assert sent["organizationIds"] == ["org_acme"]
 
     @pytest.mark.asyncio
-    async def test_create_subscriber_without_organizations_is_refused_at_the_manager(
-        self, subscriber_manager, mock_client
+    async def test_create_subscriber_without_organizations_is_refused_before_any_request(
+        self, customer_mgmt, mock_client
     ):
-        """A subscriber with no organizationIds is refused by the manager itself."""
-        with patch(
+        with patch.object(customer_mgmt, "get_client", AsyncMock(return_value=mock_client)), patch(
             "src.revenium_mcp_server.tools_decomposed.customer_management.get_config_value",
             return_value=None,
         ):
             with pytest.raises(ToolError) as exc_info:
-                await subscriber_manager.create_subscriber({
-                    "subscriber_data": {"email": "sub@co.com", "firstName": "S", "lastName": "U"}
+                await customer_mgmt.handle_action("create", {
+                    "resource_type": "subscribers",
+                    "subscriber_data": {"email": "sub@co.com", "firstName": "S", "lastName": "U"},
                 })
             assert "organizationids" in str(exc_info.value).lower()
         mock_client.create_subscriber.assert_not_awaited()
@@ -921,7 +924,7 @@ class TestSubscriberManagerUpdate:
     @pytest.mark.asyncio
     async def test_update_subscriber_missing_id_raises(self, subscriber_manager):
         with pytest.raises(ToolError):
-            await subscriber_manager.update_subscriber({"subscriber_data": {"name": "X"}})
+            await subscriber_manager.update_subscriber({"subscriber_data": {"firstName": "X"}})
 
     @pytest.mark.asyncio
     async def test_update_subscriber_missing_data_raises(self, subscriber_manager):
@@ -1197,7 +1200,7 @@ class TestTeamManagerCreate:
             return_value="owner_1",
         ):
             result = await team_manager.create_team({
-                "team_data": {"name": "Dev Team", "organization_id": "org_1"}
+                "team_data": {"name": "Dev Team"}
             })
         create_data = mock_client.create_team.call_args[0][0]
         assert create_data["teamId"] == "test_team_id_456"
@@ -3825,10 +3828,10 @@ class TestCustomerValidator:
         })
         validator = CustomerValidator(ucm_integration_helper=mock_ucm)
         result = await validator.get_capabilities()
-        # Should override subscriber fields
-        assert result["schemas"]["subscribers"]["required"] == [
-            "email", "firstName", "lastName", "organizationIds", "roles"
-        ]
+        assert result == {
+            "resource_types": ["organizations", "users"],
+            "schemas": {"subscribers": {"required": ["email"]}},
+        }
 
     @pytest.mark.asyncio
     async def test_get_capabilities_ucm_failure_falls_back(self):
@@ -3863,10 +3866,10 @@ class TestCustomerValidator:
         validator = CustomerValidator(ucm_integration_helper=None)
         validator.schema_discovery = mock_schema
         result = await validator.get_capabilities()
-        # Should override subscriber fields even with schema discovery
-        assert result["schemas"]["subscribers"]["required"] == [
-            "email", "firstName", "lastName", "organizationIds", "roles"
-        ]
+        assert result == {
+            "resource_types": ["organizations"],
+            "schemas": {"subscribers": {"required": ["email"]}},
+        }
 
     def test_get_examples_returns_all_examples(self):
         validator = CustomerValidator()
@@ -3955,16 +3958,16 @@ class TestCustomerValidator:
         assert "unavailable" in str(exc_info.value).lower()
 
     @pytest.mark.asyncio
-    async def test_validate_configuration_delegates_to_schema(self):
+    async def test_validate_configuration_takes_the_warnings_from_the_schema(self):
         mock_schema = MagicMock()
-        mock_schema.validate_customer_configuration.return_value = {"valid": True}
+        mock_schema.customer_create_advice.return_value = {"warnings": ["w"], "next_steps": ["s"]}
         validator = CustomerValidator()
         validator.schema_discovery = mock_schema
         result = await validator.validate_configuration("organizations", {"name": "Test"}, dry_run=True)
         assert result["valid"] is True
-        mock_schema.validate_customer_configuration.assert_called_once_with(
-            {"name": "Test"}, "organizations", True
-        )
+        assert result["warnings"] == ["w"]
+        assert result["suggestions"][0]["next_steps"] == ["s"]
+        mock_schema.customer_create_advice.assert_called_once_with({"name": "Test"}, "organizations")
 
 
 class TestListHeadingNamesThePlatformTotal:
@@ -4127,7 +4130,7 @@ class TestCustomerManagementHandleAction:
     @pytest.mark.parametrize("dry_run", [False, True])
     @pytest.mark.parametrize(
         "resource_data",
-        [{"name": "John Doe"}, {"email": None}, {"email": "   "}],
+        [{"firstName": "John", "lastName": "Doe"}, {"email": None}, {"email": "   "}],
     )
     @pytest.mark.parametrize("resource_type", ["users", "subscribers"])
     async def test_name_only_person_create_is_refused_asking_for_an_email(
@@ -4172,7 +4175,10 @@ class TestCustomerManagementHandleAction:
                 await standardized_tool_execution(
                     "manage_customers",
                     "create",
-                    {"resource_type": "users", "resource_data": {"name": "John Doe"}},
+                    {
+                        "resource_type": "users",
+                        "resource_data": {"firstName": "John", "lastName": "Doe"},
+                    },
                     CustomerManagement,
                 )
         assert "email is required" in exc.value.message.lower()
@@ -4732,7 +4738,7 @@ class TestIntrospectionSchemaRequired:
     async def test_resource_data_description_matches_the_server(self, customer_mgmt):
         schema = await customer_mgmt._get_input_schema()
         description = schema["properties"]["resource_data"]["description"]
-        assert "lastName too when" in description
+        assert USER_LAST_NAME_FROM_EMAIL in description
         assert "organizationIds" in description
         assert "auto-generated from it" not in description
         assert "auto-generated from name" not in description
@@ -5259,36 +5265,43 @@ class TestCustomerManagementDepartmentRemovalActions:
 
 class TestCustomerManagementAutoGeneration:
 
-    def test_apply_auto_generation_organizations(self, customer_mgmt):
+    def test_apply_auto_generation_organizations(self):
         """Auto-generation adds currency and types for organizations."""
-        result = customer_mgmt._apply_auto_generation(
-            {"name": "Acme Corp"}, "organizations", {}
+        result = auto_generated_customer_data(
+            {"name": "Acme Corp"}, "organizations"
         )
         assert result["currency"] == "USD"
         assert result["types"] == ["CONSUMER"]
+        assert result["elementDefinitionAutoDiscoveryEnabled"] is True
 
-    def test_apply_auto_generation_users_from_email(self, customer_mgmt):
+    def test_an_explicit_false_auto_discovery_survives_auto_generation(self):
+        result = auto_generated_customer_data(
+            {"name": "Acme Corp", "elementDefinitionAutoDiscoveryEnabled": False}, "organizations"
+        )
+        assert result["elementDefinitionAutoDiscoveryEnabled"] is False
+
+    def test_apply_auto_generation_users_from_email(self):
         """Auto-generation infers firstName/lastName from email."""
-        result = customer_mgmt._apply_auto_generation(
-            {"email": "john.doe@company.com"}, "users", {}
+        result = auto_generated_customer_data(
+            {"email": "john.doe@company.com"}, "users"
         )
         assert result["firstName"] == "John"
         assert result["lastName"] == "Doe"
         assert result["roles"] == ["ROLE_API_CONSUMER"]
 
-    def test_apply_auto_generation_subscribers_from_email(self, customer_mgmt):
+    def test_apply_auto_generation_subscribers_from_email(self):
         """Auto-generation infers name fields for subscribers too."""
-        result = customer_mgmt._apply_auto_generation(
-            {"email": "jane.smith@co.com"}, "subscribers", {}
+        result = auto_generated_customer_data(
+            {"email": "jane.smith@co.com"}, "subscribers"
         )
         assert result["firstName"] == "Jane"
         assert result["lastName"] == "Smith"
 
 
     @pytest.mark.parametrize("resource_type", ["users", "subscribers"])
-    def test_one_word_email_invents_no_last_name(self, customer_mgmt, resource_type):
-        result = customer_mgmt._apply_auto_generation(
-            {"email": "solo@example.com"}, resource_type, {}
+    def test_one_word_email_invents_no_last_name(self, resource_type):
+        result = auto_generated_customer_data(
+            {"email": "solo@example.com"}, resource_type
         )
         assert "lastName" not in result
         assert result["firstName"] == "Solo"
@@ -5493,7 +5506,7 @@ class TestCreateTeamWarningCallout:
                 "create",
                 {
                     "resource_type": "teams",
-                    "resource_data": {"name": "Engineering", "organizationId": "org_1"},
+                    "resource_data": {"name": "Engineering"},
                 },
             )
         assert isinstance(result[0], TextContent)
@@ -5667,7 +5680,7 @@ class TestWarningFieldsCannotFabricateLines:
                 "create",
                 {
                     "resource_type": "teams",
-                    "resource_data": {"name": "Engineering", "organizationId": "org_1"},
+                    "resource_data": {"name": "Engineering"},
                 },
             )
         text = result[0].text

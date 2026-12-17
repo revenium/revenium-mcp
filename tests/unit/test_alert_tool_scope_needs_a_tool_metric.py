@@ -11,9 +11,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from src.revenium_mcp_server.alert_metrics import BUCKETED_METRICS
 from src.revenium_mcp_server.alerts import update_fidelity
 from src.revenium_mcp_server.alerts.update_fidelity import TOOL_DIMENSION_METRICS
-from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
+from src.revenium_mcp_server.capability_manager.discovery import CapabilityDiscovery
+from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
+from src.revenium_mcp_server.models import MetricType
+from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery, get_alert_metrics_capabilities
+from src.revenium_mcp_server.schema_discovery import SchemaDiscoveryEngine
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, answer, threshold_alert
 
@@ -92,6 +97,14 @@ def no_tool_metric_accepted(monkeypatch):
 
 
 @pytest.fixture
+def only_tool_cost_accepted(monkeypatch):
+    accepted = tuple(
+        metric for metric in update_fidelity.platform_metric_types() if metric != "TOOL_CALL_COUNT"
+    )
+    monkeypatch.setattr(update_fidelity, "platform_metric_types", lambda: accepted)
+
+
+@pytest.fixture
 def tool_metrics_accepted(monkeypatch):
     accepted = (*update_fidelity.platform_metric_types(), *TOOL_DIMENSION_METRICS)
     monkeypatch.setattr(update_fidelity, "platform_metric_types", lambda: accepted)
@@ -149,11 +162,50 @@ async def _tool_guidance():
     return "\n".join(block.text for block in capabilities), schema_note
 
 
+def _common_patterns():
+    return (
+        AlertSchemaDiscovery().get_agent_friendly_summary()["common_patterns"],
+        SchemaDiscoveryEngine().get_agent_friendly_summary("anomalies")["common_patterns"],
+    )
+
+
+TOOL_RULE_GUIDANCE = (
+    "count tool events, not AI calls",
+    '"metricType": "TOOL_COST"',
+    '"metricType": "TOOL_CALL_COUNT"',
+    "The rules of a tool rule are under TOOL_COST and TOOL_CALL_COUNT above",
+)
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_tool_metric_accepted")
 async def test_the_guidance_says_no_tool_rule_can_be_made_while_no_tool_metric_is_accepted():
     for text in await _tool_guidance():
         assert "so a TOOL rule can be neither created nor updated through the MCP" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture", ["no_tool_metric_accepted", "only_tool_cost_accepted"])
+async def test_no_tool_rule_guidance_is_published_while_a_tool_metric_is_not_accepted(request, fixture):
+    request.getfixturevalue(fixture)
+
+    for text in await _tool_guidance():
+        for guidance in TOOL_RULE_GUIDANCE:
+            assert guidance not in text
+    for patterns in _common_patterns():
+        assert "tool_usage_monitoring" not in patterns
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("tool_metrics_accepted")
+async def test_the_tool_rule_guidance_is_published_once_the_tool_metrics_are_accepted():
+    capabilities, schema_note = await _tool_guidance()
+
+    for guidance in TOOL_RULE_GUIDANCE:
+        assert guidance in capabilities
+    assert "count tool events, not AI calls" in schema_note
+    for patterns in _common_patterns():
+        assert "count tool events, not AI calls" in patterns["tool_usage_monitoring"]["description"]
 
 
 @pytest.mark.asyncio
@@ -163,3 +215,95 @@ async def test_the_guidance_stops_saying_no_tool_rule_can_be_made_once_a_tool_me
         assert "only on a TOOL_COST or TOOL_CALL_COUNT rule" in text
         assert "not in the metric list" not in text
         assert "neither created nor updated" not in text
+
+
+ADVERTISED_TOOL_METRICS = {
+    "no_tool_metric_accepted": (),
+    "only_tool_cost_accepted": ("TOOL_COST",),
+    "tool_metrics_accepted": TOOL_DIMENSION_METRICS,
+}
+NON_TOOL_METRICS = {metric.value for metric in MetricType} - set(TOOL_DIMENSION_METRICS)
+NON_TOOL_BUCKETED_METRICS = set(BUCKETED_METRICS) - set(TOOL_DIMENSION_METRICS)
+
+
+async def _published_metrics():
+    """Every metric list a capability, schema or summary answer publishes, and its tool bucket."""
+    discovered = await CapabilityDiscovery._discover_alert_capabilities(CapabilityDiscovery.__new__(CapabilityDiscovery))
+    capabilities = {
+        "AlertSchemaDiscovery": AlertSchemaDiscovery().get_capabilities()["metrics"],
+        "SchemaDiscoveryEngine": SchemaDiscoveryEngine().get_capabilities("anomalies")["metrics"],
+        "CapabilityDiscovery": discovered["metrics"],
+        "get_alert_metrics_capabilities": await get_alert_metrics_capabilities(),
+    }
+    lists = {name: (metrics["all"], NON_TOOL_METRICS) for name, metrics in capabilities.items()}
+    lists["get_examples metric"] = (
+        JSONSchemaValidator()._build_alerts_schema()["properties"]["metric"]["enum"],
+        NON_TOOL_BUCKETED_METRICS,
+    )
+    buckets = {name: metrics["tool_metrics"] for name, metrics in capabilities.items()}
+    buckets["AlertSchemaDiscovery summary"] = (
+        AlertSchemaDiscovery().get_agent_friendly_summary()["quick_reference"]["available_metrics"]["tool"]
+    )
+    buckets["SchemaDiscoveryEngine summary"] = (
+        SchemaDiscoveryEngine().get_agent_friendly_summary("anomalies")["quick_reference"]["available_metrics"]["tool"]
+    )
+    return lists, buckets
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture", sorted(ADVERTISED_TOOL_METRICS))
+async def test_the_metric_lists_name_only_the_tool_metrics_the_server_accepts(request, fixture):
+    request.getfixturevalue(fixture)
+    advertised = list(ADVERTISED_TOOL_METRICS[fixture])
+
+    lists, buckets = await _published_metrics()
+
+    for name, (metrics, others) in lists.items():
+        assert [metric for metric in metrics if metric in TOOL_DIMENSION_METRICS] == advertised, name
+        assert {metric for metric in metrics if metric not in TOOL_DIMENSION_METRICS} == others, name
+    for name, bucket in buckets.items():
+        assert bucket == advertised, name
+
+
+async def _parameter_reference():
+    schema = await _tools(FakeAnomalyPlatform())._get_input_schema()
+    return schema["properties"]["metricType"]["description"]
+
+
+async def _valid_metrics_limitation():
+    capabilities = await _tools(FakeAnomalyPlatform())._get_tool_capabilities()
+    (line,) = [
+        limitation
+        for capability in capabilities
+        for limitation in capability.limitations
+        if limitation.startswith("Valid metrics: ")
+    ]
+    return line.removeprefix("Valid metrics: ").split(", ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fixture", sorted(ADVERTISED_TOOL_METRICS))
+async def test_the_metric_references_name_only_the_tool_metrics_the_server_accepts(request, fixture):
+    request.getfixturevalue(fixture)
+    advertised = ADVERTISED_TOOL_METRICS[fixture]
+
+    reference = await _parameter_reference()
+    valid_metrics = await _valid_metrics_limitation()
+    capabilities, _ = await _tool_guidance()
+
+    assert "TOTAL_COST, COST_PER_TRANSACTION, TOKEN_COUNT, ERROR_RATE, QUALITY_RATE" in reference
+    assert set(valid_metrics) - set(TOOL_DIMENSION_METRICS) == NON_TOOL_METRICS
+    for metric in TOOL_DIMENSION_METRICS:
+        assert (metric in reference) == (metric in advertised), metric
+        assert (metric in valid_metrics) == (metric in advertised), metric
+        assert (f"- **{metric}**" in capabilities) == (metric in advertised), metric
+    has_section = advertised == TOOL_DIMENSION_METRICS
+    assert ("see TOOL_COST and TOOL_CALL_COUNT in get_capabilities" in reference) == has_section
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("only_tool_cost_accepted")
+async def test_no_answer_names_the_tool_metric_the_server_does_not_accept():
+    for text in await _tool_guidance():
+        assert "TOOL_CALL_COUNT" not in text
+        assert "only on a TOOL_COST rule" in text

@@ -13,6 +13,7 @@ from loguru import logger
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
 from ..common.error_handling import raise_unknown_action_error
+from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..introspection.metadata import ToolCapability, ToolType
 from .slack_configuration_management import SlackConfigurationManagement
 from .slack_oauth_workflow import SlackOAuthWorkflow
@@ -281,7 +282,10 @@ All actions support the same parameters as their original tools for 100% compati
                 name="Configuration Management",
                 description="Manage Slack workspace configurations and default settings",
                 parameters={
-                    "list_configurations": {"page": "int", "size": "int"},
+                    "list_configurations": {
+                        "page": "int (0-based)",
+                        "size": f"int (1 to {PLATFORM_MAX_PAGE_SIZE})",
+                    },
                     "get_configuration": {"config_id": "str"},
                     "set_default_configuration": {"config_id": "str"},
                     "get_default_configuration": {},

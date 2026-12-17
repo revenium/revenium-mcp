@@ -2,8 +2,9 @@
 
 The platform's Dimension enum gained MODEL_MAKER and TOOL; alerts take both and still
 refuse JOB_TYPE. How a TOOL row fits the rule's metric is in
-test_alert_tool_scope_needs_a_tool_metric.py (BACK-6961). The rule list's metricType
-parameter is new in the same release; an older platform ignores it.
+test_alert_tool_scope_needs_a_tool_metric.py (BACK-6961) and test_alert_tool_metrics.py
+(BACK-6318). The rule list's metricType parameter is new in the same release; an older
+platform ignores it.
 """
 
 from unittest.mock import AsyncMock
@@ -17,8 +18,6 @@ from src.revenium_mcp_server.alerts.update_fidelity import (
     ALERT_FILTER_DIMENSIONS,
     MODEL_MAKER_KEYS,
     MODEL_MAKER_OPERATORS,
-    TOOL_DIMENSION_METRICS,
-    platform_metric_types,
 )
 from src.revenium_mcp_server.common.creator_filter import NAME_SEARCH_NARROWING, no_rule_by_creator
 from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
@@ -130,23 +129,6 @@ class TestMakerAndToolDimensions:
         assert platform.created_bodies == []
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("metric", TOOL_DIMENSION_METRICS)
-    async def test_a_tool_rule_is_refused_before_the_request_while_its_metric_is_not_accepted(
-        self, metric
-    ):
-        platform = FakeAnomalyPlatform()
-
-        flagged, text = await answer(
-            _tools(platform).handle_action(
-                "create", {"anomaly_data": {**NEW_RULE, "metricType": metric, "groupBy": "TOOL"}}
-            )
-        )
-
-        assert flagged
-        assert f"metricType {metric} is not a metric the platform has" in text
-        assert platform.created_bodies == []
-
-    @pytest.mark.asyncio
     async def test_capabilities_teach_the_model_maker_operators_and_keys(self):
         text = "\n".join(
             block.text
@@ -173,13 +155,6 @@ class TestMakerAndToolDimensions:
         assert "JOB_TYPE" in text
         assert "MODEL_MAKER" in text and "TOOL" in text
         assert platform.created_bodies == []
-
-
-def test_the_tool_note_holds_only_while_no_tool_metric_is_accepted():
-    assert not set(TOOL_DIMENSION_METRICS) & set(platform_metric_types()), (
-        "TOOL_COST or TOOL_CALL_COUNT reached the metric list: TOOL rules can now be "
-        "created, so rewrite the CHANGELOG entry that says they cannot"
-    )
 
 
 class TestPublishedFilterDimensions:

@@ -105,11 +105,11 @@ def create_standardized_tool_execution() -> Callable[..., Any]:
         Returns:
             Tool execution result
         """
-        from ..tools_decomposed.tool_registry import _get_tool_class
+        from ..tools_decomposed.tool_registry import get_tool_class
 
         try:
             # Get tool class from registry
-            tool_class = _get_tool_class(tool_name)
+            tool_class = get_tool_class(tool_name)
             if not tool_class:
                 raise ValueError(f"Tool class not found for {tool_name}")
 

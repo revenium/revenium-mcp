@@ -27,6 +27,7 @@ from ..common.error_handling import (
     raise_unknown_action_error,
 )
 from ..common.formatting import format_page_count_heading
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
 from ..common.sample_coverage import platform_total
 from ..common.tool_surface import tool_call
 from ..common.validation import (
@@ -58,6 +59,8 @@ INLINE_LIST_CAP = 50
 # 255-character cap.
 AGENT_DESCRIPTION_MAX_CHARS = 1024
 AGENT_METADATA_MAX_BYTES = 8192
+
+AGENT_FIELDS = ResourceFields("an agent", "AgentResource")
 
 # snake_case filter name -> camelCase query parameter, bounded to what the
 # endpoint applies. AgentController.list (hypercurrent origin/develop, re-read
@@ -236,6 +239,7 @@ class AgentManager:
                     ),
                 },
             )
+        AGENT_FIELDS.refuse_unknown(agent_data, container="agent_data")
         if not agent_data.get("telemetryKey"):
             raise create_structured_missing_parameter_error(
                 parameter_name="agent_data.telemetryKey",
@@ -290,6 +294,7 @@ class AgentManager:
                 action="update agent",
                 examples={"usage": "update(agent_id='agt_123', agent_data={'displayName': 'New Name'})"},
             )
+        AGENT_FIELDS.refuse_unknown(agent_data, container="agent_data")
         current = await self.get_agent({"agent_id": agent_id})
         merged = {
             field: current[field]
@@ -631,7 +636,7 @@ class AgentManagement(ToolBase):
                 },
                 "agent_data": {
                     "type": "object",
-                    "description": "Agent data for create or update operations",
+                    "description": "Agent data for create or update operations. " + UNKNOWN_FIELDS_NOTE,
                     "properties": {
                         "telemetryKey": {
                             "type": "string",
@@ -750,7 +755,7 @@ class AgentManagement(ToolBase):
                     "create": {
                         "agent_data": (
                             "dict (required: telemetryKey; optional: displayName, description, "
-                            "metadata, ownerId)"
+                            "metadata, ownerId). " + UNKNOWN_FIELDS_NOTE
                         )
                     },
                     "update": {
@@ -758,7 +763,7 @@ class AgentManagement(ToolBase):
                         "agent_data": (
                             "dict (telemetryKey merged from current resource when omitted; "
                             "description and metadata are sent as-is - omit to leave unchanged, "
-                            "'' clears description, null clears metadata)"
+                            "'' clears description, null clears metadata). " + UNKNOWN_FIELDS_NOTE
                         ),
                     },
                     "delete": {"agent_id": "str"},

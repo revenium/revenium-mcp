@@ -29,6 +29,7 @@ from ..common.change_reason import (
 from ..common.slack_configuration_lookup import slack_configuration_absent
 from ..common.creator_filter import no_rule_by_creator
 from ..common.unapplied_filter import unapplied_filter_note
+from ..common.person_confirmation import CONFIRM_PERSON_FIELD, caller_confirm_person
 from ..common.error_handling import (
     ToolError,
     ErrorCodes,
@@ -40,7 +41,7 @@ from ..error_handlers import (
     validate_anomaly_id,
 )
 from ..exceptions import AnomalyNotFoundError, ValidationError
-from ..alert_metrics import check_metric_rules
+from ..alert_metrics import check_metric_rules, format_alert_value
 from ..alert_operators import (
     ACCEPTED_OPERATORS,
     CHANGE_OPERATORS,
@@ -51,9 +52,9 @@ from ..alert_operators import (
     rejected_operator_message,
     threshold_is_percentage,
 )
-from .alert_manager import format_alert_value
 from ..validators import InputValidator
 from .anomaly_inventory import read_every_anomaly
+from .rule_notices import rule_notices_block, rule_notices_rows
 from .rule_metric_filter import (
     RULE_LIST_NARROWING,
     RULE_METRIC_FILTER_FIELD,
@@ -66,18 +67,24 @@ from .notification_recipients import (
     update_recipients,
 )
 from .update_fidelity import (
+    RECOMPUTED_ALERT_FIELDS,
+    WRITE_ONLY_ALERT_FIELDS,
     ordered_periods_for,
     refuse_negative_threshold,
     refuse_platform_rule_breach,
     refuse_unknown_data_source,
     refuse_update_rule_breach,
     refuse_unsupported_alert_fields,
+    refuses_tool_metrics_for_the_organization,
     resolve_update_period,
     threshold_number,
     verify_update_applied,
+    without_recomputed_fields,
 )
 
-_RESOLVED_AFTER_CONVERSION = frozenset(RECIPIENT_FIELDS) | {"period", CHANGE_REASON_FIELD}
+_RESOLVED_AFTER_CONVERSION = frozenset(RECIPIENT_FIELDS) | {"period"} | WRITE_ONLY_ALERT_FIELDS
+
+_NOT_PASSED_THROUGH = _RESOLVED_AFTER_CONVERSION | RECOMPUTED_ALERT_FIELDS
 
 # Fields every stored alert carries; an update may change them but never empty them.
 _REQUIRED_UPDATE_FIELDS = frozenset(
@@ -127,11 +134,12 @@ class UpdatePlan:
 
     @property
     def changes_only_the_reason(self) -> bool:
-        """Whether the update sends a change reason and every other field it sends is already stored."""
+        """Whether the update sends a change reason and every other field it sends, apart from
+        the write-only ones (``WRITE_ONLY_ALERT_FIELDS``), is already stored."""
         return CHANGE_REASON_FIELD in self.changes and all(
             self.stored.get(field) == value
             for field, value in self.changes.items()
-            if field != CHANGE_REASON_FIELD
+            if field not in WRITE_ONLY_ALERT_FIELDS
         )
 
 
@@ -231,6 +239,10 @@ def _is_client_error(error: Exception) -> bool:
     return isinstance(error, ReveniumAPIError) and 400 <= (error.status_code or 0) < 500
 
 
+def _carries_platform_error_codes(error: Exception) -> bool:
+    return isinstance(error, ReveniumAPIError) and error.lists_coded_errors
+
+
 async def _slack_configuration_found(client: ReveniumClient, config_id: str) -> Optional[bool]:
     """True or False when the lookup settles it, None when it fails for another reason."""
     try:
@@ -247,10 +259,16 @@ async def _refuse_unknown_slack_configuration(
 
     The platform answers a bad id in slackConfigurations on the anomaly endpoint, so the
     client's message names the alert's id instead. Returns when the lookups cannot show
-    a missing configuration, and the caller re-raises its original error.
+    a missing configuration, or when the refusal already states its own reason, and the
+    caller re-raises its original error.
     """
     slack_ids = body.get("slackConfigurations") or []
-    if not slack_ids or not _is_client_error(error):
+    if (
+        not slack_ids
+        or not _is_client_error(error)
+        or refuses_tool_metrics_for_the_organization(error)
+        or _carries_platform_error_codes(error)
+    ):
         return
     found = {config_id: await _slack_configuration_found(client, config_id) for config_id in slack_ids}
     missing = [config_id for config_id, exists in found.items() if exists is False]
@@ -281,10 +299,14 @@ async def put_anomaly(
 ) -> Dict[str, Any]:
     """PUT an alert body; a refusal over a Slack configuration this organization lacks names it.
 
-    Only the Slack ids in ``blamable`` (the whole body by default) are looked up.
+    The body is sent without the fields the platform recomputes (``RECOMPUTED_ALERT_FIELDS``),
+    which a body built from a read of the alert carries. Only the Slack ids in ``blamable``
+    (the whole body by default) are looked up.
     """
     try:
-        updated: Dict[str, Any] = await client.update_anomaly(anomaly_id, body)
+        updated: Dict[str, Any] = await client.update_anomaly(
+            anomaly_id, without_recomputed_fields(body)
+        )
     except Exception as e:
         await _refuse_unknown_slack_configuration(client, body if blamable is None else blamable, e, verb)
         raise
@@ -471,6 +493,7 @@ class AnomalyManager:
                 f"{filter_summary}"
                 f"{persistence_info}\n"
                 f"  • Notifications: {notification_summary}"
+                f"{rule_notices_rows(anomaly)}"
             )
             anomaly_list.append(anomaly_text)
 
@@ -572,6 +595,7 @@ class AnomalyManager:
             f"**Description:** {anomaly.get('description', 'No description')}\n"
             f"**Created:** {anomaly.get('createdAt', anomaly.get('created', 'N/A'))}\n"
             f"**Updated:** {anomaly.get('updatedAt', anomaly.get('updated', 'N/A'))}"
+            f"{rule_notices_block(anomaly)}"
             f"{rules_text}"
             f"{thresholds_text}"
             f"{filters_text}"
@@ -806,6 +830,7 @@ class AnomalyManager:
             refuse_platform_rule_breach(anomaly_data)
         validated_data = self.validate_anomaly_payload(anomaly_data)
         change_reason = self._caller_change_reason(anomaly_data)
+        confirm_person = caller_confirm_person(anomaly_data)
 
         # Convert to API format (only if we have detection_rules, otherwise use direct format)
         if "detection_rules" in validated_data:
@@ -855,6 +880,8 @@ class AnomalyManager:
         refuse_negative_threshold(api_data.get("threshold"))
         if change_reason is not None:
             api_data[CHANGE_REASON_FIELD] = change_reason
+        if confirm_person is not None:
+            api_data[CONFIRM_PERSON_FIELD] = confirm_person
         return api_data
 
     @staticmethod
@@ -899,7 +926,8 @@ class AnomalyManager:
             logger.error(f"Failed to create anomaly: {e}")
             await _refuse_unknown_slack_configuration(client, api_data, e, "created")
             # DEBUG: Log additional context for JSON format errors
-            if "json" in str(e).lower() or "format" in str(e).lower():
+            mentions_format = "json" in str(e).lower() or "format" in str(e).lower()
+            if mentions_format and not _carries_platform_error_codes(e):
                 logger.error(f"JSON format error context - API data was: {json.dumps(api_data, indent=2, default=str)}")
 
                 # Create a proper ToolError following the error handling architecture
@@ -938,6 +966,7 @@ class AnomalyManager:
             f"**Check Frequency:** {created_anomaly.get('periodDuration', 'N/A')}\n"
             f"**Enabled:** {'Yes' if created_anomaly.get('enabled', True) else 'No'}\n"
             f"**Created:** {created_anomaly.get('createdAt', created_anomaly.get('created', 'N/A'))}"
+            f"{rule_notices_block(created_anomaly)}"
         )
 
         # Add frequency information if available
@@ -987,6 +1016,7 @@ class AnomalyManager:
         refuse_unsupported_alert_fields(update_data, "updated")
         refuse_unknown_data_source(update_data)
         change_reason = self._caller_change_reason(update_data)
+        confirm_person = caller_confirm_person(update_data)
 
         logger.info(f"Updating anomaly: {anomaly_id}")
 
@@ -999,7 +1029,7 @@ class AnomalyManager:
         # Handle field name conversions for user-friendly field names
         converted_updates: Dict[str, Any] = {}
         for key, value in update_data.items():
-            if key in _RESOLVED_AFTER_CONVERSION or _changes_nothing(key, value):
+            if key in _NOT_PASSED_THROUGH or _changes_nothing(key, value):
                 continue
             if key in _REQUIRED_UPDATE_FIELDS:
                 refuse_clearing_required_field(key, value)
@@ -1146,6 +1176,8 @@ class AnomalyManager:
         self._convert_period(update_data, converted_updates, current_anomaly)
         if change_reason is not None:
             converted_updates[CHANGE_REASON_FIELD] = change_reason
+        if confirm_person is not None:
+            converted_updates[CONFIRM_PERSON_FIELD] = confirm_person
 
         # Apply the converted updates to the current data
         merged_data.update(converted_updates)
@@ -1192,6 +1224,7 @@ class AnomalyManager:
             result_text += f"\n**Check Frequency:** {updated_anomaly['periodDuration']}"
         if plan.changes_only_the_reason:
             result_text += f"\n**Note:** {UNRECORDED_REASON_NOTE}"
+        result_text += rule_notices_block(updated_anomaly)
 
         # An update is the one call that can change the filters, so it confirms
         # them the way get and create do — through format_filter_row, or an IN row

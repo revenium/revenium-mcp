@@ -3,7 +3,7 @@
 Every analytics dollar figure follows one rule: two decimals from a cent up,
 two significant digits below a cent. ``render_usd`` prints it as "X USD" and
 ``render_dollars`` as "$X". ``render_plain_amount`` prints it without a unit,
-for a figure such as a budget's spend that may not be dollars.
+for a figure whose unit is unknown, such as a budget entry that names no metric.
 
 A unit price or a per-call cost is quoted back to a user verbatim, so
 ``render_exact_dollars`` keeps every significant digit at any magnitude and

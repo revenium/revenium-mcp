@@ -41,7 +41,7 @@ def get_tool_business_category(tool_name: str) -> str:
         Business category string, or default if not found
     """
     try:
-        tool_class = _get_tool_class(tool_name)
+        tool_class = get_tool_class(tool_name)
         if tool_class and hasattr(tool_class, "business_category"):
             return tool_class.business_category
         else:
@@ -74,7 +74,7 @@ def get_tools_by_category() -> Dict[str, List[Type[ToolBase]]]:
         return {}
 
 
-def _get_tool_class(tool_name: str) -> Optional[Type[ToolBase]]:
+def get_tool_class(tool_name: str) -> Optional[Type[ToolBase]]:
     """Get tool class by name from registry.
 
     Args:

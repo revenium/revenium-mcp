@@ -43,7 +43,7 @@ from src.revenium_mcp_server.common.team_scope_error import TeamScopeForbiddenEr
 from src.revenium_mcp_server.common.tool_execution import standardized_tool_execution
 from src.revenium_mcp_server.common.tool_surface import domain_for
 from src.revenium_mcp_server.config_store import get_config_store
-from src.revenium_mcp_server.tools_decomposed.tool_registry import _get_tool_class
+from src.revenium_mcp_server.tools_decomposed.tool_registry import get_tool_class
 
 TEAM = "a91XJp"
 PLATFORM = "https://platform.test"
@@ -212,7 +212,7 @@ async def call_as(
                 tool_name=domain.key,
                 action=action,
                 arguments={"action": action, **arguments},
-                tool_class=_get_tool_class(domain.key),
+                tool_class=get_tool_class(domain.key),
             )
 
     middleware = TenantContextMiddleware(ClerkTenantResolver(), CallerProfileLookup())
@@ -343,7 +343,7 @@ async def test_a_closed_request_an_open_action_swallows_is_seen_and_stated(platf
             pass
         return [TextContent(type="text", text="No budgets yet.")]
 
-    monkeypatch.setattr(_get_tool_class("manage_cost_controls"), "handle_action", lookup_then_swallow)
+    monkeypatch.setattr(get_tool_class("manage_cost_controls"), "handle_action", lookup_then_swallow)
 
     text = await call_as(platform, MEMBER, "get_cost_controls", "list")
 
@@ -368,7 +368,7 @@ async def test_an_open_action_that_fails_for_its_own_reason_after_a_swallowed_re
             pass
         raise ToolError("The budget list could not be built.")
 
-    monkeypatch.setattr(_get_tool_class("manage_cost_controls"), "handle_action", swallow_then_fail)
+    monkeypatch.setattr(get_tool_class("manage_cost_controls"), "handle_action", swallow_then_fail)
 
     message = await refusal_as(platform, MEMBER, "get_cost_controls", "list")
 
@@ -391,7 +391,7 @@ async def test_an_open_action_whose_failure_comes_from_a_refusal_answers_with_th
             raise ToolError("No products to price the budgets with.") from refusal
         return []
 
-    monkeypatch.setattr(_get_tool_class("manage_cost_controls"), "handle_action", fail_on_the_refusal)
+    monkeypatch.setattr(get_tool_class("manage_cost_controls"), "handle_action", fail_on_the_refusal)
 
     message = await refusal_as(platform, MEMBER, "get_cost_controls", "list")
 

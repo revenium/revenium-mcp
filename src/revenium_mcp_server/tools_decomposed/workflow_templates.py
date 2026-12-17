@@ -8,17 +8,42 @@ Two kinds of placeholder appear in those arguments:
 - ``{field}`` is a context field. Each one is listed in the template's
   ``required_context`` or ``optional_context``. An optional field the caller
   does not pass takes the value ``optional_context`` gives it: a real default
-  (``GREATER_THAN``) or a ``<...>`` placeholder for the caller to fill in.
+  (``GREATER_THAN``), a ``<...>`` placeholder for the user to supply, or null,
+  which leaves the argument out of the call and needs an entry in
+  ``_LEFT_OUT_NOTES`` saying what leaving it out does. A null the caller passes
+  counts as not passing the field.
 - ``<...>`` is a value that only the result of an earlier step provides, and
   that step is named in the placeholder.
+
+A rendered call shows every ``<...>`` placeholder unquoted, so it never reads as
+a value to send, and the step's notes say who supplies each one and what an
+argument left out does.
 """
 
 import re
-from typing import Any, Dict
+from typing import Any, Dict, Iterator, List
 
 from ..common.tool_surface import public_tool_for, tool_call
+from ..config_store import DEFAULT_RECIPIENT
 
 _WHOLE_FIELD = re.compile(r"\{(\w+)\}")
+_PLACEHOLDER = re.compile(r"<[^<>]+>")
+_LEFT_OUT = object()
+_LEFT_OUT_NOTES = {
+    "alert_email": (
+        "The call leaves email out because the workflow context has no alert_email: the alert "
+        f"then notifies {DEFAULT_RECIPIENT}, and validate and create are refused when none of "
+        "those holds an address. To notify a different address, add the email argument to the "
+        "call or start the workflow with alert_email in its context."
+    ),
+}
+
+
+class _Unfilled(str):
+    """A placeholder that renders unquoted in a call, so it cannot pass for a value."""
+
+    def __repr__(self) -> str:
+        return str(self)
 
 
 def _invoiced_product() -> Dict[str, Any]:
@@ -59,28 +84,95 @@ def _step(domain: str, action: str, purpose: str, **arguments: Any) -> Dict[str,
 
 
 def fill_from_context(value: Any, context: Dict[str, Any]) -> Any:
-    """``value`` with every ``{field}`` replaced; a whole-value field keeps its type."""
+    """``value`` with every ``{field}`` replaced; a whole-value field keeps its type.
+
+    A whole-value field whose context value is None is left out of its dict or list.
+    """
+    filled = _fill(value, context)
+    return None if filled is _LEFT_OUT else filled
+
+
+def _fill(value: Any, context: Dict[str, Any]) -> Any:
     if isinstance(value, str):
         whole = _WHOLE_FIELD.fullmatch(value)
         if whole and whole.group(1) in context:
-            return context[whole.group(1)]
+            field_value = context[whole.group(1)]
+            return _LEFT_OUT if field_value is None else field_value
+        if _is_placeholder(value):
+            return _Unfilled(value)
         return value.format_map(context)
     if isinstance(value, dict):
-        return {key: fill_from_context(item, context) for key, item in value.items()}
+        filled_items = ((key, _fill(item, context)) for key, item in value.items())
+        return {key: item for key, item in filled_items if item is not _LEFT_OUT}
     if isinstance(value, list):
-        return [fill_from_context(item, context) for item in value]
+        return [item for item in (_fill(entry, context) for entry in value) if item is not _LEFT_OUT]
     return value
 
 
 def step_context(template: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
-    """The workflow context over the template's optional defaults."""
-    return {**template.get("optional_context", {}), **context}
+    """The workflow context over the template's optional defaults; a null counts as not passed."""
+    defaults = {
+        field: _Unfilled(default) if _is_placeholder(default) else default
+        for field, default in template.get("optional_context", {}).items()
+    }
+    return {**defaults, **{field: value for field, value in context.items() if value is not None}}
 
 
 def render_step_call(step: Dict[str, Any], context: Dict[str, Any]) -> str:
-    """The step's call with ``context`` filled in, ready to run."""
+    """The step's call with ``context`` filled in; a placeholder still to fill shows unquoted."""
     arguments = fill_from_context(step["arguments"], context)
     return tool_call(step["tool"], step["action"], **arguments)
+
+
+def _strings_in(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings_in(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings_in(item)
+
+
+def _is_placeholder(value: Any) -> bool:
+    return isinstance(value, str) and _PLACEHOLDER.fullmatch(value) is not None
+
+
+def step_notes(step: Dict[str, Any], template: Dict[str, Any], context: Dict[str, Any]) -> List[str]:
+    """What the caller must know before running the step's call, one sentence each.
+
+    Names each argument left out and what that does, each value to ask the user for,
+    and each value an earlier step's result provides.
+    """
+    arguments = list(_strings_in(step["arguments"]))
+    defaults = template.get("optional_context", {})
+    used = dict.fromkeys(field for text in arguments for field in _WHOLE_FIELD.findall(text))
+    absent = [field for field in used if field in defaults and context.get(field) is None]
+    notes = [_LEFT_OUT_NOTES[field] for field in absent if defaults[field] is None]
+    to_ask = [defaults[field] for field in absent if _is_placeholder(defaults[field])]
+    from_earlier_steps = list(dict.fromkeys(text for text in arguments if _is_placeholder(text)))
+    supply = []
+    if to_ask:
+        supply.append(f"ask the user for {_and_list(to_ask)}")
+    if from_earlier_steps:
+        supply.append(f"take {_and_list(from_earlier_steps)} from that step's result")
+    if supply:
+        notes.append(
+            "The values in angle brackets are not values to send: before running the call, "
+            f"{' and '.join(supply)}."
+        )
+    return notes
+
+
+def step_guidance(step: Dict[str, Any], call: str, notes: List[str]) -> str:
+    """The step's purpose and the call to run, followed by its notes."""
+    lead = f"{step['purpose']}: run {call}"
+    return " ".join([f"{lead}.", *notes]) if notes else lead
+
+
+def _and_list(items: List[str]) -> str:
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
 
 
 def _customer_onboarding() -> Dict[str, Any]:
@@ -140,7 +232,7 @@ def _customer_onboarding() -> Dict[str, Any]:
         "optional_context": {
             "product_id": "<product id>",
             "monthly_budget": "<monthly budget in USD>",
-            "alert_email": "<email to notify>",
+            "alert_email": None,
         },
     }
 
@@ -223,7 +315,7 @@ def _alert_configuration() -> Dict[str, Any]:
             "alert_name": "<alert name>",
             "threshold": "<threshold>",
             "operator_type": "GREATER_THAN",
-            "alert_email": "<email to notify>",
+            "alert_email": None,
         },
     }
 

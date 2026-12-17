@@ -10,7 +10,7 @@ from src.revenium_mcp_server.tools_decomposed.tool_registry import (
     get_tool_description,
     get_tool_business_category,
     get_tools_by_category,
-    _get_tool_class,
+    get_tool_class,
     _get_tool_registry,
     validate_tool_descriptions,
 )
@@ -35,7 +35,7 @@ class TestGetToolDescription:
         """Tool class without tool_description returns fallback."""
         mock_class = MagicMock(spec=[])  # no attributes
         with patch(
-            "src.revenium_mcp_server.tools_decomposed.tool_registry._get_tool_class",
+            "src.revenium_mcp_server.tools_decomposed.tool_registry.get_tool_class",
             return_value=mock_class,
         ):
             desc = get_tool_description("mock_tool")
@@ -94,15 +94,15 @@ class TestGetToolRegistry:
         assert "tool_introspection" in registry
 
     def test_get_tool_class_for_known_tool(self):
-        """_get_tool_class returns the class for a known tool."""
-        tool_class = _get_tool_class("manage_alerts")
+        """get_tool_class returns the class for a known tool."""
+        tool_class = get_tool_class("manage_alerts")
         assert tool_class is not None
         assert hasattr(tool_class, "tool_description")
         assert len(tool_class.tool_description) > 0
 
     def test_get_tool_class_for_unknown_tool(self):
-        """_get_tool_class returns None for unknown tool."""
-        tool_class = _get_tool_class("nonexistent_tool_xyz")
+        """get_tool_class returns None for unknown tool."""
+        tool_class = get_tool_class("nonexistent_tool_xyz")
         assert tool_class is None
 
 

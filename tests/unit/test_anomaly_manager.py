@@ -995,3 +995,510 @@ class TestThresholdUnits:
         assert "Threshold: 1,000,000" in listed or "Threshold: 1000000" in listed
         assert "$" not in listed
         assert "$" not in read
+
+
+# ---------------------------------------------------------------------------
+# BACK-7507: billingData and warnings on an alert rule, and confirmPerson
+# ---------------------------------------------------------------------------
+
+PERSON = "newhire@acme.com"
+# Shaped like a fully qualified class name up to the @, which the error sanitizer shortens.
+DOTTED_PERSON = "jane.doe.Smith@acme.com"
+
+STALE_BILLING = {
+    "code": "BILLING_DATA_STALE",
+    "lastSyncedOn": "2026-11-25",
+    "reason": "Billing data has not updated since 2026-11-25.",
+}
+STALE_BILLING_TEXT = (
+    "BILLING_DATA_STALE: the billing data the rule reads has not updated for two full days, "
+    "so it is not being checked against current spend. Billing data is complete through "
+    "2026-11-25 (UTC)"
+)
+NO_SPEND_WARNING = {
+    "code": "NO_SPEND_SEEN_FOR_PERSON",
+    "message": "No spend that counts toward budgets seen under this value in the last 7 days.",
+}
+NO_SPEND_WARNING_TEXT = f"{NO_SPEND_WARNING['code']}: {NO_SPEND_WARNING['message']}"
+NOT_CHECKED_WARNING = {
+    "code": "PERSON_SPEND_NOT_CHECKED",
+    "message": "The person's spend could not be read, so the budget was saved without the check.",
+}
+
+
+def _person_budget(**extra):
+    return {
+        "name": "New hire budget",
+        "alertType": "CUMULATIVE_USAGE",
+        "metricType": "TOTAL_COST",
+        "operatorType": "GREATER_THAN",
+        "threshold": 50,
+        "periodDuration": "MONTHLY",
+        "notificationAddresses": ["owner@acme.com"],
+        "filters": [{"dimension": "SUBSCRIBER", "operator": "IS", "value": PERSON}],
+        **extra,
+    }
+
+
+def _detection_rules_person_budget(**extra):
+    return {
+        "name": "New hire budget",
+        "detection_rules": [
+            {"rule_type": "THRESHOLD", "metric": "total_cost", "operator": ">", "value": 50, "time_window": "1h"}
+        ],
+        "notificationAddresses": ["owner@acme.com"],
+        "filters": [{"dimension": "SUBSCRIBER", "operator": "IS", "value": PERSON}],
+        **extra,
+    }
+
+
+def _creating_client(answer_fields):
+    client = MagicMock()
+    client.team_id = "team-1"
+    client.create_anomaly = AsyncMock(
+        side_effect=lambda body: {"id": "new-1", **body, **answer_fields}
+    )
+    client.get_slack_configuration_by_id = AsyncMock()
+    return client
+
+
+class TestBillingDataAndWarningsOnARule:
+    @pytest.mark.asyncio
+    async def test_get_shows_stale_billing_data_with_its_last_synced_day(self, manager):
+        rule = {"id": "anom-1", "name": "Budget", "billingData": STALE_BILLING}
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        assert f"**Billing data:** {STALE_BILLING_TEXT}" in text
+        assert STALE_BILLING["reason"] not in text
+
+    @pytest.mark.asyncio
+    async def test_get_shows_missing_billing_data_without_a_day(self, manager):
+        rule = {
+            "id": "anom-1",
+            "name": "Budget",
+            "billingData": {"code": "NO_BILLING_DATA", "lastSyncedOn": None, "reason": "No data."},
+        }
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        assert (
+            "**Billing data:** NO_BILLING_DATA: the rule has no billing data to read, "
+            "so it is not being checked against current spend" in text
+        )
+        assert "complete through" not in text
+        assert "None" not in text
+
+    @pytest.mark.asyncio
+    async def test_get_shows_each_warning_with_its_code_and_message(self, manager):
+        rule = {"id": "anom-1", "name": "Budget", "warnings": [NO_SPEND_WARNING]}
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        assert f"**Warnings:**\n  • {NO_SPEND_WARNING_TEXT}" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "fields", [{}, {"billingData": None, "warnings": None}, {"warnings": []}]
+    )
+    async def test_get_without_either_prints_no_heading(self, manager, fields):
+        rule = {"id": "anom-1", "name": "Budget", **fields}
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        assert "Billing data" not in text
+        assert "Warning" not in text
+
+    @pytest.mark.asyncio
+    async def test_list_rows_show_billing_data_and_warnings(self, manager):
+        rule = {
+            "id": "anom-1",
+            "name": "Budget",
+            "filters": [],
+            "billingData": STALE_BILLING,
+            "warnings": [NO_SPEND_WARNING],
+        }
+
+        text = (await manager.list_anomalies(_list_client(rule)))[0].text
+
+        assert f"\n  • Billing data: {STALE_BILLING_TEXT}" in text
+        assert f"\n  • Warning: {NO_SPEND_WARNING_TEXT}" in text
+
+    @pytest.mark.asyncio
+    async def test_list_rows_without_either_show_neither(self, manager):
+        rule = {"id": "anom-1", "name": "Budget", "filters": []}
+
+        text = (await manager.list_anomalies(_list_client(rule)))[0].text
+
+        assert "Billing data" not in text
+        assert "Warning" not in text
+
+    @pytest.mark.asyncio
+    async def test_create_shows_the_no_spend_warning(self, manager):
+        client = _creating_client({"warnings": [NO_SPEND_WARNING]})
+
+        text = (await manager.create_anomaly(client, _person_budget()))[0].text
+
+        assert "Created Successfully" in text
+        assert f"**Warnings:**\n  • {NO_SPEND_WARNING_TEXT}" in text
+
+    @pytest.mark.asyncio
+    async def test_create_without_warnings_prints_no_heading(self, manager):
+        client = _creating_client({})
+
+        text = (await manager.create_anomaly(client, _person_budget()))[0].text
+
+        assert "Created Successfully" in text
+        assert "Warning" not in text
+        assert "Billing data" not in text
+
+    @pytest.mark.asyncio
+    async def test_update_shows_the_spend_not_checked_warning(self, manager):
+        current = {"id": "anom-1", "name": "Budget", "enabled": True}
+        client = MagicMock()
+        client.get_anomaly_by_id = AsyncMock(return_value=current)
+        client.update_anomaly = AsyncMock(
+            side_effect=lambda _id, body: {**body, "warnings": [NOT_CHECKED_WARNING]}
+        )
+        client.get_slack_configuration_by_id = AsyncMock()
+
+        text = (await manager.update_anomaly(client, "anom-1", {"name": "Renamed"}))[0].text
+
+        assert "Updated Successfully" in text
+        assert f"  • {NOT_CHECKED_WARNING['code']}: {NOT_CHECKED_WARNING['message']}" in text
+
+    @pytest.mark.asyncio
+    async def test_a_multi_line_warning_message_stays_on_its_bullet(self, manager):
+        warning = {"code": "NO_SPEND_SEEN_FOR_PERSON", "message": "No spend yet.\n\n  • Fake bullet\r\nend"}
+        rule = {"id": "anom-1", "name": "Budget", "warnings": [warning]}
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        assert "**Warnings:**\n  • NO_SPEND_SEEN_FOR_PERSON: No spend yet. • Fake bullet end" in text
+        assert "\n  • Fake bullet" not in text
+
+    @pytest.mark.asyncio
+    async def test_an_overlong_warning_message_is_cut_at_the_shared_warning_bound(self, manager):
+        from src.revenium_mcp_server.common.one_line import PLATFORM_WARNING_MAX_LENGTH
+
+        message = "x" * (PLATFORM_WARNING_MAX_LENGTH + 100)
+        rule = {"id": "anom-1", "name": "Budget", "warnings": [{"code": "LONG", "message": message}]}
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        shown = "x" * (PLATFORM_WARNING_MAX_LENGTH - 3) + "..."
+        assert f"  • LONG: {shown}" in text
+        assert "x" * (PLATFORM_WARNING_MAX_LENGTH - 2) not in text
+
+    @pytest.mark.asyncio
+    async def test_a_whitespace_only_message_leaves_the_code_alone(self, manager):
+        rule = {
+            "id": "anom-1",
+            "name": "Budget",
+            "warnings": [{"code": "NO_SPEND_SEEN_FOR_PERSON", "message": " \n\t "}],
+        }
+
+        text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+
+        assert "**Warnings:**\n  • NO_SPEND_SEEN_FOR_PERSON" in text
+        assert "NO_SPEND_SEEN_FOR_PERSON:" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_whitespace_only_warning_prints_no_bullet(self, manager):
+        rule = {
+            "id": "anom-1",
+            "name": "Budget",
+            "filters": [],
+            "warnings": [{"code": "  ", "message": "\n"}],
+        }
+
+        get_text = (await manager.get_anomaly(_get_client(rule), "anom-1"))[0].text
+        list_text = (await manager.list_anomalies(_list_client(rule)))[0].text
+
+        assert "Warning" not in get_text
+        assert "Warning" not in list_text
+
+    @pytest.mark.asyncio
+    async def test_whitespace_only_billing_data_parts_are_missing(self, manager):
+        blank_code = {"id": "anom-1", "name": "Budget", "billingData": {"code": "  ", "lastSyncedOn": "2026-11-25"}}
+        blank_day = {"id": "anom-1", "name": "Budget", "billingData": {"code": "BILLING_DATA_STALE", "lastSyncedOn": " "}}
+
+        blank_code_text = (await manager.get_anomaly(_get_client(blank_code), "anom-1"))[0].text
+        blank_day_text = (await manager.get_anomaly(_get_client(blank_day), "anom-1"))[0].text
+
+        assert "Billing data" not in blank_code_text
+        assert "**Billing data:** BILLING_DATA_STALE: " in blank_day_text
+        assert "complete through" not in blank_day_text
+
+    def test_every_billing_data_code_the_contract_has_is_explained(self):
+        from src.revenium_mcp_server.alerts.rule_notices import BILLING_DATA_STATES
+        from src.revenium_mcp_server.generated.hypercurrent_models import AlertBillingDataResource
+
+        contract_codes = AlertBillingDataResource.model_fields["code"].annotation
+
+        assert set(BILLING_DATA_STATES) == {member.value for member in contract_codes}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [_person_budget, _detection_rules_person_budget])
+    async def test_a_create_echoing_them_sends_neither(self, manager, payload):
+        client = _creating_client({})
+
+        await manager.create_anomaly(
+            client, payload(billingData=STALE_BILLING, warnings=[NO_SPEND_WARNING])
+        )
+
+        sent = client.create_anomaly.await_args.args[0]
+        assert sent["name"] == "New hire budget"
+        assert "billingData" not in sent
+        assert "warnings" not in sent
+
+
+class TestConfirmPersonOnCreate:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [_person_budget, _detection_rules_person_budget])
+    async def test_a_given_confirmation_is_sent_from_either_payload_shape(self, manager, payload):
+        client = _creating_client({})
+
+        await manager.create_anomaly(client, payload(confirmPerson=PERSON))
+
+        assert client.create_anomaly.await_args.args[0]["confirmPerson"] == PERSON
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("payload", [_person_budget, _detection_rules_person_budget])
+    async def test_without_a_confirmation_none_is_sent(self, manager, payload):
+        client = _creating_client({})
+
+        await manager.create_anomaly(client, payload())
+
+        assert "confirmPerson" not in client.create_anomaly.await_args.args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("blank", [None, "", "   "])
+    async def test_a_blank_confirmation_is_not_sent(self, manager, blank):
+        client = _creating_client({})
+
+        await manager.create_anomaly(client, _person_budget(confirmPerson=blank))
+
+        assert "confirmPerson" not in client.create_anomaly.await_args.args[0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("not_text", [42, True, [PERSON]])
+    async def test_a_confirmation_that_is_not_text_is_refused_and_nothing_created(
+        self, manager, not_text
+    ):
+        client = _creating_client({})
+
+        with pytest.raises(ToolError) as refusal:
+            await manager.create_anomaly(client, _person_budget(confirmPerson=not_text))
+
+        assert "confirmPerson" in refusal.value.message
+        client.create_anomaly.assert_not_awaited()
+
+
+# The platform's 400 for an unmatched one-person budget: ErrorHandler.handleInvalidRequestException
+# around PersonValueValidator's refusal (hypercurrent develop).
+def _person_not_recorded(person):
+    instruction = (
+        f"No spend that counts toward budgets is recorded under '{person}' for this team in the "
+        "last 7 days, and it does not match a person in the team's directory. Check the address "
+        "for a typo, add this person to the team's directory, or, if the address is right and "
+        "their spend has not started yet, send confirmPerson with this value to save the budget "
+        "anyway."
+    )
+    body = {
+        "timestamp": "2026-12-15T13:00:00Z",
+        "status": 400,
+        "error": "Bad Request",
+        "message": "Invalid request",
+        "path": "/profitstream/v2/api/sources/ai/anomaly",
+        "details": {"error": instruction},
+        "errors": [
+            {
+                "code": "PERSON_NOT_RECORDED",
+                "field": "filters",
+                "value": person,
+                "message": instruction.split(" Check")[0],
+                "resolution": "Check the address for a typo, ... send confirmPerson with this value.",
+            }
+        ],
+    }
+    return instruction, body
+
+
+SLACK_CONFIGURATION_PATH = "/profitstream/v2/api/configurations/slack/"
+
+
+def _alert_tools_over_the_wire(stored_rule, refusal_body, requests=None):
+    """The alert tool over a real ReveniumClient whose platform refuses every write with ``refusal_body``.
+
+    The platform holds no Slack configuration; each request's path is appended to ``requests``.
+    """
+    import httpx
+
+    from src.revenium_mcp_server.auth import AuthConfig
+    from src.revenium_mcp_server.client import ReveniumClient
+    from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
+
+    def respond(request):
+        if requests is not None:
+            requests.append(request.url.path)
+        if SLACK_CONFIGURATION_PATH in request.url.path:
+            return httpx.Response(404, json={"status": 404, "message": "Slack configuration not found"})
+        if request.method == "GET":
+            return httpx.Response(200, json=stored_rule)
+        return httpx.Response(400, json=refusal_body)
+
+    client = ReveniumClient(
+        auth_config=AuthConfig(
+            api_key="test_key_12345",
+            team_id="team_abc",
+            base_url="https://api.test.revenium.ai",
+            timeout=10.0,
+        )
+    )
+    client.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    tools = AlertManagement()
+    tools.get_client = AsyncMock(return_value=client)
+    tools._post_alert_creation_prompting = AsyncMock(return_value="")
+    return tools
+
+
+class TestThePersonNotRecordedRefusalReachesTheCaller:
+    """The platform's sentence already names confirmPerson and the value; the tool passes it on whole."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "person", [PERSON, "information@acme.com", "jsonsmith@acme.com", DOTTED_PERSON]
+    )
+    async def test_a_create_refusal_carries_the_platform_instruction(self, person):
+        instruction, body = _person_not_recorded(person)
+        tools = _alert_tools_over_the_wire({}, body)
+        payload = _person_budget()
+        payload["filters"][0]["value"] = person
+
+        with pytest.raises(Exception) as refusal:
+            await tools.handle_action("create", {"anomaly_data": payload})
+
+        assert instruction in str(refusal.value)
+        assert "data format issues" not in str(refusal.value)
+        assert "Request Data Refused" not in str(refusal.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("person", [PERSON, "jsonsmith@acme.com", DOTTED_PERSON])
+    async def test_an_update_refusal_carries_the_platform_instruction(self, person):
+        instruction, body = _person_not_recorded(person)
+        stored = {**_person_budget(), "id": "anom-1", "enabled": True}
+        tools = _alert_tools_over_the_wire(stored, body)
+
+        with pytest.raises(Exception) as refusal:
+            await tools.handle_action(
+                "update", {"anomaly_id": "anom-1", "anomaly_data": {"threshold": 75}}
+            )
+
+        assert instruction in str(refusal.value)
+        assert "Request Data Refused" not in str(refusal.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "update"])
+    async def test_it_outranks_a_slack_configuration_the_organization_lacks(self, action):
+        instruction, body = _person_not_recorded(PERSON)
+        stored = {**_person_budget(), "id": "anom-1", "enabled": True}
+        requests = []
+        tools = _alert_tools_over_the_wire(stored, body, requests)
+        arguments = (
+            {"anomaly_data": _person_budget(slackConfigurations=["zzzzzz"])}
+            if action == "create"
+            else {"anomaly_id": "anom-1", "anomaly_data": {"threshold": 75, "slackConfigurations": ["zzzzzz"]}}
+        )
+
+        with pytest.raises(Exception) as refusal:
+            await tools.handle_action(action, arguments)
+
+        assert instruction in str(refusal.value)
+        assert "Slack configuration" not in str(refusal.value)
+        assert not any(SLACK_CONFIGURATION_PATH in path for path in requests)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["create", "update"])
+    async def test_an_uncoded_refusal_still_names_the_missing_slack_configuration(self, action):
+        stored = {**_person_budget(), "id": "anom-1", "enabled": True}
+        uncoded = {"status": 400, "message": "Invalid request", "details": {"error": "Invalid request"}}
+        tools = _alert_tools_over_the_wire(stored, uncoded)
+        arguments = (
+            {"anomaly_data": _person_budget(slackConfigurations=["zzzzzz"])}
+            if action == "create"
+            else {"anomaly_id": "anom-1", "anomaly_data": {"threshold": 75, "slackConfigurations": ["zzzzzz"]}}
+        )
+
+        with pytest.raises(Exception) as refusal:
+            await tools.handle_action(action, arguments)
+
+        assert "Slack configuration zzzzzz was not found in this organization" in str(refusal.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("wrapped", [True, False], ids=["under-error_data", "bare-body"])
+    async def test_a_coded_refusal_is_recognised_however_the_error_carries_its_body(
+        self, manager, wrapped
+    ):
+        instruction, body = _person_not_recorded("jsonsmith@acme.com")
+        client = _creating_client({})
+        client.create_anomaly = AsyncMock(
+            side_effect=ReveniumAPIError(
+                f"HTTP 400: {instruction}",
+                status_code=400,
+                response_data={"error_data": body} if wrapped else body,
+            )
+        )
+
+        with pytest.raises(Exception) as refusal:
+            await manager.create_anomaly(client, _person_budget())
+
+        assert instruction in str(refusal.value)
+        assert "data format issues" not in str(refusal.value)
+
+
+class TestTheToolNamesConfirmPerson:
+    @pytest.mark.asyncio
+    async def test_the_input_schema_declares_it_inside_anomaly_data(self):
+        from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
+
+        schema = await AlertManagement()._get_input_schema()
+
+        field = schema["properties"]["anomaly_data"]["properties"]["confirmPerson"]
+        assert field["type"] == ["string", "null"]
+        assert "PERSON_NOT_RECORDED" in field["description"]
+        assert "confirmPerson" in schema["properties"]["anomaly_data"]["description"]
+
+    @pytest.mark.asyncio
+    async def test_the_capabilities_name_it_on_create_and_update(self):
+        from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
+
+        capabilities = await AlertManagement()._get_tool_capabilities()
+        parameters = capabilities[0].parameters
+
+        assert "confirmPerson" in parameters["create"]["anomaly_data"]
+        assert "confirmPerson" in parameters["update"]["anomaly_data"]
+
+    @pytest.mark.asyncio
+    async def test_a_create_through_the_registered_tool_sends_it(self):
+        from unittest.mock import patch
+
+        from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
+        from tests.unit._helpers_registered_closures import call_through_the_boundary
+        from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform
+
+        platform = FakeAnomalyPlatform()
+        with patch.object(
+            AlertManagement, "get_client", AsyncMock(return_value=platform)
+        ), patch.object(
+            AlertManagement, "_post_alert_creation_prompting", AsyncMock(return_value="")
+        ):
+            is_error, text, _ = await call_through_the_boundary(
+                "_register_manage_alerts",
+                "manage_alerts",
+                {"action": "create", "anomaly_data": _person_budget(confirmPerson=PERSON)},
+                execute=True,
+            )
+
+        assert not is_error, text
+        assert platform.created_bodies[-1]["confirmPerson"] == PERSON

@@ -98,7 +98,8 @@ _FLAT_JOB_TRANSACTIONS = {
         {"transactionId": "txn-1", "cost": 0.0, "status": "success"},
         {"transactionId": "txn-2", "cost": 0.5751113, "status": "success"},
     ],
-    "totalCount": 2,
+    "hasMore": False,
+    "cursor": None,
 }
 
 
@@ -358,7 +359,7 @@ class TestJobManagerGetJobTransactions:
     """Test JobManager.get_job_transactions behavior."""
 
     @pytest.mark.asyncio
-    async def test_flat_platform_body_is_listed_with_its_total(self, recording_real_client):
+    async def test_flat_platform_body_is_listed_from_the_first_page(self, recording_real_client):
         """BACK-4636: the documented body is parsed by the real code path."""
         client, platform_requests = recording_real_client(_FLAT_JOB_TRANSACTIONS)
 
@@ -366,21 +367,11 @@ class TestJobManagerGetJobTransactions:
 
         assert [t["transactionId"] for t in result["data"]] == ["txn-1", "txn-2"]
         assert result["data"][1]["cost"] == 0.5751113
-        assert result["total_count"] == 2
+        assert result["has_more"] is False
         assert "pagination" not in result
         path, params = platform_requests[0]
         assert path == "/profitstream/v2/api/jobs/code-review-PR-879/transactions"
-        assert "page" not in params
-        assert "size" not in params
-
-    @pytest.mark.asyncio
-    async def test_job_without_calls_answers_empty_list_and_zero(self, recording_real_client):
-        client, _ = recording_real_client({"transactions": [], "totalCount": 0})
-
-        result = await JobManager(client).get_job_transactions({"job_id": "idle-job"})
-
-        assert result["data"] == []
-        assert result["total_count"] == 0
+        assert not {"page", "size", "cursor"} & params.keys()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -404,22 +395,6 @@ class TestJobManagerGetJobTransactions:
         assert exc_info.value.error_code == ErrorCodes.API_ERROR
         assert observed in exc_info.value.message
         assert "NOT the same as the job having none" in exc_info.value.message
-
-    @pytest.mark.asyncio
-    async def test_rendered_answer_prints_no_invented_paging(self, recording_real_client):
-        client, _ = recording_real_client(_FLAT_JOB_TRANSACTIONS)
-        mgmt = JobManagement()
-
-        with patch.object(mgmt, "get_client", new_callable=AsyncMock, return_value=client):
-            result = await mgmt.handle_action(
-                "get_job_transactions", {"job_id": "code-review-PR-879"}
-            )
-
-        text = result[0].text
-        assert '"total_count": 2' in text
-        assert "txn-2" in text
-        for invented in ("total_pages", "total_items", '"page"', '"size"', "has_next"):
-            assert invented not in text
 
     @pytest.mark.asyncio
     async def test_get_job_transactions_missing_id_raises_error(self, job_manager):
@@ -570,6 +545,72 @@ class TestJobManagerGetRoiSummary:
         assert "ALLOCATED_BY_AGENT" in notes
         assert "apportioned" in notes
         assert "not measured per job type directly" in notes
+
+    @pytest.mark.asyncio
+    async def test_get_roi_summary_explains_the_per_job_attribution(
+        self, job_manager, mock_client
+    ):
+        """BY_JOB_ELSE_AGENT_SHARE gets its published meaning, not the unknown-value fallback."""
+        response = json.loads(json.dumps(ROI_SUMMARY_RESPONSE))
+        for row in response["byJobType"]:
+            row["toolCostAttribution"] = "BY_JOB_ELSE_AGENT_SHARE"
+        mock_client.get_jobs_roi_summary.return_value = response
+
+        result = await job_manager.get_roi_summary({})
+
+        notes = result["cost_attribution"]["notes"]
+        assert len(notes) == 1
+        assert notes[0].startswith("BY_JOB_ELSE_AGENT_SHARE:")
+        assert "names one of your jobs went wholly to that job's type" in notes[0]
+        assert "split across the job types its agent served in the date range" in notes[0]
+        assert "whose agent ran no job in the date range is in no row" in notes[0]
+        assert "no published definition" not in notes[0]
+
+    @pytest.mark.asyncio
+    async def test_get_roi_summary_explains_cost_outside_the_rows(self, job_manager, mock_client):
+        """Both figures keep their values and are explained, with what totalCost leaves out."""
+        response = json.loads(json.dumps(ROI_SUMMARY_RESPONSE))
+        response["summary"]["unattributedToolCost"] = 0.02
+        response["summary"]["toolCostOutsideJobTypeRows"] = 1.5
+        mock_client.get_jobs_roi_summary.return_value = response
+
+        result = await job_manager.get_roi_summary({})
+
+        assert result["summary"]["unattributedToolCost"] == 0.02
+        assert result["summary"]["toolCostOutsideJobTypeRows"] == 1.5
+        notes = result["cost_outside_rows"]["notes"]
+        assert len(notes) == 3
+        assert notes[0].startswith("unattributedToolCost: tool and human cost no job type can claim")
+        assert notes[1].startswith("toolCostOutsideJobTypeRows: tool and human cost attributed")
+        assert "summary.totalCost covers the listed job types only" in notes[2]
+
+    @pytest.mark.asyncio
+    async def test_get_roi_summary_explains_only_the_outside_cost_it_was_sent(
+        self, job_manager, mock_client
+    ):
+        response = json.loads(json.dumps(ROI_SUMMARY_RESPONSE))
+        response["summary"]["unattributedToolCost"] = 0
+        mock_client.get_jobs_roi_summary.return_value = response
+
+        result = await job_manager.get_roi_summary({})
+
+        notes = result["cost_outside_rows"]["notes"]
+        assert len(notes) == 2
+        assert notes[0].startswith("unattributedToolCost:")
+        assert "toolCostOutsideJobTypeRows" not in " ".join(notes)
+
+    @pytest.mark.asyncio
+    async def test_get_roi_summary_without_outside_cost_does_not_report_it_missing(
+        self, job_manager, mock_client
+    ):
+        """A deployment that sends neither figure has nothing missing to report."""
+        mock_client.get_jobs_roi_summary.return_value = ROI_SUMMARY_RESPONSE
+
+        result = await job_manager.get_roi_summary({})
+
+        assert "cost_outside_rows" not in result
+        assert "unattributedToolCost" not in result["summary"]
+        assert "toolCostOutsideJobTypeRows" not in result["summary"]
 
     @pytest.mark.asyncio
     async def test_get_roi_summary_names_an_unrecognised_attribution(
@@ -1045,15 +1086,16 @@ class TestJobManagementBusinessActions:
     async def test_get_job_transactions_action_returns_transactions(self, job_mgmt, mock_mgmt_client):
         """get_job_transactions action returns transaction data."""
         mock_mgmt_client.get_job_transactions = AsyncMock(
-            return_value={"transactions": [{"transactionId": "t1"}], "totalCount": 1}
+            return_value={"transactions": [{"transactionId": "t1"}], "hasMore": False, "cursor": None}
         )
+        mock_mgmt_client.get_job_roi = AsyncMock(return_value={"transactionCount": 1})
 
         result = await job_mgmt.handle_action("get_job_transactions", {"job_id": "j1"})
 
         assert len(result) >= 1
         assert isinstance(result[0], TextContent)
         assert "j1" in result[0].text
-        mock_mgmt_client.get_job_transactions.assert_awaited_once_with("j1")
+        mock_mgmt_client.get_job_transactions.assert_awaited_once_with("j1", cursor=None, size=None)
 
     @pytest.mark.asyncio
     async def test_get_job_roi_action_returns_roi_data(self, job_mgmt, mock_mgmt_client):
@@ -1120,6 +1162,31 @@ class TestJobManagementBusinessActions:
         assert "ALLOCATED_BY_AGENT" in text
         assert "apportioned to job types via the agent that incurred it" in text
         assert "not measured per job type directly" in text
+        assert "outside the job type rows" not in text
+
+    @pytest.mark.asyncio
+    async def test_get_roi_summary_renders_cost_outside_the_rows(
+        self, job_mgmt, mock_mgmt_client
+    ):
+        """The two figures are explained above the payload, beside what totalCost excludes."""
+        response = json.loads(json.dumps(ROI_SUMMARY_RESPONSE))
+        response["byJobType"][0]["toolCostAttribution"] = "BY_JOB_ELSE_AGENT_SHARE"
+        response["summary"]["unattributedToolCost"] = 0.02
+        response["summary"]["toolCostOutsideJobTypeRows"] = 1.5
+        mock_mgmt_client.get_jobs_roi_summary = AsyncMock(return_value=response)
+
+        result = await job_mgmt.handle_action("get_roi_summary", {})
+
+        text = result[0].text
+        explained, payload = text.split("{", 1)
+        assert "Cost the summary reports outside the job type rows:" in explained
+        assert "unattributedToolCost: tool and human cost no job type can claim" in explained
+        assert "toolCostOutsideJobTypeRows: tool and human cost attributed" in explained
+        assert "summary.totalCost covers the listed job types only" in explained
+        assert "BY_JOB_ELSE_AGENT_SHARE: a tool or human charge" in explained
+        assert "How external tool and human cost was attributed (toolCostAttribution):" in explained
+        assert "no published definition" not in text
+        assert '"unattributedToolCost": 0.02' in payload
 
     @pytest.mark.asyncio
     async def test_get_roi_summary_renders_unavailable_fields_as_missing(
@@ -1255,31 +1322,6 @@ class TestJobManagerPaginationBoundary:
         assert result["pagination"]["size"] == 20
         mock_client.get_jobs.assert_called_once_with(page=999_999, size=20)
 
-    @pytest.mark.asyncio
-    async def test_get_job_transactions_default_paging_is_accepted(self, job_manager, mock_client):
-        """The manage_jobs closure always sends page=0 and size=20, shared with list_jobs."""
-        mock_client.get_job_transactions.return_value = {"transactions": [], "totalCount": 0}
-
-        await job_manager.get_job_transactions({"job_id": "j1", "page": 0, "size": 20})
-
-        mock_client.get_job_transactions.assert_awaited_once_with("j1")
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("label, value", [("page", 1), ("size", 50)])
-    async def test_get_job_transactions_refuses_non_default_paging(
-        self, job_manager, mock_client, label, value
-    ):
-        """BACK-4636: the action is not paged, so a page or size cannot be honoured."""
-        arguments = {"job_id": "j1", "page": 0, "size": 20, label: value}
-
-        with pytest.raises(ToolError) as exc_info:
-            await job_manager.get_job_transactions(arguments)
-
-        assert exc_info.value.field == label
-        assert "not paged" in exc_info.value.message
-        assert "every transaction" in exc_info.value.message
-        mock_client.get_job_transactions.assert_not_called()
-
 
 # ===========================================================================
 # _links sanitisation
@@ -1390,7 +1432,8 @@ class TestGetJobTransactionsStripsLinks:
                         "_links": {"self": {"href": "https://api-lb.dev.hcapp.io/profitstream/v2/api/transactions/t1"}},
                     }
                 ],
-                "totalCount": 1,
+                "hasMore": False,
+                "cursor": None,
             }
         )
 
@@ -4538,7 +4581,9 @@ def wire_recording_client():
 
     def answer(request):
         sent.append((request.method, request.url.raw_path.decode()))
-        return httpx.Response(200, json={"transactions": [], "totalCount": 0})
+        if request.url.path.endswith("/outcome/metrics") and request.method == "GET":
+            return httpx.Response(200, json=EMPTY_OUTCOME_METRICS_PAGE)
+        return httpx.Response(200, json={"transactions": [], "hasMore": False, "cursor": None})
 
     client.client = httpx.AsyncClient(transport=httpx.MockTransport(answer))
     return client, sent
@@ -4562,7 +4607,19 @@ _JOB_ID_ACTIONS = [
         "/outcome/metrics",
         {"metrics": [{"key": "quality_rate", "value": 0.9}]},
     ),
+    ("list_outcome_metrics", "GET", "/outcome/metrics", {}),
 ]
+
+# get_job_transactions reads the job's total from its ROI after the page.
+_FOLLOW_UP_READS = {"get_job_transactions": [("GET", "/roi")]}
+
+
+def _requests_for(action, method, segment, suffix):
+    """Every request ``action`` sends for the job whose path segment is ``segment``."""
+    return [
+        (verb, f"/profitstream/v2/api/jobs/{segment}{tail}?teamId=team_abc")
+        for verb, tail in [(method, suffix), *_FOLLOW_UP_READS.get(action, [])]
+    ]
 
 
 class TestEveryJobIdActionSendsTheIdAsOnePathSegment:
@@ -4580,9 +4637,7 @@ class TestEveryJobIdActionSendsTheIdAsOnePathSegment:
 
         await getattr(JobManager(client), action)({"job_id": "claims-2026-10-15#7", **extra})
 
-        assert sent == [
-            (method, f"/profitstream/v2/api/jobs/claims-2026-10-15%237{suffix}?teamId=team_abc")
-        ]
+        assert sent == _requests_for(action, method, "claims-2026-10-15%237", suffix)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4632,9 +4687,7 @@ class TestEveryJobIdActionSendsTheIdAsOnePathSegment:
 
         await getattr(JobManager(client), action)({"job_id": job_id, **extra})
 
-        assert sent == [
-            (method, f"/profitstream/v2/api/jobs/{segment}{suffix}?teamId=team_abc")
-        ]
+        assert sent == _requests_for(action, method, segment, suffix)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -4694,7 +4747,7 @@ class TestEveryJobIdActionSendsTheIdAsOnePathSegment:
 
         await getattr(JobManager(client), action)({"job_id": job_id, **extra})
 
-        assert sent == [(method, f"/profitstream/v2/api/jobs/{job_id}{suffix}?teamId=team_abc")]
+        assert sent == _requests_for(action, method, job_id, suffix)
 
     @pytest.mark.asyncio
     async def test_a_padded_dot_id_is_one_ordinary_segment(self, wire_recording_client):
@@ -4721,3 +4774,707 @@ class TestEveryJobIdActionSendsTheIdAsOnePathSegment:
         assert sent == [
             ("POST", "/profitstream/v2/api/jobs/claims-2026-10-15%237/outcome?teamId=team_abc")
         ]
+
+
+# ---------------------------------------------------------------------------
+# list_outcome_metrics reads back a job's outcome metric values (BACK-7513)
+# ---------------------------------------------------------------------------
+
+_INTERNAL_HREF = {"self": {"href": "https://api-lb.dev.hcapp.io/v2/api/jobs/job_123/outcome/metrics"}}
+
+# The published JobOutcomeMetricPagedModel: a value later corrected, the
+# correction that replaced it, then a first value carrying no reason.
+OUTCOME_METRICS_PAGE = {
+    "_embedded": {
+        "jobOutcomeMetricResourceList": [
+            {
+                "key": "claims_processed",
+                "value": 600,
+                "provenance": "MEASURED",
+                "recordedBy": "service:invoice-bot",
+                "source": "sdk",
+                "recordedAt": "2026-12-01T11:00:00Z",
+                "reason": None,
+                "active": False,
+                "_links": _INTERNAL_HREF,
+            },
+            {
+                "key": "claims_processed",
+                "value": 612,
+                "provenance": "ATTESTED",
+                "recordedBy": "user:ops@example.com",
+                "source": "api",
+                "recordedAt": "2026-12-01T12:30:00Z",
+                "reason": "recount",
+                "active": True,
+                "_links": _INTERNAL_HREF,
+            },
+        ]
+    },
+    "_links": _INTERNAL_HREF,
+    "page": {"size": 2, "totalElements": 3, "totalPages": 2, "number": 0},
+}
+
+EMPTY_OUTCOME_METRICS_PAGE = {
+    "_links": _INTERNAL_HREF,
+    "page": {"size": 100, "totalElements": 0, "totalPages": 0, "number": 0},
+}
+
+
+@pytest.fixture
+def outcome_metrics_client(mock_client):
+    mock_client.get_job_outcome_metrics = AsyncMock(return_value=copy.deepcopy(OUTCOME_METRICS_PAGE))
+    return mock_client
+
+
+async def _render_outcome_metrics(arguments, body):
+    job_mgmt = JobManagement()
+    client = MagicMock()
+    client.get_job_outcome_metrics = AsyncMock(return_value=copy.deepcopy(body))
+    with patch.object(job_mgmt, "get_client", new_callable=AsyncMock) as get_client:
+        get_client.return_value = client
+        result = await job_mgmt.handle_action("list_outcome_metrics", arguments)
+    return result[0].text, client
+
+
+class TestListOutcomeMetricsRequest:
+    @pytest.mark.asyncio
+    async def test_page_and_size_are_left_out_when_the_caller_leaves_them_out(
+        self, job_manager, outcome_metrics_client
+    ):
+        await job_manager.list_outcome_metrics({"job_id": "job_123"})
+
+        outcome_metrics_client.get_job_outcome_metrics.assert_awaited_once_with(
+            "job_123", page=None, size=None
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("page,size", [(0, 1), (3, 100), (1, 50)])
+    async def test_page_and_size_are_forwarded_as_given(
+        self, job_manager, outcome_metrics_client, page, size
+    ):
+        answer = copy.deepcopy(EMPTY_OUTCOME_METRICS_PAGE)
+        answer["page"]["number"] = page
+        outcome_metrics_client.get_job_outcome_metrics.return_value = answer
+
+        await job_manager.list_outcome_metrics({"job_id": "job_123", "page": page, "size": size})
+
+        outcome_metrics_client.get_job_outcome_metrics.assert_awaited_once_with(
+            "job_123", page=page, size=size
+        )
+
+    @pytest.mark.asyncio
+    async def test_missing_job_id_is_refused_before_any_request(
+        self, job_manager, outcome_metrics_client
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await job_manager.list_outcome_metrics({"size": 10})
+
+        assert exc_info.value.field == "job_id"
+        assert "list_outcome_metrics" in exc_info.value.message
+        outcome_metrics_client.get_job_outcome_metrics.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("size", [0, -1, 101, 1000, True, 2.5, "ten"])
+    async def test_a_size_outside_one_to_one_hundred_is_refused_before_any_request(
+        self, job_manager, outcome_metrics_client, size
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await job_manager.list_outcome_metrics({"job_id": "job_123", "size": size})
+
+        assert exc_info.value.field == "size"
+        assert exc_info.value.error_code == ErrorCodes.VALIDATION_ERROR
+        outcome_metrics_client.get_job_outcome_metrics.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_size_refusal_names_the_platform_cap(self, job_manager, outcome_metrics_client):
+        with pytest.raises(ToolError) as exc_info:
+            await job_manager.list_outcome_metrics({"job_id": "job_123", "size": 101})
+
+        assert "between 1 and 100 (got 101)" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("page", [-1, 2**31, False, 1.0, "first"])
+    async def test_a_page_that_is_not_a_whole_number_from_zero_is_refused_before_any_request(
+        self, job_manager, outcome_metrics_client, page
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await job_manager.list_outcome_metrics({"job_id": "job_123", "page": page})
+
+        assert exc_info.value.field == "page"
+        outcome_metrics_client.get_job_outcome_metrics.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_cursor_is_refused_because_this_read_pages_by_number(self):
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics(
+                {"job_id": "job_123", "cursor": "abc"}, OUTCOME_METRICS_PAGE
+            )
+
+        assert exc_info.value.field == "cursor"
+
+
+class TestListOutcomeMetricsAnswer:
+    @pytest.mark.asyncio
+    async def test_every_value_is_rendered_with_its_eight_fields(self):
+        text, _ = await _render_outcome_metrics(
+            {"job_id": "job_123", "size": 2}, OUTCOME_METRICS_PAGE
+        )
+
+        assert (
+            "- key=claims_processed, value=600, provenance=MEASURED, "
+            "recordedBy=service:invoice-bot, source=sdk, recordedAt=2026-12-01T11:00:00Z, "
+            "reason=none, active=false"
+        ) in text
+        assert (
+            "- key=claims_processed, value=612, provenance=ATTESTED, "
+            "recordedBy=user:ops@example.com, source=api, recordedAt=2026-12-01T12:30:00Z, "
+            "reason=recount, active=true"
+        ) in text
+
+    @pytest.mark.asyncio
+    async def test_the_answer_leads_with_the_page_and_the_job_total(self):
+        text, _ = await _render_outcome_metrics(
+            {"job_id": "job_123", "size": 2}, OUTCOME_METRICS_PAGE
+        )
+
+        assert text.startswith(
+            "Outcome metric values for job job_123: 2 on page 0 (up to 2 per page). "
+            "The job has 3 values in all, across 2 page(s)."
+        )
+
+    @pytest.mark.asyncio
+    async def test_it_says_what_active_false_means_and_that_paging_is_not_exactly_once(self):
+        text, _ = await _render_outcome_metrics({"job_id": "job_123"}, OUTCOME_METRICS_PAGE)
+
+        assert "active=false marks a value a later correction replaced" in text
+        assert '"A value you corrected stays in the list with active set to false."' in text
+        assert "a correction is not guaranteed to list after the value it replaced" in text
+        assert "not exactly-once across pages" in text
+        assert "one value repeats and another is skipped" in text
+        assert "read all pages after writes to the job have stopped" in text
+
+    @pytest.mark.asyncio
+    async def test_the_next_page_call_keeps_the_callers_size_and_names_the_read_tool(self):
+        text, _ = await _render_outcome_metrics(
+            {"job_id": "job_123", "size": 2}, OUTCOME_METRICS_PAGE
+        )
+
+        assert (
+            "call get_jobs(action='list_outcome_metrics', job_id='job_123', page=1, size=2)."
+            in text
+        )
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["next_page"] == {
+            "action": "list_outcome_metrics",
+            "job_id": "job_123",
+            "page": 1,
+            "size": 2,
+        }
+        assert payload["pagination"] == {
+            "page": 0,
+            "size": 2,
+            "total_items": 3,
+            "total_pages": 2,
+            "has_next": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_last_page_says_so_and_offers_no_next_call(self):
+        body = copy.deepcopy(OUTCOME_METRICS_PAGE)
+        body["page"]["number"] = 1
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123", "page": 1}, body)
+
+        assert "This is the last page." in text
+        assert "next_page" not in text
+
+    @pytest.mark.asyncio
+    async def test_without_page_totals_it_does_not_claim_a_total_or_a_last_page(self):
+        body = copy.deepcopy(OUTCOME_METRICS_PAGE)
+        del body["page"]
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert "The platform sent no totals" in text
+        assert "This is the last page." not in text
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["pagination"]["total_items"] is None
+        assert payload["pagination"]["has_next"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "arguments,call_arguments",
+        [
+            ({"job_id": "job_123", "size": 2}, "job_id='job_123', page=1, size=2"),
+            ({"job_id": "job_123"}, "job_id='job_123', page=1"),
+        ],
+        ids=["callers-size", "default-size"],
+    )
+    async def test_without_page_totals_the_call_to_check_for_more_keeps_the_callers_size(
+        self, arguments, call_arguments
+    ):
+        body = copy.deepcopy(OUTCOME_METRICS_PAGE)
+        del body["page"]
+
+        text, _ = await _render_outcome_metrics(arguments, body)
+
+        assert (
+            "The platform did not say how many pages there are, so more values may follow. "
+            f"To check whether they do, call get_jobs(action='list_outcome_metrics', {call_arguments})."
+        ) in text
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["pagination"]["has_next"] is None
+        expected_call = {"action": "list_outcome_metrics", "job_id": "job_123", "page": 1}
+        if "size" in arguments:
+            expected_call["size"] = arguments["size"]
+        assert payload["next_page"] == expected_call
+
+    @pytest.mark.asyncio
+    async def test_a_total_sent_without_a_page_count_is_still_stated(self):
+        body = copy.deepcopy(OUTCOME_METRICS_PAGE)
+        total = body["page"]["totalElements"]
+        del body["page"]["totalPages"]
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123", "size": 2}, body)
+
+        assert (
+            f"The job has {total} values in all; the platform did not say how many pages."
+        ) in text
+        assert json.loads(text[text.index("\n{") :])["pagination"]["total_items"] == total
+
+    @pytest.mark.asyncio
+    async def test_absent_fields_read_unavailable_never_zero(self):
+        body = {
+            "_embedded": {"jobOutcomeMetricResourceList": [{"key": "claims_processed"}]},
+            "page": {"size": 100, "totalElements": 1, "totalPages": 1, "number": 0},
+        }
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert (
+            "- key=claims_processed, value=unavailable, provenance=unavailable, "
+            "recordedBy=unavailable, source=unavailable, recordedAt=unavailable, "
+            "reason=none, active=unavailable"
+        ) in text
+
+    @pytest.mark.asyncio
+    async def test_internal_hostnames_do_not_leave_the_tool(self):
+        text, _ = await _render_outcome_metrics({"job_id": "job_123"}, OUTCOME_METRICS_PAGE)
+
+        assert "api-lb" not in text
+        assert "_links" not in text
+
+
+class TestListOutcomeMetricsEmptyPage:
+    @pytest.mark.asyncio
+    async def test_a_job_with_no_values_is_answered_in_plain_words(self):
+        text, _ = await _render_outcome_metrics({"job_id": "job_123"}, EMPTY_OUTCOME_METRICS_PAGE)
+
+        assert text.startswith(
+            "Job job_123 has no outcome metric values recorded: the platform reports a total "
+            "of 0. This is an answer, not an error."
+        )
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["data"] == []
+        assert payload["pagination"]["has_next"] is False
+        assert "next_page" not in payload
+
+    @pytest.mark.asyncio
+    async def test_an_empty_embedded_list_with_a_zero_total_is_a_job_with_no_values(self):
+        body = {
+            "_embedded": {"jobOutcomeMetricResourceList": []},
+            "page": {"size": 100, "totalElements": 0, "totalPages": 0, "number": 0},
+        }
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert text.startswith("Job job_123 has no outcome metric values recorded")
+
+    @pytest.mark.asyncio
+    async def test_a_page_past_the_last_one_says_so(self):
+        body = {"page": {"size": 2, "totalElements": 3, "totalPages": 2, "number": 5}}
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123", "page": 5, "size": 2}, body)
+
+        assert text.startswith(
+            "Page 5 of job job_123 holds no outcome metric values: the job has 3 values "
+            "across 2 page(s), so this page is past the last one. This is an answer, not an error."
+        )
+        assert "no outcome metric values recorded" not in text
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["pagination"]["has_next"] is False
+        assert "next_page" not in payload
+
+    @pytest.mark.asyncio
+    async def test_a_page_past_the_end_of_a_job_with_no_values_says_the_job_has_none(self):
+        body = {"page": {"size": 100, "totalElements": 0, "totalPages": 0, "number": 3}}
+
+        text, _ = await _render_outcome_metrics({"job_id": "job_123", "page": 3}, body)
+
+        assert text.startswith("Job job_123 has no outcome metric values recorded")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            [],
+            {"transactions": []},
+            {"_embedded": []},
+            {"_embedded": {}},
+            {"_embedded": {"a": [], "b": []}},
+            {"_embedded": {"jobOutcomeMetricResourceList": ["claims_processed"]}},
+        ],
+        ids=["array", "other-object", "embedded-array", "embedded-empty", "two-lists", "non-object-entry"],
+    )
+    async def test_a_body_of_another_shape_is_refused_rather_than_read_as_empty(self, body):
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert "NOT the same as the job having none" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {},
+            {"page": None},
+            {"_links": _INTERNAL_HREF},
+            {"page": {"number": 0, "size": 100}},
+            {"page": {"number": 0, "size": 100, "totalElements": None, "totalPages": 0}},
+            {"page": {"number": 0, "size": 100, "totalElements": "0", "totalPages": 0}},
+            {"page": {"number": 0, "size": 100, "totalElements": -1, "totalPages": 0}},
+            {"page": {"size": 100, "totalElements": 2, "totalPages": 1}},
+            {"_embedded": {"jobOutcomeMetricResourceList": []}},
+        ],
+        ids=[
+            "bare-object",
+            "null-page",
+            "links-only",
+            "no-total",
+            "null-total",
+            "text-total",
+            "negative-total",
+            "no-page-number",
+            "empty-list-no-page",
+        ],
+    )
+    async def test_an_empty_page_without_totals_that_vouch_for_it_is_refused(self, body):
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert "NOT the same as the job having none" in exc_info.value.message
+        assert "does not show that the job has none" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"page": {"size": 100, "totalElements": 3, "totalPages": 1, "number": 0}},
+            {"page": {"size": 2, "totalElements": 3, "totalPages": 2, "number": 1}},
+            {
+                "_embedded": {"jobOutcomeMetricResourceList": []},
+                "page": {"size": 100, "totalElements": 3, "totalPages": 1, "number": 0},
+            },
+        ],
+        ids=["first-page", "last-page", "empty-list"],
+    )
+    async def test_an_empty_page_whose_totals_say_values_exist_on_it_is_refused(self, body):
+        arguments = {"job_id": "job_123", "page": body["page"]["number"]}
+
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics(arguments, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert "although its page metadata says the job has 3 values" in exc_info.value.message
+        assert "NOT the same as the job having none" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body,observed",
+        [
+            (
+                {"page": {"number": 1, "size": 2, "totalElements": 3, "totalPages": 1}},
+                "counts 3 values across 1 page(s), although 3 values at 2 per page fill 2",
+            ),
+            (
+                {"page": {"number": 1, "size": 100, "totalElements": 3, "totalPages": 0}},
+                "counts 3 values across 0 page(s), although 3 values at 100 per page fill 1",
+            ),
+            (
+                {"page": {"number": 1, "totalElements": 3, "totalPages": 0}},
+                "counts 3 values across 0 page(s)",
+            ),
+            (
+                {"page": {"number": 1, "size": 0, "totalElements": 0, "totalPages": 1}},
+                "counts 0 values across 1 page(s)",
+            ),
+        ],
+        ids=["fewer-pages-than-the-size-needs", "zero-pages", "zero-pages-no-size", "zero-size"],
+    )
+    async def test_an_empty_page_whose_totals_disagree_is_refused_not_read_as_past_the_end(
+        self, body, observed
+    ):
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics({"job_id": "job_123", "page": 1}, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert observed in exc_info.value.message
+        assert "NOT the same as the job having none" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_page_of_values_whose_totals_disagree_with_its_size_is_refused(self):
+        body = copy.deepcopy(OUTCOME_METRICS_PAGE)
+        body["page"] = {"number": 0, "size": 2, "totalElements": 3, "totalPages": 1}
+
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics({"job_id": "job_123", "size": 2}, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert "although 3 values at 2 per page fill 2" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "arguments,body,observed",
+        [
+            (
+                {"job_id": "job_123", "page": 1, "size": 2},
+                OUTCOME_METRICS_PAGE,
+                "page 0, although page 1 was asked for",
+            ),
+            (
+                {"job_id": "job_123", "size": 2},
+                {"page": {"number": 2, "size": 2, "totalElements": 3, "totalPages": 2}},
+                "page 2, although page 0 was asked for",
+            ),
+            (
+                {"job_id": "job_123", "page": 4},
+                {"page": {"number": 3, "size": 100, "totalElements": 0, "totalPages": 0}},
+                "page 3, although page 4 was asked for",
+            ),
+        ],
+        ids=["values-from-another-page", "past-the-end-for-another-page", "empty-job-another-page"],
+    )
+    async def test_an_answer_for_another_page_is_refused(self, arguments, body, observed):
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics(arguments, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert observed in exc_info.value.message
+        assert "No values were returned" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "embedded",
+        [
+            {"jobResourceList": [{"key": "claims_processed", "value": 1}]},
+            {"jobResourceList": []},
+            {"jobOutcomeMetricResourceList": {"key": "claims_processed"}},
+            {},
+        ],
+        ids=["another-collection", "another-empty-collection", "not-a-list", "no-member"],
+    )
+    async def test_an_embedded_object_without_the_documented_list_is_refused(self, embedded):
+        body = {"_embedded": embedded, "page": {"number": 0, "size": 100, "totalElements": 0, "totalPages": 0}}
+
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert "_embedded has no jobOutcomeMetricResourceList list" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_zero_total_spread_over_pages_is_refused_instead_of_offering_a_next_page(self):
+        body = {"page": {"number": 0, "size": 100, "totalElements": 0, "totalPages": 2}}
+
+        with pytest.raises(ToolError) as exc_info:
+            await _render_outcome_metrics({"job_id": "job_123"}, body)
+
+        assert exc_info.value.error_code == ErrorCodes.API_ERROR
+        assert "counts 0 values across 2 page(s)" in exc_info.value.message
+
+
+def _measured_value(key):
+    return {
+        "key": key,
+        "value": 1,
+        "provenance": "MEASURED",
+        "recordedBy": "service:invoice-bot",
+        "source": "sdk",
+        "recordedAt": "2026-12-15T10:00:00Z",
+        "reason": None,
+        "active": True,
+    }
+
+
+# Answers measured on dev (2026-12-15); a tightening of parse_page must keep reading them.
+_DEV_ANSWERS = [
+    (
+        {"job_id": "job_123"},
+        {"page": {"number": 0, "size": 100, "totalElements": 0, "totalPages": 0}},
+        "Job job_123 has no outcome metric values recorded: the platform reports a total of 0. "
+        "This is an answer, not an error.",
+    ),
+    (
+        {"job_id": "job_123", "page": 3},
+        {"page": {"number": 3, "size": 100, "totalElements": 0, "totalPages": 0}},
+        "Job job_123 has no outcome metric values recorded: the platform reports a total of 0. "
+        "This is an answer, not an error.",
+    ),
+    (
+        {"job_id": "job_123"},
+        {
+            "_embedded": {
+                "jobOutcomeMetricResourceList": [
+                    _measured_value("claims_processed"),
+                    _measured_value("quality_rate"),
+                ]
+            },
+            "page": {"number": 0, "size": 100, "totalElements": 2, "totalPages": 1},
+        },
+        "Outcome metric values for job job_123: 2 on page 0 (up to 100 per page). "
+        "The job has 2 values in all, across 1 page(s).",
+    ),
+    (
+        {"job_id": "job_123", "page": 9999, "size": 1},
+        {"page": {"number": 9999, "size": 1, "totalElements": 2, "totalPages": 2}},
+        "Page 9999 of job job_123 holds no outcome metric values: the job has 2 values across "
+        "2 page(s), so this page is past the last one. This is an answer, not an error.",
+    ),
+    (
+        {"job_id": "job_123", "page": 1, "size": 1},
+        {
+            "_embedded": {"jobOutcomeMetricResourceList": [_measured_value("quality_rate")]},
+            "page": {"number": 1, "size": 1, "totalElements": 2, "totalPages": 2},
+        },
+        "Outcome metric values for job job_123: 1 on page 1 (up to 1 per page). "
+        "The job has 2 values in all, across 2 page(s).",
+    ),
+]
+
+
+class TestListOutcomeMetricsReadsTheAnswersMeasuredOnDev:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "arguments,body,leading_text",
+        _DEV_ANSWERS,
+        ids=["empty-job", "empty-job-page-3", "two-values", "past-the-end", "second-of-two"],
+    )
+    async def test_each_measured_answer_is_read_as_the_page_it_is(
+        self, arguments, body, leading_text
+    ):
+        text, client = await _render_outcome_metrics(arguments, body)
+
+        assert text.startswith(leading_text)
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["pagination"] == {
+            "page": body["page"]["number"],
+            "size": body["page"]["size"],
+            "total_items": body["page"]["totalElements"],
+            "total_pages": body["page"]["totalPages"],
+            "has_next": False,
+        }
+        assert "next_page" not in payload
+        client.get_job_outcome_metrics.assert_awaited_once_with(
+            "job_123", page=arguments.get("page"), size=arguments.get("size")
+        )
+
+
+class TestListOutcomeMetricsIsServedByTheReadTool:
+    @pytest.mark.asyncio
+    async def test_manage_jobs_refuses_it_and_names_get_jobs(self):
+        from fastmcp import Client, FastMCP
+
+        from src.revenium_mcp_server.middleware.framework_leak_guard import (
+            FrameworkLeakGuardMiddleware,
+        )
+        from tests.unit._helpers_registered_closures import make_registry
+
+        mcp = FastMCP("jobs-write-side")
+        mcp.add_middleware(FrameworkLeakGuardMiddleware())
+        await make_registry(profile="business")._register_manage_jobs(mcp)
+        client = MagicMock()
+        client.get_job_outcome_metrics = AsyncMock(return_value=OUTCOME_METRICS_PAGE)
+
+        with patch.object(JobManagement, "get_client", AsyncMock(return_value=client)):
+            async with Client(mcp) as connected:
+                result = await connected.call_tool(
+                    "manage_jobs",
+                    {"action": "list_outcome_metrics", "job_id": "job_123"},
+                    raise_on_error=False,
+                )
+
+        text = "\n".join(getattr(part, "text", "") for part in result.content)
+        assert result.is_error
+        assert "get_jobs(action='list_outcome_metrics')" in text
+        client.get_job_outcome_metrics.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_get_jobs_serves_it_with_page_and_size_from_the_call(self):
+        from tests.unit._helpers_registered_closures import call_through_the_boundary
+
+        client = MagicMock()
+        client.get_job_outcome_metrics = AsyncMock(return_value=copy.deepcopy(OUTCOME_METRICS_PAGE))
+
+        with patch.object(JobManagement, "get_client", AsyncMock(return_value=client)):
+            is_error, text, _ = await call_through_the_boundary(
+                "_register_manage_jobs",
+                "get_jobs",
+                {"action": "list_outcome_metrics", "job_id": "job_123", "page": "0", "size": 2},
+                execute=True,
+            )
+
+        assert not is_error, text
+        assert text.startswith("Outcome metric values for job job_123: 2 on page 0")
+        client.get_job_outcome_metrics.assert_awaited_once_with("job_123", page=0, size=2)
+
+    @pytest.mark.asyncio
+    async def test_it_is_advertised_everywhere_an_agent_looks(self, job_mgmt, mock_mgmt_client):
+        assert "list_outcome_metrics" in await job_mgmt._get_supported_actions()
+        capabilities = json.loads((await job_mgmt.handle_action("get_capabilities", {}))[0].text)
+        assert "list_outcome_metrics" in capabilities["business_actions"]
+        assert set(capabilities["parameters"]["list_outcome_metrics"]) >= {"job_id", "page", "size"}
+        examples = json.loads((await job_mgmt.handle_action("get_examples", {}))[0].text)
+        assert examples["list_outcome_metrics"]["example"]["action"] == "list_outcome_metrics"
+        assert "• list_outcome_metrics —" in await job_mgmt._get_agent_summary()
+
+    @pytest.mark.asyncio
+    async def test_the_advertised_next_page_example_is_the_call_the_first_example_leads_to(
+        self, job_mgmt, mock_mgmt_client
+    ):
+        examples = json.loads((await job_mgmt.handle_action("get_examples", {}))[0].text)
+        advertised = examples["list_outcome_metrics"]
+        first_call = {name: value for name, value in advertised["example"].items() if name != "action"}
+
+        text, _ = await _render_outcome_metrics(first_call, OUTCOME_METRICS_PAGE)
+
+        payload = json.loads(text[text.index("\n{") :])
+        assert payload["next_page"] == advertised["next_page_example"]
+
+    @pytest.mark.asyncio
+    async def test_the_capability_examples_read_every_page_at_one_size(
+        self, job_mgmt, mock_mgmt_client
+    ):
+        capabilities = await job_mgmt._get_tool_capabilities()
+        calls = [
+            example
+            for capability in capabilities
+            for example in capability.examples
+            if example.startswith("list_outcome_metrics(")
+        ]
+
+        assert calls == [
+            "list_outcome_metrics(job_id='job_123', size=50)",
+            "list_outcome_metrics(job_id='job_123', page=1, size=50)",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_other_actions_still_ignore_page_and_size(self, job_manager, mock_client):
+        mock_client.get_job_roi.return_value = {"roi": 1.5}
+
+        result = await job_manager.get_job_roi({"job_id": "job_123", "page": -4, "size": 5000})
+
+        mock_client.get_job_roi.assert_awaited_once_with("job_123")
+        assert result["data"] == {"roi": 1.5}

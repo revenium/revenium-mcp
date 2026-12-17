@@ -11,6 +11,11 @@ _DROPPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs"})
 
 _ELLIPSIS = "..."
 
+# A platform warning line is a status line, so it is bounded. A real warning message
+# is one short sentence; anything far longer is not something a reader gains from and
+# would push the rest of the answer off the top of the output.
+PLATFORM_WARNING_MAX_LENGTH = 500
+
 
 def one_line(value: Any, max_length: int) -> str:
     """Flatten a platform value to a single line of at most ``max_length`` characters.

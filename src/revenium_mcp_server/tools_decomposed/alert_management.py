@@ -40,6 +40,11 @@ from ..alerts.anomaly_manager import (
     alert_label,
     put_anomaly,
 )
+from ..common.person_confirmation import (
+    CONFIRM_PERSON_FIELD,
+    CONFIRM_PERSON_NOTE,
+    confirm_person_field_schema,
+)
 from ..alerts.rule_metric_filter import (
     RULE_METRIC_FILTER_KEY,
     RULE_METRIC_FILTER_NOTE,
@@ -61,6 +66,7 @@ from ..alerts.quick_actions import (
     refuse_unhonoured_arguments,
 )
 from ..alerts.semantic_processor import (
+    TOOL_METRIC_PHRASES,
     refuse_a_filter_read_from_text,
     refuse_an_undecided_threshold,
     threshold_read_from_text,
@@ -76,12 +82,16 @@ from ..alerts.update_fidelity import (
     PROVIDER_FILTER_DIMENSIONS,
     PROVIDER_METRICS,
     THRESHOLD_FLOOR_REFUSAL,
+    TOOL_DIMENSION_METRICS,
+    advertised_metric_types,
+    advertised_metrics,
     platform_periods_for,
     refuse_negative_threshold,
     refuse_stored_alert_rule_breach,
     refuse_unsupported_alert_fields,
     stored_alert_refusal,
     tool_dimension_note,
+    tool_metric_guidance,
     unsupported_alert_fields_note,
 )
 from ..client import ReveniumAPIError, ReveniumClient
@@ -111,7 +121,7 @@ from ..common.creator_filter import (
     CREATOR_QUERY_PARAMETER,
     creator_checked_filters,
 )
-from ..common.money import is_finite_number, render_plain_amount
+from ..common.money import is_finite_number, render_dollars, render_plain_amount
 from ..common.one_line import one_line
 from ..common.pagination_performance import validate_pagination_with_performance
 from ..common.thin_tool_defaults import arguments_filled_on_every_call
@@ -137,6 +147,8 @@ from ..alert_metrics import (
     QUALITY_RATE,
     QUALITY_RATE_PREREQUISITES,
     QUALITY_RATE_SUMMARY,
+    format_alert_value,
+    is_money_metric,
 )
 from ..alert_operators import (
     FILTER_IN_OPERATOR_NOTE,
@@ -146,7 +158,7 @@ from ..alert_operators import (
     REJECTED_OPERATORS,
     is_rejected_operator,
 )
-from ..models import AlertType, MetricType
+from ..models import AlertType
 from ..schema.alert_schema import get_alert_metrics_capabilities
 from ..validators import refuse_sub_fifteen_minute_period
 from .unified_tool_base import ToolBase
@@ -244,6 +256,8 @@ ANOMALY_DATA_CHANGE_REASON_NOTE = (
     f"anomaly_data also takes {CHANGE_REASON_FIELD} on create and update. "
     f"{CHANGE_REASON_FIELD_NOTE} The quick create actions take none."
 )
+
+ANOMALY_DATA_WRITE_ONLY_NOTE = f"{ANOMALY_DATA_CHANGE_REASON_NOTE} {CONFIRM_PERSON_NOTE}"
 
 API_KEY_FILTER_EXAMPLE = (
     'create(anomaly_data={"name": "Production key budget", "dataSource": "PROVIDER", '
@@ -402,11 +416,42 @@ def _format_budget_share(share: float) -> str:
     return f"{share * 100:.1f}".rstrip("0").rstrip(".") + "%"
 
 
-def _format_budget_spend(entry: Dict[str, Any]) -> str:
-    return (
-        f"{render_plain_amount(entry.get('currentValue'))}"
-        f"/{render_plain_amount(entry.get('threshold'))}"
+def _budget_figure(entry: Dict[str, Any], value: Any) -> str:
+    """One of a budget's figures in its metric's unit, or without a unit when the entry names no metric."""
+    metric = entry.get("metricType")
+    if not (metric and is_finite_number(value)):
+        return render_plain_amount(value)
+    if is_money_metric(metric):
+        return _signed_dollars(value)
+    return format_alert_value(value, metric)
+
+
+def _signed_dollars(value: Any) -> str:
+    """render_dollars with the sign ahead of the symbol; n/a when missing."""
+    if is_finite_number(value) and value < 0:
+        return f"-{render_dollars(-value)}"
+    return render_dollars(value)
+
+
+def _format_budget_spend(entry: Dict[str, Any], spend: Any) -> str:
+    return f"{_budget_figure(entry, spend)}/{_budget_figure(entry, entry.get('threshold'))}"
+
+
+def _metric_type_reference() -> str:
+    named = ", ".join(
+        ["TOTAL_COST", "COST_PER_TRANSACTION", "TOKEN_COUNT", "ERROR_RATE", "QUALITY_RATE",
+         *advertised_metrics(TOOL_DIMENSION_METRICS)]
     )
+    reference = (
+        f"Metric the alert monitors ({named} and others). Checked against the platform's "
+        "metric list before the request."
+    )
+    if tool_metric_guidance():
+        reference += (
+            " TOOL_COST and TOOL_CALL_COUNT count tool events and take their own alert types "
+            "and scopes; see TOOL_COST and TOOL_CALL_COUNT in get_capabilities"
+        )
+    return reference
 
 
 def _is_over_budget(entry: Dict[str, Any], share: float) -> bool:
@@ -432,7 +477,7 @@ def _spend_outside_every_department(entry: Dict[str, Any]) -> Optional[str]:
     spend = entry.get("spendNotInAnyDepartment")
     if not is_finite_number(spend):
         return None
-    return f"{render_plain_amount(spend)} outside every department (not covered by this budget)"
+    return f"{_budget_figure(entry, spend)} outside every department (not covered by this budget)"
 
 
 def _grouped_budget_parts(entry: Dict[str, Any], group_count: int) -> List[str]:
@@ -443,7 +488,7 @@ def _grouped_budget_parts(entry: Dict[str, Any], group_count: int) -> List[str]:
     together) can read as safe while one group is over. worstPercentUsed and
     risk come from the highest group.
     """
-    parts = [f"{_format_budget_spend(entry)} summed across groups"]
+    parts = [f"{_format_budget_spend(entry, entry.get('currentValue'))} summed across groups"]
     percent = entry.get("percentUsed")
     if isinstance(percent, (int, float)):
         parts.append(f"{_format_budget_share(percent)} used summed across groups")
@@ -505,7 +550,7 @@ def _no_groups_parts(entry: Dict[str, Any]) -> List[str]:
     parts = ["no groups listed for this window, so there is no group spend to sum or check"]
     threshold = entry.get("threshold")
     if is_finite_number(threshold):
-        parts.append(f"threshold {render_plain_amount(threshold)} per group")
+        parts.append(f"threshold {_budget_figure(entry, threshold)} per group")
     return parts
 
 
@@ -545,10 +590,7 @@ def _grouped_budget_summary_parts(entry: Dict[str, Any], summary: Dict[str, Any]
     A deleted department's group is listed but never checked against the limit, so
     groupsOverLimit counts out of checkedGroupCount rather than groupCount.
     """
-    parts = [
-        f"{render_plain_amount(summary['totalCurrentValue'])}"
-        f"/{render_plain_amount(entry['threshold'])} summed across groups"
-    ]
+    parts = [f"{_format_budget_spend(entry, summary['totalCurrentValue'])} summed across groups"]
     parts.extend(_highest_group_part(summary.get("worstPercentUsed")))
     over = summary.get("groupsOverLimit")
     checked = summary.get("checkedGroupCount")
@@ -674,6 +716,124 @@ def _format_budget_notice(entry: Dict[str, Any]) -> Optional[str]:
     return f"note: {_single_line(text, _MESSAGE_MAX_LENGTH)}" if text else None
 
 
+EMPTY_BUDGET_PORTFOLIO = (
+    "**Budget Progress Portfolio**\n\n"
+    "No budget alerts on the team your credentials resolve to "
+    "(other teams you can read may have some). Create one with "
+    "`create_cumulative_usage_alert(...)` to start tracking "
+    "period spend."
+)
+PERIOD_TOTALS_HEADING = "**Totals per budget period**"
+PERIOD_TOTALS_SCOPE_NOTE = (
+    "Over every budget on the team your credentials resolve to that you can read, on every page, "
+    "not only this one. A dollar covered by two budgets counts in both, so these totals can double "
+    "count. Budgets split per group are their own line and are never added to the one-limit line."
+)
+PERIOD_TOTALS_MISSING = (
+    f"{PERIOD_TOTALS_HEADING}: period_totals was asked for, but the platform's answer carries no periodTotals."
+)
+# A metric such as COST_PER_TRANSACTION is in dollars but still sits in otherMetricCounts, so the
+# label names the two metrics the contract totals rather than calling the others "not dollars".
+PERIOD_TOTALS_OTHER_METRICS_LABEL = (
+    "Budgets on other metrics, not in the totals above (those cover TOTAL_COST and TOOL_COST budgets only)"
+)
+
+# notInTotals reason codes, in the words of BudgetPeriodTotalsResource in the platform contract.
+_PERIOD_TOTALS_LEFT_OUT_REASONS = {
+    "INVALID_LIMIT": "the limit is zero or negative",
+    "SPEND_UNAVAILABLE": "spend could not be loaded just now",
+    "DEPARTMENT_DELETED": "the budget's department was deleted",
+    "NO_BILLING_DATA": "a billed budget whose provider has no billing data yet",
+    "BILLING_DATA_STALE": "a billed budget whose provider's billing data has stopped updating",
+    "NOT_CALCULATED": "the budget cannot be calculated; the items leave it out",
+}
+
+
+def _whole_count(value: Any) -> str:
+    return "n/a" if isinstance(value, bool) or not isinstance(value, int) else str(value)
+
+
+def _budgets(value: Any) -> str:
+    return "1 budget" if value == 1 and not isinstance(value, bool) else f"{_whole_count(value)} budgets"
+
+
+def _named_counts(counts: Any, explanations: Dict[str, str]) -> Optional[str]:
+    if not isinstance(counts, dict) or not counts:
+        return None
+    named = []
+    for name, count in counts.items():
+        explanation = explanations.get(name)
+        suffix = f" ({explanation})" if explanation else ""
+        named.append(f"{_single_line(name, _NAME_MAX_LENGTH)} {_whole_count(count)}{suffix}")
+    return ", ".join(named)
+
+
+def _dollar_budget_counts(block: Dict[str, Any], at_risk: str, over: str) -> str:
+    return (
+        f"{_budgets(block.get('budgetCount'))}, switched-off ones included"
+        f" · {_whole_count(block.get('atRiskCount'))} enabled {at_risk}"
+        f" · {_whole_count(block.get('limitReachedCount'))} enabled {over}"
+    )
+
+
+def _ungrouped_dollar_line(block: Any) -> str:
+    label = "One limit per budget"
+    if not isinstance(block, dict):
+        return f"  - {label}: not in the platform's answer"
+    return (
+        f"  - {label}: {_signed_dollars(block.get('spendTotal'))} spent of "
+        f"{_signed_dollars(block.get('limitTotal'))} budgeted · "
+        + _dollar_budget_counts(block, "at risk (70% to 100% used)", "over the limit (more than 100% used)")
+    )
+
+
+def _grouped_dollar_line(block: Any) -> str:
+    label = "Split per group (no limit total: each group has its own limit)"
+    if not isinstance(block, dict):
+        return f"  - {label}: not in the platform's answer"
+    return (
+        f"  - {label}: {_signed_dollars(block.get('spendTotal'))} spent · "
+        + _dollar_budget_counts(
+            block,
+            "with the highest group at risk (70% to 100% used)",
+            "with the highest group over the limit (more than 100% used)",
+        )
+    )
+
+
+def _period_totals_entry(entry: Dict[str, Any]) -> List[str]:
+    period = entry.get("period")
+    period_label = _single_line(period, _NAME_MAX_LENGTH) if period else "Unnamed period"
+    lines = [
+        f"- {period_label} · {_budgets(entry.get('budgetCount'))}",
+        _ungrouped_dollar_line(entry.get("ungroupedDollar")),
+        _grouped_dollar_line(entry.get("groupedDollar")),
+    ]
+    other_metrics = _named_counts(entry.get("otherMetricCounts"), {})
+    if other_metrics:
+        lines.append(f"  - {PERIOD_TOTALS_OTHER_METRICS_LABEL}: {other_metrics}")
+    left_out = _named_counts(entry.get("notInTotals"), _PERIOD_TOTALS_LEFT_OUT_REASONS)
+    if left_out:
+        lines.append(f"  - Left out of both dollar lines: {left_out}")
+    return lines
+
+
+def _period_totals_list(answer: Any) -> Optional[List[Any]]:
+    """The answer's periodTotals list; None when the answer carries none."""
+    totals = answer.get("periodTotals") if isinstance(answer, dict) else None
+    return totals if isinstance(totals, list) else None
+
+
+def _render_period_totals(totals: Optional[List[Any]], requested: bool) -> Optional[str]:
+    """The portfolio's periodTotals block; None when it was neither asked for nor answered."""
+    if totals is None:
+        return PERIOD_TOTALS_MISSING if requested else None
+    if not totals:
+        return f"{PERIOD_TOTALS_HEADING}\n\nNo budget to total."
+    lines = [line for entry in totals if isinstance(entry, dict) for line in _period_totals_entry(entry)]
+    return f"{PERIOD_TOTALS_HEADING}\n{PERIOD_TOTALS_SCOPE_NOTE}\n\n" + "\n".join(lines)
+
+
 def _coded_refusal_details(error: ReveniumAPIError) -> Optional[Tuple[str, str]]:
     """The (code, message) of any 422 whose body names a ``details.code``, whatever the code is."""
     data = error.response_data if isinstance(error.response_data, dict) else {}
@@ -772,13 +932,25 @@ class AlertManagement(ToolBase, SlackPromptingMixin):
         """
         try:
             refuse_history_arguments_the_read_ignores(action, arguments)
+            known_actions = await self._get_supported_actions()
             refuse_arguments_the_action_ignores(
                 action,
                 arguments,
                 BUDGET_GROUP_PAGE_ARGUMENTS,
                 honoured_by=("get_budget_progress",),
-                known_actions=await self._get_supported_actions(),
+                known_actions=known_actions,
                 alternative="To page one per-group budget's groups, call get_budget_progress with anomaly_id",
+            )
+            refuse_arguments_the_action_ignores(
+                action,
+                arguments,
+                ("period_totals",),
+                honoured_by=("get_budget_portfolio",),
+                known_actions=known_actions,
+                alternative=(
+                    "For totals per budget period over every budget on the team, call "
+                    "get_budget_portfolio with page=0 and period_totals=true"
+                ),
             )
             # Get client
             client = await self.get_client(ctx=ctx)
@@ -962,10 +1134,10 @@ class AlertManagement(ToolBase, SlackPromptingMixin):
                     "resource_type": "str (anomalies, alerts)",
                     "list": {"filters": f"dict - {RULE_LIST_FILTERS_NOTE}"},
                     "query": {"filters": f"dict - {RULE_LIST_FILTERS_NOTE}"},
-                    "create": {"anomaly_data": f"dict. {ANOMALY_DATA_CHANGE_REASON_NOTE}"},
+                    "create": {"anomaly_data": f"dict. {ANOMALY_DATA_WRITE_ONLY_NOTE}"},
                     "update": {
                         "anomaly_id": "str",
-                        "anomaly_data": f"dict. {ANOMALY_DATA_CHANGE_REASON_NOTE}",
+                        "anomaly_data": f"dict. {ANOMALY_DATA_WRITE_ONLY_NOTE}",
                     },
                     "delete": {
                         "anomaly_id": "str",
@@ -1100,7 +1272,7 @@ class AlertManagement(ToolBase, SlackPromptingMixin):
                     "create_threshold_alert now supports triggerAfterPersistsDuration parameter",
                     "create_cumulative_usage_alert does not support triggerAfterPersistsDuration (use create() action)",
                     "triggerAfterPersistsDuration works with periodDuration to create persistence-based alerting",
-                    f"Valid metrics: {', '.join([metric.value for metric in MetricType])}",
+                    f"Valid metrics: {', '.join(advertised_metric_types())}",
                 ],
             ),
         ]
@@ -2137,9 +2309,7 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
                             text += f"- **{metric}**\n"
             else:
                 # Fallback to flat list if categorization not available
-                all_metrics = metrics_capabilities.get(
-                    "all", [metric.value for metric in MetricType]
-                )
+                all_metrics = metrics_capabilities.get("all", advertised_metric_types())
                 for metric in all_metrics:
                     text += f"- **{metric}**\n"
 
@@ -2147,8 +2317,8 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
             logger.warning(f"Failed to get metrics capabilities, using MetricType fallback: {e}")
             # Final fallback to MetricType enum
             text += "\n\n## **Available Metrics**\n"
-            for metric in MetricType:
-                text += f"- **{metric.value}**\n"
+            for name in advertised_metric_types():
+                text += f"- **{name}**\n"
 
         # QUALITY_RATE reads like any other metric in the list above and behaves like
         # nothing else in it: the platform evaluates it from job outcome facts. Without
@@ -2167,6 +2337,15 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
             '"value": "code-review"}]})\n'
             "```\n"
         )
+
+        tool_guidance = tool_metric_guidance()
+        tool_rules_pointer = ""
+        if tool_guidance:
+            text += "\n\n### **TOOL_COST and TOOL_CALL_COUNT — tool metrics**\n"
+            text += f"\n{tool_guidance.note}\n\n```bash\n{tool_guidance.example}\n```\n"
+            tool_rules_pointer = (
+                " The rules of a tool rule are under TOOL_COST and TOOL_CALL_COUNT above."
+            )
 
         # Available Operators — the platform narrows operators per alert type, so
         # render them per type rather than as one flat list an agent has to guess
@@ -2220,7 +2399,7 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
             f"\n**DEPARTMENT filters**: {DEPARTMENT_FILTER_GUIDANCE}\n\n"
             f"```bash\n{DEPARTMENT_FILTER_EXAMPLE}\n{DEPARTMENT_PER_PERSON_EXAMPLE}\n```\n"
             f"\n**MODEL_MAKER filters**: {MODEL_MAKER_FILTER_NOTE}\n"
-            f"\n**TOOL filters and groupings**: {tool_dimension_note()}\n"
+            f"\n**TOOL filters and groupings**: {tool_dimension_note()}{tool_rules_pointer}\n"
         )
 
         # Alert Types — same fallback chain. Each enum value carries a short
@@ -2547,6 +2726,12 @@ reset_budget(anomaly_id="anom_123")
 # Team snapshot — every CUMULATIVE_USAGE alert's current-period spend
 # vs. its threshold, with pace-vs-linear status. Paginated.
 get_budget_portfolio(page=0, size=20)
+
+# Page 0 plus, per budget period, spend and limit totals and at-risk and
+# limit-reached counts over every budget you can read on the team, not only
+# the page. A dollar covered by two budgets counts in both; budgets split per
+# group are their own line, with no limit total. Refused on any other page.
+get_budget_portfolio(page=0, period_totals=True)
 
 # Progress for one budget alert (period spend, remaining, percent used,
 # and ahead/behind-vs-linear).
@@ -4078,6 +4263,7 @@ create(resource_type="anomalies", anomaly_data={
         # CRITICAL FIX: Extract metric type from text
         metric_type = "TOTAL_COST"  # default
         metric_keywords = {
+            **TOOL_METRIC_PHRASES,
             "token": "TOKEN_COUNT",
             "tokens": "TOKEN_COUNT",
             "input token": "INPUT_TOKEN_COUNT",
@@ -4801,12 +4987,43 @@ create(resource_type="anomalies", anomaly_data={
 
     @classmethod
     def _budget_portfolio_filters(cls, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """The budget-progress filters plus ``groupLimit``, which only the portfolio declares."""
+        """The budget-progress filters plus ``groupLimit`` and ``periodTotals``, which only the portfolio declares."""
         filters = cls._budget_progress_filters(arguments)
         group_limit = arguments.get("group_limit")
         if group_limit is not None:
             filters["groupLimit"] = cls._validated_group_limit(group_limit)
+        if cls._period_totals_requested(arguments):
+            filters["periodTotals"] = True
         return filters
+
+    @staticmethod
+    def _period_totals_requested(arguments: Dict[str, Any]) -> bool:
+        """Whether the caller asked for period totals; refused off page 0, where the platform ignores it."""
+        requested = arguments.get("period_totals")
+        if requested is None or requested is False:
+            return False
+        if requested is not True:
+            raise create_structured_validation_error(
+                message="period_totals must be true or false",
+                field="period_totals",
+                value=requested,
+                suggestions=["Pass period_totals=true on page 0 for the totals per budget period"],
+            )
+        page = arguments.get("page", 0)
+        if _whole_number(page) != 0:
+            raise create_structured_validation_error(
+                message=(
+                    f"period_totals is answered on page 0 only; the platform ignores it on every "
+                    f"other page, so page={page} would come back without the totals"
+                ),
+                field="period_totals",
+                value=requested,
+                suggestions=[
+                    "Pass page=0 with period_totals=true: the totals cover every budget, not only that page",
+                    f"Omit period_totals to read page {page}",
+                ],
+            )
+        return True
 
     @classmethod
     def _validated_group_limit(cls, value: Any) -> int:
@@ -4959,7 +5176,7 @@ create(resource_type="anomalies", anomaly_data={
         AIAnomalyProgressController.getBudgetPortfolio / .getBudgetProgress /
         .getBudgetProgressBulk — all three declare exactly @RequestParam now and
         includeTrend (plus ids on the bulk endpoint and a Pageable on the
-        portfolio one); the portfolio has since added groupLimit, forwarded by
+        portfolio one); the portfolio has since added groupLimit and periodTotals, forwarded by
         ``_budget_portfolio_filters``, and getBudgetProgress groupPage, groupSize
         and groupSearch (release/v2.29.0), forwarded by
         ``_single_budget_progress_filters``.
@@ -5031,7 +5248,7 @@ create(resource_type="anomalies", anomaly_data={
         elif isinstance(group_count, int):
             parts.extend(_grouped_budget_parts(entry, group_count))
         else:
-            parts.append(_format_budget_spend(entry))
+            parts.append(_format_budget_spend(entry, entry.get("currentValue")))
             percent = entry.get("percentUsed")
             if isinstance(percent, (int, float)):
                 parts.append(_format_budget_usage(entry, percent))
@@ -5066,22 +5283,17 @@ create(resource_type="anomalies", anomaly_data={
 
         entries = client._extract_embedded_data(result)
         pagination = client._extract_pagination_info(result)
+        totals_requested = "periodTotals" in filters
+        totals = _period_totals_list(result)
 
-        if not entries:
-            return [
-                TextContent(
-                    type="text",
-                    text=(
-                        "**Budget Progress Portfolio**\n\n"
-                        "No budget alerts on the team your credentials resolve to "
-                        "(other teams you can read may have some). Create one with "
-                        "`create_cumulative_usage_alert(...)` to start tracking "
-                        "period spend."
-                    ),
-                )
-            ]
+        if not entries and not totals:
+            text = EMPTY_BUDGET_PORTFOLIO
+            if totals_requested and totals is None:
+                text += f"\n\n{PERIOD_TOTALS_MISSING}"
+            return [TextContent(type="text", text=text)]
 
-        lines = [self._render_budget_progress_entry(e) for e in entries]
+        period_totals = _render_period_totals(totals, totals_requested)
+        lines = [self._render_budget_progress_entry(e) for e in entries] or ["No budget on this page."]
 
         total_elements = pagination.get("totalElements")
         total_pages = pagination.get("totalPages")
@@ -5097,6 +5309,8 @@ create(resource_type="anomalies", anomaly_data={
             + "\n".join(lines)
             + f"\n\n{pagination_line}"
         )
+        if period_totals is not None:
+            text += f"\n\n{period_totals}"
         return [TextContent(type="text", text=text)]
 
     async def _handle_get_budget_progress(
@@ -5376,7 +5590,7 @@ create(resource_type="anomalies", anomaly_data={
                 },
                 "metricType": {
                     "type": "string",
-                    "description": "AI metric the alert monitors (TOTAL_COST, COST_PER_TRANSACTION, TOKEN_COUNT, ERROR_RATE, QUALITY_RATE and others). Validated by the platform, not client-side, so a new metric works as soon as it ships",
+                    "description": _metric_type_reference(),
                 },
                 "periodDuration": {
                     "type": "string",
@@ -5442,6 +5656,15 @@ create(resource_type="anomalies", anomaly_data={
                     "maximum": BUDGET_PORTFOLIO_GROUP_LIMIT_RANGE[1],
                     "description": "get_budget_portfolio only: for a per-group budget, return only this many of its highest groups (omit for every group)",
                 },
+                "period_totals": {
+                    "anyOf": [{"type": "boolean"}, {"type": "string"}],
+                    "description": (
+                        "get_budget_portfolio with page 0 only (the platform ignores it on any other "
+                        "page, so pair it with page 0): true adds, per budget period, spend and limit totals and "
+                        "at-risk and limit-reached counts over every budget you can read on the team, "
+                        "not only the page. A dollar covered by two budgets counts in both"
+                    ),
+                },
                 "group_page": {
                     "type": "integer",
                     "minimum": BUDGET_GROUP_PAGE_RANGE[0],
@@ -5490,9 +5713,12 @@ create(resource_type="anomalies", anomaly_data={
                         "Detailed alert configuration object (advanced usage). Its "
                         "'filters' entries are {dimension, operator, value} rows, one "
                         "dimension each. " + FILTER_IN_OPERATOR_NOTE + " "
-                        + ANOMALY_DATA_CHANGE_REASON_NOTE
+                        + ANOMALY_DATA_WRITE_ONLY_NOTE
                     ),
-                    "properties": {CHANGE_REASON_FIELD: change_reason_field_schema()},
+                    "properties": {
+                        CHANGE_REASON_FIELD: change_reason_field_schema(),
+                        CONFIRM_PERSON_FIELD: confirm_person_field_schema(),
+                    },
                 },
                 "metric": {
                     "type": "string",

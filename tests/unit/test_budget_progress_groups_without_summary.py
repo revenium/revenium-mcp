@@ -12,10 +12,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
+from src.revenium_mcp_server.tools_decomposed.alert_management import (
+    AlertManagement,
+    _grouped_budget_summary_parts,
+)
 
 PLATFORM_SUMMARY_LINE = (
-    "- `238852` · metric TOTAL_COST · 0.14/999999 summed across groups"
+    "- `238852` · metric TOTAL_COST · $0.14/$999,999.00 summed across groups"
     " · highest group 0% used (the figure the per-group alert uses)"
     " · 0 of 10 checked groups at or over the threshold"
 )
@@ -101,7 +104,7 @@ async def test_a_group_at_or_over_the_threshold_is_counted_and_sets_the_highest_
     line = await _single(tools, client, _per_model_budget(threshold=100.0, groups=groups))
 
     assert line == (
-        "- `238852` · metric TOTAL_COST · 230/100 summed across groups"
+        "- `238852` · metric TOTAL_COST · $230.00/$100.00 summed across groups"
         " · highest group 120% used (the figure the per-group alert uses)"
         " · 2 of 3 checked groups at or over the threshold"
     )
@@ -114,7 +117,7 @@ async def test_a_deleted_departments_group_is_summed_but_never_checked(tools, cl
     line = await _single(tools, client, _per_model_budget(threshold=100.0, groups=groups))
 
     assert line == (
-        "- `238852` · metric TOTAL_COST · 540/100 summed across groups"
+        "- `238852` · metric TOTAL_COST · $540.00/$100.00 summed across groups"
         " · highest group 40% used (the figure the per-group alert uses)"
         " · 0 of 1 checked groups at or over the threshold"
         " · 2 groups, 1 of them deleted departments' groups that are never checked"
@@ -128,7 +131,7 @@ async def test_only_deleted_departments_groups_give_a_highest_share_of_zero_as_t
     line = await _single(tools, client, _per_model_budget(threshold=100.0, groups=groups))
 
     assert line == (
-        "- `238852` · metric TOTAL_COST · 530/100 summed across groups"
+        "- `238852` · metric TOTAL_COST · $530.00/$100.00 summed across groups"
         " · highest group 0% used (the figure the per-group alert uses)"
         " · 0 of 0 checked groups at or over the threshold"
         " · 2 groups, 2 of them deleted departments' groups that are never checked"
@@ -142,7 +145,7 @@ async def test_the_highest_share_is_floored_at_zero_when_every_checked_spend_is_
     line = await _single(tools, client, _per_model_budget(threshold=100.0, groups=groups))
 
     assert line == (
-        "- `238852` · metric TOTAL_COST · -6/100 summed across groups"
+        "- `238852` · metric TOTAL_COST · -$6.00/$100.00 summed across groups"
         " · highest group 0% used (the figure the per-group alert uses)"
         " · 0 of 2 checked groups at or over the threshold"
     )
@@ -155,7 +158,7 @@ async def test_an_answer_listing_no_groups_says_so_instead_of_summing_nothing(to
     assert line == (
         "- `238852` · metric TOTAL_COST"
         " · no groups listed for this window, so there is no group spend to sum or check"
-        " · threshold 100 per group"
+        " · threshold $100.00 per group"
     )
 
 
@@ -165,7 +168,7 @@ async def test_a_zero_threshold_puts_no_group_over_and_gives_no_highest_share(to
 
     line = await _single(tools, client, _per_model_budget(threshold=0.0, groups=groups))
 
-    assert line == "- `238852` · metric TOTAL_COST · 10/0 summed across groups · 0 of 2 checked groups at or over the threshold"
+    assert line == "- `238852` · metric TOTAL_COST · $10.00/$0.00 summed across groups · 0 of 2 checked groups at or over the threshold"
 
 
 @pytest.mark.asyncio
@@ -182,7 +185,7 @@ async def test_the_highest_share_comes_from_the_highest_groups_spend_when_its_sh
     line = await _single(tools, client, _per_model_budget(threshold=100.0, groups=groups))
 
     assert line == (
-        "- `238852` · metric TOTAL_COST · 160/100 summed across groups"
+        "- `238852` · metric TOTAL_COST · $160.00/$100.00 summed across groups"
         " · highest group 120% used (the figure the per-group alert uses)"
         " · 1 of 2 checked groups at or over the threshold"
     )
@@ -229,7 +232,7 @@ async def test_a_portfolio_row_keeps_its_own_totals_over_its_top_groups(tools, c
     result = await tools._handle_get_budget_portfolio(client, {"group_limit": 2})
 
     assert _line(result[0].text, "l3mMA6") == (
-        "- `l3mMA6` · metric TOTAL_COST · 0.14/999999 summed across groups · 0% used summed across groups"
+        "- `l3mMA6` · metric TOTAL_COST · $0.14/$999,999.00 summed across groups · 0% used summed across groups"
         " · highest group 0% used (the figure the per-group alert uses) · 0 of 10 groups at or over the threshold"
     )
 
@@ -249,7 +252,15 @@ async def test_groups_beside_a_total_of_their_own_are_not_added_up(tools, client
 
     line = await _single(tools, client, body)
 
-    assert line == "- `238852` · metric TOTAL_COST · 5/999999"
+    assert line == "- `238852` · metric TOTAL_COST · $5.00/$999,999.00"
+
+
+def test_a_null_summed_total_reads_as_absent_not_as_the_budgets_own_spend():
+    entry = _per_model_budget(threshold=100.0, currentValue=42.0)
+
+    parts = _grouped_budget_summary_parts(entry, {"totalCurrentValue": None})
+
+    assert parts[0] == "n/a/$100.00 summed across groups"
 
 
 @pytest.mark.asyncio

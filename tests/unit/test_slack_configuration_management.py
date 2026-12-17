@@ -145,6 +145,62 @@ class TestSlackConfigListPagingHints:
         assert "Next page" not in text
 
 
+class TestSlackConfigListPagingBounds:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "paging, message",
+        [
+            ({"size": 0}, "size must be an integer in [1, 100], got 0"),
+            ({"size": -1}, "size must be an integer in [1, 100], got -1"),
+            ({"size": 101}, "size must be an integer in [1, 100], got 101"),
+            ({"page": -1}, "page must be an integer in [0, 10000], got -1"),
+            ({"page": 2147483647}, "page must be an integer in [0, 10000], got 2147483647"),
+            ({"page": 9223372036854775808}, "page exceeds safe integer range"),
+            ({"size": True}, "size must be an integer in [1, 100], got True"),
+        ],
+    )
+    async def test_out_of_range_paging_is_refused_before_the_request(
+        self, config_tool, mock_client, paging, message
+    ):
+        with patch.object(config_tool, "get_client", return_value=mock_client):
+            with pytest.raises(ToolError) as refusal:
+                await config_tool.handle_action("list_configurations", paging)
+
+        assert message in refusal.value.message
+        assert refusal.value.field == next(iter(paging))
+        mock_client.get_slack_configurations.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_out_of_range_paging_is_refused_by_the_dry_run_too(
+        self, config_tool, mock_client
+    ):
+        with patch.object(config_tool, "get_client", return_value=mock_client):
+            with pytest.raises(ToolError) as refusal:
+                await config_tool.handle_action(
+                    "list_configurations", {"size": 0, "dry_run": True}
+                )
+
+        assert refusal.value.field == "size"
+
+    @pytest.mark.asyncio
+    async def test_the_edge_values_are_sent_as_given(self, config_tool, mock_client):
+        with patch.object(config_tool, "get_client", return_value=mock_client):
+            await config_tool.handle_action(
+                "list_configurations", {"page": 10000, "size": 100}
+            )
+
+        mock_client.get_slack_configurations.assert_called_once_with(page=10000, size=100)
+
+    @pytest.mark.asyncio
+    async def test_a_digit_string_is_read_as_its_number(self, config_tool, mock_client):
+        with patch.object(config_tool, "get_client", return_value=mock_client):
+            await config_tool.handle_action(
+                "list_configurations", {"page": "1", "size": "5"}
+            )
+
+        mock_client.get_slack_configurations.assert_called_once_with(page=1, size=5)
+
+
 class TestSlackConfigDryRun:
     """Test dry-run mode prevents actual API calls."""
 

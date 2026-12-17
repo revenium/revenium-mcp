@@ -109,7 +109,7 @@ class TestCreateStandardizedToolExecution:
         mock_tool_class = MagicMock(return_value=mock_tool_instance)
 
         with patch(
-            "src.revenium_mcp_server.tools_decomposed.tool_registry._get_tool_class",
+            "src.revenium_mcp_server.tools_decomposed.tool_registry.get_tool_class",
             return_value=mock_tool_class,
         ):
             result = await func("manage_alerts", "get_capabilities")
@@ -121,7 +121,7 @@ class TestCreateStandardizedToolExecution:
         func = create_standardized_tool_execution()
 
         with patch(
-            "src.revenium_mcp_server.tools_decomposed.tool_registry._get_tool_class",
+            "src.revenium_mcp_server.tools_decomposed.tool_registry.get_tool_class",
             return_value=None,
         ):
             result = await func("nonexistent_tool", "some_action")
@@ -141,7 +141,7 @@ class TestCreateStandardizedToolExecution:
         mock_tool_class = MagicMock(return_value=mock_tool_instance)
 
         with patch(
-            "src.revenium_mcp_server.tools_decomposed.tool_registry._get_tool_class",
+            "src.revenium_mcp_server.tools_decomposed.tool_registry.get_tool_class",
             return_value=mock_tool_class,
         ):
             result = await func("manage_alerts", "list")

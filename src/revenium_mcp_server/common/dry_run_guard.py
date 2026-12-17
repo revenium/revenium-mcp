@@ -14,6 +14,7 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Tuple
 
 from .error_handling import ErrorCodes, raise_refusal
 from .tool_surface import domain_for
+from .usage_submission import without_refused_metering_writes
 from .validation import preprocess_boolean_parameters
 
 DRY_RUN_REFUSED = "the dry_run request was refused and nothing was sent or changed"
@@ -126,8 +127,8 @@ def preview_actions(tool_name: str) -> FrozenSet[str]:
 
 
 def _previews_by_tool(tool_name: str) -> Dict[str, List[str]]:
-    """The actions that honour dry_run, grouped under the public tool that serves each."""
-    previews = sorted(preview_actions(tool_name))
+    """The offered actions that honour dry_run, grouped under the public tool that serves each."""
+    previews = sorted(without_refused_metering_writes(tool_name, preview_actions(tool_name)))
     try:
         domain = domain_for(tool_name)
     except KeyError:

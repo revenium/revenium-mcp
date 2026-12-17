@@ -13,6 +13,7 @@ from ..alert_metrics import (
     QUALITY_RATE_PREREQUISITES,
     QUALITY_RATE_SUMMARY,
     bucket_metrics,
+    quick_reference_metrics,
 )
 from ..alert_operators import (
     ACCEPTED_OPERATORS,
@@ -26,9 +27,10 @@ from ..alerts.update_fidelity import (
     DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT,
     MODEL_MAKER_CALLER_OPERATORS,
     MODEL_MAKER_FILTER_NOTE,
+    advertised_metric_types,
     tool_dimension_note,
+    tool_metric_guidance,
 )
-from ..models import MetricType
 from .discovery_engine import BaseSchemaDiscovery
 
 
@@ -59,7 +61,7 @@ async def get_alert_metrics_capabilities(ucm_helper=None) -> Dict[str, Any]:
 
     # Fallback to user-validated MetricType enum (single source of truth)
     logger.debug("Alert metrics: Using MetricType enum fallback")
-    all_metrics = [metric.value for metric in MetricType]
+    all_metrics = advertised_metric_types()
 
     # Grouped by the explicit mapping in revenium_mcp_server.alert_metrics rather than
     # by substring, which listed ERROR_RATE under performance and quality at once and
@@ -68,6 +70,12 @@ async def get_alert_metrics_capabilities(ucm_helper=None) -> Dict[str, Any]:
         **bucket_metrics(all_metrics),
         "all": all_metrics,
     }
+
+
+def _tool_filter_description() -> str:
+    guidance = tool_metric_guidance()
+    rules = f" {guidance.note}" if guidance else ""
+    return f"Filter by the tool's toolId, as the tool registry lists it. {tool_dimension_note()}{rules}"
 
 
 class AlertSchemaDiscovery(BaseSchemaDiscovery):
@@ -82,7 +90,7 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
         from ..alerts.alert_periods import accepted_period_durations  # noqa: PLC0415
 
         # Get metrics from single source of truth (MetricType enum)
-        all_metrics = [metric.value for metric in MetricType]
+        all_metrics = advertised_metric_types()
 
         # Grouped by the explicit mapping in revenium_mcp_server.alert_metrics
         # (BACK-3103), not by substring.
@@ -207,10 +215,7 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
                     "example": "anthropic",
                 },
                 "TOOL": {
-                    "description": (
-                        "Filter by the tool's toolId, as the tool registry lists it. "
-                        f"{tool_dimension_note()}"
-                    ),
+                    "description": _tool_filter_description(),
                     "operators": ["CONTAINS", "EQUALS", "NOT_EQUALS", FILTER_LIST_OPERATOR],
                     "example": "web_search",
                 },
@@ -465,12 +470,7 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
         """Build quick reference for alerts."""
         return {
             "alert_types": capabilities.get("alert_types", []),
-            "available_metrics": {
-                "cost": capabilities["metrics"]["cost_metrics"],
-                "tokens": capabilities["metrics"]["token_metrics"],
-                "performance": capabilities["metrics"]["performance_metrics"],
-                "quality": capabilities["metrics"]["quality_metrics"],
-            },
+            "available_metrics": quick_reference_metrics(capabilities["metrics"]),
             "operators": {
                 "threshold": capabilities["operators"]["threshold_operators"],
                 "relative_change": capabilities["operators"]["relative_change_operators"],
@@ -490,14 +490,14 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
         """Build common patterns for alerts using dynamic metrics."""
         # Get metrics dynamically from capabilities
         all_metrics = capabilities.get("metrics", {}).get(
-            "all", [metric.value for metric in MetricType]
+            "all", advertised_metric_types()
         )
         buckets = bucket_metrics(all_metrics)
         cost_metrics = buckets["cost_metrics"]
         token_metrics = buckets["token_metrics"]
         performance_metrics = buckets["performance_metrics"]
 
-        return {
+        patterns: Dict[str, Any] = {
             "cost_monitoring": {
                 "metrics": cost_metrics,
                 "operators": ["GREATER_THAN", "GREATER_THAN_OR_EQUAL_TO"],
@@ -521,3 +521,10 @@ class AlertSchemaDiscovery(BaseSchemaDiscovery):
                 "description": "Monitor cumulative usage over calendar periods",
             },
         }
+        tool_guidance = tool_metric_guidance()
+        if tool_guidance:
+            patterns["tool_usage_monitoring"] = {
+                **tool_guidance.usage_pattern,
+                "metrics": buckets["tool_metrics"],
+            }
+        return patterns

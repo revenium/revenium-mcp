@@ -11,14 +11,18 @@ Licensed under the MIT License. See LICENSE file for details.
 import asyncio
 import os
 import sys
-from contextlib import asynccontextmanager
-from typing import Any, AsyncGenerator, List, Optional, Union
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+from typing import Any, AsyncGenerator, Iterator, List, Optional, Union
 
 from dotenv import load_dotenv
 
 # Core MCP dependencies
+import fastmcp
 from fastmcp import FastMCP
+from fastmcp.skills.provider import SkillsDirectoryProvider
 from loguru import logger
+from pydantic import TypeAdapter, ValidationError
 
 # Import MCP types for type checking
 from mcp.types import EmbeddedResource, ImageContent, TextContent
@@ -58,6 +62,8 @@ from .transport_mode import (
 from .health_endpoints import register_health_endpoints
 from .http_transport import build_http_middleware, build_uvicorn_config
 from .server_identity import load_server_identity, register_icon_endpoint
+
+SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 
 
 def _check_app_base_url_drift() -> Optional[str]:
@@ -309,6 +315,48 @@ def server_instructions() -> str:
     return _SELF_HOSTED_INSTRUCTIONS
 
 
+SUBSCRIPTIONS_LISTEN_ENV = "FASTMCP_ENABLE_SUBSCRIPTIONS_LISTEN"
+
+
+def subscriptions_listen_requested() -> bool:
+    """Whether the operator asked for `subscriptions/listen` with FastMCP's own switch.
+
+    Off when the switch is unset: fastmcp 4.2.5 serves the method by default
+    and advertises `listChanged` and `resources.subscribe` to 2026-07-28
+    clients, but this server never publishes a change notification, so a client
+    that opened a listen stream would hold a long-lived connection that carries
+    nothing.
+
+    The environment is read here and not taken from `fastmcp.settings`, which
+    FastMCP fills in when it is imported: that is before this server loads its
+    `.env`, so a switch set there would otherwise be ignored.
+    """
+    raw = os.environ.get(SUBSCRIPTIONS_LISTEN_ENV)
+    if raw is None:
+        return False
+    try:
+        return TypeAdapter(bool).validate_python(raw)
+    except ValidationError:
+        raise ValueError(
+            f"{SUBSCRIPTIONS_LISTEN_ENV} must be a boolean such as true or false, got {raw!r}"
+        ) from None
+
+
+@contextmanager
+def _subscriptions_listen(enabled: bool) -> Iterator[None]:
+    """Hold FastMCP's setting at `enabled` while a server is built, then put it back.
+
+    FastMCP has no constructor argument for this and reads the process-wide
+    setting once, when the server object is created.
+    """
+    previous = fastmcp.settings.enable_subscriptions_listen
+    fastmcp.settings.enable_subscriptions_listen = enabled
+    try:
+        yield
+    finally:
+        fastmcp.settings.enable_subscriptions_listen = previous
+
+
 def create_enhanced_server(auth: Optional[Any] = None) -> FastMCP:
     """Create and configure the enhanced MCP server.
 
@@ -339,28 +387,31 @@ def create_enhanced_server(auth: Optional[Any] = None) -> FastMCP:
 
     server_version = get_package_version()
     identity = load_server_identity()
-    mcp = FastMCP(
-        name=f"Revenium MCP Server v{server_version}",
-        version=server_version,
-        icons=identity.icons(),
-        website_url=identity.website_url,
-        auth=auth,
-        # BACK-2471: advertise `ttlMs`/`cacheScope` on cacheable list results so a
-        # modern client can skip re-fetching `tools/list` on every session. FastMCP
-        # converts the seconds to wire milliseconds and hands a CacheHint to the SDK
-        # low-level server; see MCP_CACHE_HINT_TTL_SECONDS in constants.py for why
-        # these values. Clients that ignore the fields or negotiate a pre-2026-07-28
-        # revision are unaffected — honoring the hint is opt-in on the client side.
-        cache_ttl=MCP_CACHE_HINT_TTL_SECONDS,
-        cache_scope=MCP_CACHE_HINT_SCOPE,
-        instructions=server_instructions(),
-    )
+    with _subscriptions_listen(subscriptions_listen_requested()):
+        mcp = FastMCP(
+            name=f"Revenium MCP Server v{server_version}",
+            version=server_version,
+            icons=identity.icons(),
+            website_url=identity.website_url,
+            auth=auth,
+            # BACK-2471: advertise `ttlMs`/`cacheScope` on cacheable list results so a
+            # modern client can skip re-fetching `tools/list` on every session. FastMCP
+            # converts the seconds to wire milliseconds and hands a CacheHint to the SDK
+            # low-level server; see MCP_CACHE_HINT_TTL_SECONDS in constants.py for why
+            # these values. Clients that ignore the fields or negotiate a pre-2026-07-28
+            # revision are unaffected — honoring the hint is opt-in on the client side.
+            cache_ttl=MCP_CACHE_HINT_TTL_SECONDS,
+            cache_scope=MCP_CACHE_HINT_SCOPE,
+            instructions=server_instructions(),
+        )
 
     # BACK-1312: translate Pydantic ValidationError raised by FastMCP's
     # signature-binding layer into clean ToolError envelopes (no
     # `errors.pydantic.dev` URLs, no `call[<tool>]` framing).
     from .middleware.framework_leak_guard import FrameworkLeakGuardMiddleware
     mcp.add_middleware(FrameworkLeakGuardMiddleware())
+
+    mcp.add_provider(SkillsDirectoryProvider(SKILLS_DIR))
 
     # /health, /ready and /icon.png are auth-exempt by FastMCP design (custom
     # routes are appended outside RequireAuthMiddleware) and inert in stdio mode.

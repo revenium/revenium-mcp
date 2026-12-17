@@ -462,6 +462,13 @@ def configured_default_email() -> Optional[str]:
     return _usable_email(get_environment_value(EMAIL_SETTING))
 
 
+DEFAULT_RECIPIENT = (
+    "the signed-in user's own email on the hosted server, or on a local server the address "
+    "saved with manage_system_setup update_email, else REVENIUM_DEFAULT_EMAIL, else the email "
+    "of the account that owns the API key"
+)
+
+
 def notification_email_with_source() -> Tuple[Optional[str], Optional[str]]:
     """The notification email and the SOURCE_* layer it came from, skipping blanks and the placeholder.
 

@@ -19,7 +19,9 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
 
+from ..auth import auth_mode
 from .department_aliases import DEPRECATED_ACTION_ALIASES
+from .insights_run_scope import INSIGHTS_RUN_SCOPE
 
 READ_ACTION_PREFIXES: Tuple[str, ...] = (
     "analy",
@@ -61,6 +63,8 @@ class ToolDomain:
     write_title: Optional[str] = None
     write_actions: FrozenSet[str] = frozenset()
     read_overrides: FrozenSet[str] = frozenset()
+    without_submission_read_description: Optional[str] = None
+    without_submission_write_description: Optional[str] = None
 
     @property
     def sides(self) -> Tuple[ToolSide, ...]:
@@ -83,6 +87,15 @@ class ToolDomain:
         return self.write_title or f"Manage {self.title}"
 
     def description_for(self, side: ToolSide) -> str:
+        """The description published for ``side``; a server that cannot submit usage gets its own text where the domain has one."""
+        if not auth_mode.usage_submission_available():
+            without_submission = (
+                self.without_submission_write_description
+                if side is ToolSide.WRITE
+                else self.without_submission_read_description
+            )
+            if without_submission:
+                return without_submission
         if side is ToolSide.WRITE and self.write_description:
             return self.write_description
         return self.read_description
@@ -237,12 +250,14 @@ TOOL_DOMAINS: Tuple[ToolDomain, ...] = (
         read_name="get_ai_insights",
         read_description=(
             "Reads AI cost-intelligence runs, their findings and the feedback given on them. "
-            "Not for starting a run; manage_ai_insights does that."
+            "Not for starting a run; manage_ai_insights does that. "
+            f"{INSIGHTS_RUN_SCOPE}"
         ),
         write_name="manage_ai_insights",
         write_description=(
             "Starts an AI cost-intelligence run or records feedback on a recommendation. "
-            "Not for reading results; get_ai_insights does that."
+            "Not for reading results; get_ai_insights does that. "
+            f"{INSIGHTS_RUN_SCOPE}"
         ),
         write_actions=frozenset({"submit_feedback", "trigger_run"}),
     ),
@@ -269,6 +284,16 @@ TOOL_DOMAINS: Tuple[ToolDomain, ...] = (
             "Not for looking transactions up; get_metering does that."
         ),
         write_actions=frozenset({"submit_ai_transaction"}),
+        without_submission_read_description=(
+            "Looks up metered AI transactions, supported models and integration guides, "
+            "and checks a transaction payload with validate. Sending usage needs a metering "
+            "API key, so it is done from a Revenium SDK or middleware, not here."
+        ),
+        without_submission_write_description=(
+            "Sends nothing with your Revenium sign-in: submitting AI usage needs a metering "
+            "API key, so send it from a Revenium SDK or middleware. get_metering looks "
+            "transactions up and checks a payload with validate."
+        ),
     ),
     ToolDomain(
         key="manage_customers",
@@ -414,8 +439,8 @@ TOOL_DOMAINS: Tuple[ToolDomain, ...] = (
         title="All Jobs",
         read_name="get_jobs",
         read_description=(
-            "Lists and reads jobs, their transactions, ROI, conversion funnels and job type "
-            "economics. Not for reporting outcomes; manage_jobs does that."
+            "Lists and reads jobs, their transactions, ROI, outcome metric values, conversion "
+            "funnels and job type economics. Not for reporting outcomes; manage_jobs does that."
         ),
         write_name="manage_jobs",
         write_description=(
@@ -456,6 +481,11 @@ TOOL_DOMAINS: Tuple[ToolDomain, ...] = (
                 "replace",
                 "update",
             }
+        ),
+        without_submission_write_description=(
+            "Registers, updates and deletes tools. Recording tool usage events needs a "
+            "metering API key, so send them from a Revenium SDK or middleware, not here. "
+            "Not for reading the registry; get_tools does that."
         ),
     ),
     ToolDomain(

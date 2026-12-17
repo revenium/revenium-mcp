@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "revenium-mcp"
-version = "0.14.0"
+version = "0.15.0"
 description = "Model Context Protocol (MCP) server for Revenium API monitoring, analytics, and AI spending management"
 readme = "README.md"
 license = "MIT"
@@ -44,15 +44,20 @@ dependencies = [
     # pip recovery note in the CI workflow. 4.x depends on mcp 2.x, so the
     # server speaks the 2026-07-28 protocol revision; fastmcp negotiates the
     # best mutual era per connection, so legacy clients keep working.
-    # Pinned at 4.0.10 (BACK-4637): 4.0.4 stopped logging the rejected value of
+    # Security floor 4.0.10 (BACK-4637): 4.0.4 stopped logging the rejected value of
     # an argument that fails tool validation (before it, a misplaced
     # credential secret reached the server log) and made OAuthProxy refuse an
     # ID-JAG token when identity assertion is not configured; 4.0.8 revokes
     # the upstream refresh token instead of sending the proxy's own upstream.
-    # 4.0.10 is the newest 4.x release at least two weeks old on 2026-10-16;
-    # its dependency set (pydantic, mcp 2.x, py-key-value-aio <0.5) matches
-    # 4.0.0's.
-    "fastmcp==4.0.10",
+    # 4.0.10 was the newest 4.x release at least two weeks old on 2026-10-16.
+    # Pinned at 4.2.5 (BACK-7157), the newest 4.2.x release at least two weeks
+    # old on 2026-12-07. The 4.2 line adds the MCP Skills extension
+    # (fastmcp.skills), which serves the skills folder (BACK-6592). Its dependency
+    # set moves: fastmcp-slim now requires mcp >=2.3.0 (the lock goes from
+    # 2.1.1 to 2.3.0), authlib >=1.9.5 and joserfc >=1.7.6, and it accepts
+    # py-key-value-aio up to <0.6.0. 4.2.5 also turns `subscriptions/listen`
+    # on by default, which create_enhanced_server keeps off unless asked.
+    "fastmcp==4.2.5",
     "httpx>=0.25.0",
     # Floor tracks the pinned fastmcp: fastmcp-slim 4.x requires pydantic
     # >=2.12, and the MCP SDK v2 snake_case field bridge needs it.
@@ -73,7 +78,8 @@ dependencies = [
     # Direct dependency: auth/client_storage.py imports key_value.aio for the
     # OAuth proxy's shared Redis store. Floor 0.4.5: earlier RedisStore drops
     # the rediss:// scheme (no TLS), which hangs every storage call against
-    # the TLS-required ElastiCache. Ceiling matches the pinned fastmcp's pin.
+    # the TLS-required ElastiCache. Ceiling stays at the 0.4 line although
+    # fastmcp 4.2.5 accepts <0.6.0: 0.5.x has not been run against ElastiCache.
     "py-key-value-aio>=0.4.5,<0.5.0",
 ]
 
@@ -142,7 +148,7 @@ where = ["src"]
 "" = "src"
 
 [tool.setuptools.package-data]
-revenium_mcp_server = ["static/*.png"]
+revenium_mcp_server = ["static/*.png", "skills/*/*"]
 
 [tool.mypy]
 python_version = "3.11"

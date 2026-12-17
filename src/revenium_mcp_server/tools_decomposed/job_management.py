@@ -160,6 +160,7 @@ which keys a job type declares is server state, and a copy of it here would
 drift.
 """
 
+import dataclasses
 import json
 import re
 import time
@@ -194,6 +195,7 @@ from ..introspection.metadata import (
     ToolType,
     UsagePattern,
 )
+from . import job_outcome_metrics, job_transactions
 from .unified_tool_base import ToolBase
 
 
@@ -542,17 +544,48 @@ _ROI_SUMMARY_FIELDS: Tuple[str, ...] = (
 
 _ROI_FIELD_UNAVAILABLE = "unavailable"
 
-# toolCostAttribution says how externalToolCost reached a job type. Without it
-# a reader cannot tell a measured cost from an apportioned one, so the tool
-# publishes the qualifier and its meaning rather than folding the number into a
-# single total. ALLOCATED_BY_AGENT is the only value the operation declares
-# today; an unrecognised one is reported verbatim with no gloss invented for it.
+# toolCostAttribution says how externalToolCost and humanCost reached a job
+# type. Without it a reader cannot tell a measured cost from an apportioned one,
+# so the tool publishes the qualifier and its meaning rather than folding the
+# number into a single total. A deployment from before the per-job attribution
+# still answers ALLOCATED_BY_AGENT, so its gloss stays; an unrecognised value is
+# reported verbatim with no gloss invented for it.
 _TOOL_COST_ATTRIBUTION_NOTES: Dict[str, str] = {
     "ALLOCATED_BY_AGENT": (
-        "ALLOCATED_BY_AGENT: external tool cost was apportioned to job types "
+        "ALLOCATED_BY_AGENT: external tool and human cost was apportioned to job types "
         "via the agent that incurred it, not measured per job type directly."
     ),
+    "BY_JOB_ELSE_AGENT_SHARE": (
+        "BY_JOB_ELSE_AGENT_SHARE: a tool or human charge whose tool event names one "
+        "of your jobs went wholly to that job's type. A charge that names no job was "
+        "split across the job types its agent served in the date range, by their "
+        "share of the agent's AI cost, or of its jobs when that cost is zero, so that "
+        "part is an allocation, not a measurement. A charge that names no job and "
+        "whose agent ran no job in the date range is in no row; the summary reports "
+        "it as unattributedToolCost. Each charge is counted once."
+    ),
 }
+
+# Cost the summary reports beside its rows. Neither figure is part of
+# summary.totalCost, so a reader who adds up the rows has to be told they exist
+# and what they are. They are deliberately not in _ROI_SUMMARY_FIELDS: a
+# deployment that does not send them has nothing missing, and a declared field
+# that is absent would read as "unavailable".
+_ROI_COST_OUTSIDE_ROWS_NOTES: Dict[str, str] = {
+    "unattributedToolCost": (
+        "unattributedToolCost: tool and human cost no job type can claim. Its tool "
+        "event names no job of yours, and its agent ran no job in the date range."
+    ),
+    "toolCostOutsideJobTypeRows": (
+        "toolCostOutsideJobTypeRows: tool and human cost attributed to a job type "
+        "that is not listed, because none of its jobs was created in the date range "
+        "or your billing settings exclude every AI call of those jobs."
+    ),
+}
+_ROI_COST_OUTSIDE_ROWS_TOTAL_NOTE = (
+    "summary.totalCost covers the listed job types only and excludes these figures; "
+    "overallROI is computed from that totalCost."
+)
 
 
 # ===========================================================================
@@ -1852,6 +1885,16 @@ def _tool_cost_attribution_notes(rows: List[Dict[str, Any]]) -> List[str]:
     ]
 
 
+def _cost_outside_rows_notes(summary: Dict[str, Any]) -> List[str]:
+    """Explain each cost figure ``summary`` carries beside its rows, and what totalCost leaves out."""
+    notes = [
+        note
+        for field, note in _ROI_COST_OUTSIDE_ROWS_NOTES.items()
+        if summary.get(field) is not None
+    ]
+    return [*notes, _ROI_COST_OUTSIDE_ROWS_TOTAL_NOTE] if notes else []
+
+
 def _roi_summary_heading(result: Dict[str, Any]) -> List[str]:
     """The ROI summary's heading: the window the platform answered for.
 
@@ -1934,8 +1977,14 @@ def _render_roi_summary(result: Dict[str, Any]) -> str:
     notes = result.get("cost_attribution", {}).get("notes") or []
     if notes:
         lines.append("")
-        lines.append("How external tool cost was attributed (toolCostAttribution):")
+        lines.append("How external tool and human cost was attributed (toolCostAttribution):")
         lines.extend(f"- {note}" for note in notes)
+
+    outside_rows = result.get("cost_outside_rows", {}).get("notes") or []
+    if outside_rows:
+        lines.append("")
+        lines.append("Cost the summary reports outside the job type rows:")
+        lines.extend(f"- {note}" for note in outside_rows)
 
     not_applied = result.get("filters_not_applied")
     if isinstance(not_applied, dict):
@@ -1956,69 +2005,6 @@ def _render_roi_summary(result: Dict[str, Any]) -> str:
 
     lines.extend(["", json.dumps(result, indent=2)])
     return "\n".join(lines)
-
-
-def _parse_job_transactions(job_id: str, response: Any) -> Tuple[List[Any], int]:
-    """Read the platform's ``{"transactions": [...], "totalCount": N}`` body.
-
-    Anything else raises, for the reason ``_require_roi_summary_envelope``
-    raises: coercing an unexpected body to ``[]`` would report a contract
-    failure as "this job made no calls". Only a genuine ``transactions: []``
-    is an empty result.
-
-    Raises:
-        ToolError: when the body is not an object or carries no
-            ``transactions`` array; the message names what arrived.
-    """
-    transactions = response.get("transactions") if isinstance(response, dict) else None
-    if not isinstance(transactions, list):
-        raise _job_transactions_contract_error(job_id, response)
-    total_count = response.get("totalCount")
-    if not isinstance(total_count, int) or isinstance(total_count, bool):
-        total_count = len(transactions)
-    return transactions, total_count
-
-
-def _job_transactions_contract_error(job_id: str, response: Any) -> ToolError:
-    if isinstance(response, dict):
-        observed = f"the body is an object with top-level keys {sorted(response.keys())}"
-    else:
-        observed = f"the body is a {type(response).__name__}, not an object"
-    return ToolError(
-        message=(
-            f"The job transactions endpoint answered for job '{job_id}' with "
-            f"something other than the published object carrying a transactions "
-            f"array; {observed}. No transactions were returned, and this is NOT "
-            "the same as the job having none."
-        ),
-        error_code=ErrorCodes.API_ERROR,
-        field="job_id",
-        value=job_id,
-        context={"job_id": job_id, "observed_type": type(response).__name__},
-        suggestions=[
-            "Retry the request; a truncated or proxied response can produce this",
-            "If it persists, the endpoint's response contract has changed and the MCP needs updating",
-        ],
-    )
-
-
-def _refuse_job_transactions_paging(arguments: Dict[str, Any]) -> None:
-    for label, default in (("page", _DEFAULT_JOBS_PAGE), ("size", _DEFAULT_JOBS_SIZE)):
-        value = arguments.get(label, default)
-        if value != default:
-            raise ToolError(
-                message=(
-                    f"get_job_transactions is not paged: it returns every transaction "
-                    f"of the job in one answer, so {label}={value!r} cannot be honoured."
-                ),
-                error_code=ErrorCodes.VALIDATION_ERROR,
-                field=label,
-                value=value,
-                suggestions=[
-                    f"Call get_job_transactions without {label}; the answer already "
-                    "holds every transaction and the platform's total_count",
-                ],
-            )
 
 
 def _validate_jobs_pagination(page: Any, size: Any) -> None:
@@ -2137,7 +2123,7 @@ class JobManager:
         return {"action": "get_job", "job_id": job_id, "data": _strip_links(result)}
 
     async def get_job_transactions(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Get transactions for a job."""
+        """Get one page of a job's transactions and the job's total from its ROI."""
         job_id = arguments.get("job_id")
         if not job_id:
             raise ToolError(
@@ -2147,15 +2133,18 @@ class JobManager:
                 suggestions=["Use list_jobs to find valid job IDs"],
             )
         _refuse_job_id_off_its_path(job_id, "get_job_transactions")
-        _refuse_job_transactions_paging(arguments)
-        response = await self.client.get_job_transactions(job_id)
-        transactions, total_count = _parse_job_transactions(job_id, response)
-        return {
-            "action": "get_job_transactions",
-            "job_id": job_id,
-            "data": _strip_links(transactions),
-            "total_count": total_count,
-        }
+        cursor, size = job_transactions.requested_page(arguments)
+        try:
+            response = await self.client.get_job_transactions(job_id, cursor=cursor, size=size)
+        except ReveniumAPIError as exc:
+            refusal = job_transactions.upstream_page_refusal(exc, job_id=job_id, cursor=cursor, size=size)
+            if refusal is None:
+                raise
+            raise refusal from exc
+        page = job_transactions.parse_page(job_id, response, cursor_sent=cursor, size_sent=size)
+        page = dataclasses.replace(page, transactions=_strip_links(page.transactions))
+        total = await job_transactions.read_total(self.client, job_id)
+        return job_transactions.page_result(job_id, page, total, size)
 
     async def get_job_roi(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Get ROI metrics for a job."""
@@ -2203,8 +2192,8 @@ class JobManager:
         the per-type cost breakdown (tokenCost, modalityCost, externalToolCost,
         humanCost -- modalityCost is image, video and audio generation spend),
         the outcome counts, the derived ROI figures, and the
-        ``toolCostAttribution`` qualifier saying how external tool cost reached
-        each job type. This used to be a get_job_types call plus one
+        ``toolCostAttribution`` qualifier saying how external tool and human
+        cost reached each job type. This used to be a get_job_types call plus one
         conversion-funnel request per type, aggregated here; that fan-out could
         not produce the cost breakdown or the qualifier at all, and grew a
         request per job type.
@@ -2251,9 +2240,10 @@ class JobManager:
             _normalize_roi_fields(row, _ROI_ROW_FIELDS) for row in payload["byJobType"]
         ]
 
+        summary = _normalize_roi_fields(payload.get("summary"), _ROI_SUMMARY_FIELDS)
         result: Dict[str, Any] = {
             "action": "get_roi_summary",
-            "summary": _normalize_roi_fields(payload.get("summary"), _ROI_SUMMARY_FIELDS),
+            "summary": summary,
             "by_job_type": rows,
             "cost_attribution": {
                 "field": "toolCostAttribution",
@@ -2263,6 +2253,9 @@ class JobManager:
             "filters_applied": forwarded or None,
             "metadata": {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S")},
         }
+        outside_rows_notes = _cost_outside_rows_notes(summary)
+        if outside_rows_notes:
+            result["cost_outside_rows"] = {"notes": outside_rows_notes}
         if not_forwarded:
             # Named, not dropped: the answer is not narrowed by these, and a
             # caller who passed one has to know the result is wider than asked.
@@ -2798,6 +2791,25 @@ class JobManager:
             "resolution_note": _METRIC_RESOLUTION_NOTE,
         }
 
+    async def list_outcome_metrics(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Read one page of the outcome metric values recorded on a job, corrections included."""
+        job_id = arguments.get("job_id")
+        if not job_id:
+            raise ToolError(
+                message=f"job_id is required for {job_outcome_metrics.ACTION} action",
+                error_code=ErrorCodes.VALIDATION_ERROR,
+                field="job_id",
+                suggestions=["Use list_jobs to find valid job IDs"],
+            )
+        _refuse_job_id_off_its_path(job_id, job_outcome_metrics.ACTION)
+        page, size = job_outcome_metrics.requested_page(arguments)
+        response = await self.client.get_job_outcome_metrics(job_id, page=page, size=size)
+        parsed = job_outcome_metrics.parse_page(job_id, response, page_sent=page)
+        parsed = dataclasses.replace(parsed, values=_strip_links(parsed.values))
+        return job_outcome_metrics.page_result(
+            job_id, parsed, requested_page=page, requested_size=size
+        )
+
     @staticmethod
     def _outcome_conflict_error(
         job_id: str, error: ReveniumAPIError, sent_version: Any
@@ -2857,7 +2869,8 @@ class JobManagement(ToolBase):
         "Job type economics: get_job_type_economics, "
         "upsert_job_type_economics, list_job_type_baselines, "
         "create_job_type_baseline, report_period_facts, "
-        "append_outcome_metrics. "
+        "append_outcome_metrics, list_outcome_metrics (read back a job's outcome "
+        "metric values, corrections included). "
         "Use get_capabilities() for full details or get_examples() for usage templates."
     )
     business_category = "Core Business Management Tools"
@@ -2873,6 +2886,7 @@ class JobManagement(ToolBase):
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle job management actions."""
         try:
+            job_transactions.refuse_cursor_on_another_action(action, arguments)
             client = await self.get_client(ctx=ctx)
             job_manager = JobManager(client)
 
@@ -2901,6 +2915,7 @@ class JobManagement(ToolBase):
                         "create_job_type_baseline",
                         "report_period_facts",
                         "append_outcome_metrics",
+                        "list_outcome_metrics",
                     ],
                     "meta_actions": [
                         "get_capabilities",
@@ -2939,7 +2954,22 @@ class JobManagement(ToolBase):
                         },
                         "get_job_transactions": {
                             "job_id": "str (required)",
-                            "returns": "every transaction of the job and the platform's total_count; not paged",
+                            "cursor": (
+                                "str (optional) — the cursor a previous answer for the same "
+                                "job gave, passed back unchanged; leave it out for the first page"
+                            ),
+                            "size": (
+                                f"int (optional, 1 to {job_transactions.MAX_JOB_TRANSACTIONS_PAGE_SIZE}, "
+                                f"default {job_transactions.PLATFORM_DEFAULT_JOB_TRANSACTIONS_PAGE_SIZE}) — "
+                                "transactions per page"
+                            ),
+                            "page": "not accepted; this action pages by cursor",
+                            "returns": (
+                                "one page of the job's transactions, has_more, the cursor for "
+                                "the next page (null on the last page), and total_count — the "
+                                "job's transactionCount from its ROI, or null with "
+                                "total_count_unavailable when that read fails"
+                            ),
                         },
                         "get_job_roi": {"job_id": "str (required)"},
                         "get_job_types": {},
@@ -2971,13 +3001,17 @@ class JobManagement(ToolBase):
                                 "costPerConversion, costPerOutcome, roi, successRate, and "
                                 "toolCostAttribution. Plus a summary block (totalJobTypes, "
                                 "totalJobs, totalCost, totalValue, overallROI). A field the "
-                                "endpoint does not report reads as \"unavailable\", never as 0."
+                                "endpoint does not report reads as \"unavailable\", never as 0. "
+                                "The summary may also carry cost outside the rows. "
+                                + " ".join(_ROI_COST_OUTSIDE_ROWS_NOTES.values())
+                                + " "
+                                + _ROI_COST_OUTSIDE_ROWS_TOTAL_NOTE
                             ),
                             "toolCostAttribution": (
-                                "How externalToolCost reached each job type. "
-                                "ALLOCATED_BY_AGENT means it was apportioned via the agent "
-                                "that incurred the cost, not measured per job type directly "
-                                "— read those figures as an allocation, not a measurement."
+                                "How externalToolCost and humanCost reached each job type. "
+                                + " ".join(_TOOL_COST_ATTRIBUTION_NOTES.values())
+                                + " Read an apportioned figure as an allocation, not a "
+                                "measurement."
                             ),
                         },
                         "report_outcome": {
@@ -3146,6 +3180,27 @@ class JobManagement(ToolBase):
                                 "stands and a declared PER_JOB fact was measured later"
                             ),
                         },
+                        "list_outcome_metrics": {
+                            "job_id": "str (required)",
+                            "page": "int (optional, 0 or more, default 0) — zero-based page number",
+                            "size": (
+                                f"int (optional, 1 to {job_outcome_metrics.MAX_OUTCOME_METRICS_PAGE_SIZE}, "
+                                f"default {job_outcome_metrics.PLATFORM_DEFAULT_OUTCOME_METRICS_PAGE_SIZE}) "
+                                "— values per page"
+                            ),
+                            "returns": (
+                                "one page of the job's outcome metric values, each with "
+                                + ", ".join(job_outcome_metrics.VALUE_FIELDS)
+                                + ", plus pagination (page, size, total_items, total_pages, "
+                                "has_next) and next_page when more follow, or when the "
+                                "platform sent no totals (has_next null) as the call that "
+                                "checks whether more follow. A job with no "
+                                "values answers an empty page, reported as such and not as "
+                                "an error."
+                            ),
+                            "corrections": job_outcome_metrics.CORRECTION_NOTE,
+                            "paging": job_outcome_metrics.PAGING_NOTE,
+                        },
                         "list_session_attributions": {
                             "session_id": (
                                 "str (required) — the coding-assistant session "
@@ -3212,10 +3267,20 @@ class JobManagement(ToolBase):
                         "example": {"action": "get_job", "job_id": "job_123"},
                     },
                     "get_job_transactions": {
-                        "description": "Get transactions for a job",
+                        "description": (
+                            "Get one page of a job's transactions (up to "
+                            f"{job_transactions.MAX_JOB_TRANSACTIONS_PAGE_SIZE}) and the job's "
+                            "total. When has_more is true, call again with the cursor the "
+                            "answer gave to read the next page"
+                        ),
                         "example": {
                             "action": "get_job_transactions",
                             "job_id": "job_123",
+                        },
+                        "next_page_example": {
+                            "action": "get_job_transactions",
+                            "job_id": "job_123",
+                            "cursor": "<cursor from the previous answer>",
                         },
                     },
                     "get_job_roi": {
@@ -3239,10 +3304,9 @@ class JobManagement(ToolBase):
                             "Published ROI summary, one row per job type: cost split into "
                             "tokenCost, modalityCost (image, video and audio generation), "
                             "externalToolCost and humanCost, outcome counts, "
-                            "value, roi, successRate, and toolCostAttribution. "
-                            "toolCostAttribution=ALLOCATED_BY_AGENT means externalToolCost "
-                            "was apportioned to the job type via the agent that incurred "
-                            "it rather than measured directly"
+                            "value, roi, successRate, and toolCostAttribution, which says "
+                            "whether tool and human cost was measured per job or "
+                            "apportioned by agent; the answer explains the value it carries"
                         ),
                         "example": {"action": "get_roi_summary"},
                         "with_filters": {
@@ -3528,6 +3592,20 @@ class JobManagement(ToolBase):
                             ],
                         },
                     },
+                    "list_outcome_metrics": {
+                        "description": (
+                            "Read back the outcome metric values recorded on a job, one "
+                            "page at a time, corrections included: a corrected value stays "
+                            "listed with active=false"
+                        ),
+                        "paging": job_outcome_metrics.PAGING_NOTE,
+                        "example": {"action": "list_outcome_metrics", "job_id": "job_123"},
+                        "next_page_example": {
+                            "action": "list_outcome_metrics",
+                            "job_id": "job_123",
+                            "page": 1,
+                        },
+                    },
                     "list_session_attributions": {
                         "description": (
                             "Read the ticket attributions recorded for a coding-assistant "
@@ -3581,13 +3659,7 @@ class JobManagement(ToolBase):
 
             elif action == "get_job_transactions":
                 result = await job_manager.get_job_transactions(arguments)
-                return [
-                    TextContent(
-                        type="text",
-                        text=f"Transactions for job {arguments.get('job_id')}:\n\n"
-                        + json.dumps(result, indent=2),
-                    )
-                ]
+                return [TextContent(type="text", text=job_transactions.render(result))]
 
             elif action == "get_job_roi":
                 result = await job_manager.get_job_roi(arguments)
@@ -3717,6 +3789,10 @@ class JobManagement(ToolBase):
                     )
                 ]
 
+            elif action == "list_outcome_metrics":
+                result = await job_manager.list_outcome_metrics(arguments)
+                return [TextContent(type="text", text=job_outcome_metrics.render(result))]
+
             elif action == "list_session_attributions":
                 result = await job_manager.list_session_attributions(arguments)
                 return [
@@ -3764,6 +3840,7 @@ class JobManagement(ToolBase):
             "create_job_type_baseline",
             "report_period_facts",
             "append_outcome_metrics",
+            "list_outcome_metrics",
         ]
 
     async def _get_tool_capabilities(self) -> List[ToolCapability]:
@@ -3789,7 +3866,11 @@ class JobManagement(ToolBase):
                     "attribution qualifier"
                 ),
                 parameters={
-                    "get_job_transactions": {"job_id": "str"},
+                    "get_job_transactions": {
+                        "job_id": "str",
+                        "cursor": "str (optional, from the previous answer)",
+                        "size": f"int (optional, 1 to {job_transactions.MAX_JOB_TRANSACTIONS_PAGE_SIZE})",
+                    },
                     "get_job_roi": {"job_id": "str"},
                     "get_conversion_funnel": {"filters": "dict (optional)"},
                     "get_roi_summary": {
@@ -3802,6 +3883,7 @@ class JobManagement(ToolBase):
                 },
                 examples=[
                     "get_job_transactions(job_id='job_123')",
+                    "get_job_transactions(job_id='job_123', cursor='<cursor from the previous answer>')",
                     "get_job_roi(job_id='job_123')",
                     "get_conversion_funnel(filters={'jobType': 'LEAD'})",
                     "get_roi_summary()",
@@ -3868,7 +3950,8 @@ class JobManagement(ToolBase):
                     "their PER_JOB or PERIOD resolution, the dimensions, the "
                     "monetization rule — plus its immutable baseline versions, its "
                     "PERIOD facts, and the PER_JOB facts appended to one job's "
-                    "reported outcome"
+                    "reported outcome, which list_outcome_metrics reads back, corrections "
+                    "included"
                 ),
                 parameters={
                     "get_job_type_economics": {"job_type": "str (required)"},
@@ -3889,6 +3972,11 @@ class JobManagement(ToolBase):
                         "job_id": "str (required)",
                         "metrics": "list (required, at least one entry)",
                     },
+                    "list_outcome_metrics": {
+                        "job_id": "str (required)",
+                        "page": "int (optional, 0 or more)",
+                        "size": f"int (optional, 1 to {job_outcome_metrics.MAX_OUTCOME_METRICS_PAGE_SIZE})",
+                    },
                 },
                 examples=[
                     "get_job_type_economics(job_type='mcp-test-claims')",
@@ -3906,6 +3994,8 @@ class JobManagement(ToolBase):
                     "'value': 420}])",
                     "append_outcome_metrics(job_id='job_123', metrics=[{'key': "
                     "'quality_rate', 'value': 0.93, 'provenance': 'MEASURED'}])",
+                    "list_outcome_metrics(job_id='job_123', size=50)",
+                    "list_outcome_metrics(job_id='job_123', page=1, size=50)",
                 ],
                 limitations=[
                     _ECONOMICS_REPLACE_NOTE,
@@ -3913,6 +4003,7 @@ class JobManagement(ToolBase):
                     _NON_IDEMPOTENT_APPEND_NOTE,
                     _METRIC_RESOLUTION_NOTE,
                     _ECONOMICS_CURRENCY_NOTE,
+                    job_outcome_metrics.PAGING_NOTE,
                 ],
             ),
         ]
@@ -3951,7 +4042,7 @@ class JobManagement(ToolBase):
                 description="Analyze job performance with ROI and transaction data",
                 frequency=0.8,
                 typical_sequence=["list_jobs", "get_job", "get_job_roi", "get_job_transactions"],
-                common_parameters={"page": 0, "size": 20},
+                common_parameters={},
                 success_indicators=["Jobs listed", "ROI data retrieved"],
             ),
             UsagePattern(
@@ -3981,11 +4072,12 @@ Track and analyze job performance in the Revenium Jobs & Outcomes system.
 **Key Actions:**
 • list_jobs — List all jobs with pagination
 • get_job — Get job details by ID, including outcomeReason for failed or cancelled jobs
-• get_job_transactions — View transactions for a job
+• get_job_transactions — One page of a job's transactions (up to {job_transactions.MAX_JOB_TRANSACTIONS_PAGE_SIZE}) with the
+  job's total; when has_more is true, call again with the cursor it gave
 • get_job_roi — Get ROI metrics for a job
 • get_job_types — List available job types
 • get_conversion_funnel — View conversion funnel data
-• get_roi_summary — Published ROI per job type: tokenCost / modalityCost / externalToolCost / humanCost, outcomes, roi, and toolCostAttribution (ALLOCATED_BY_AGENT = tool cost apportioned via the agent, not measured per job type)
+• get_roi_summary — Published ROI per job type: tokenCost / modalityCost / externalToolCost / humanCost, outcomes, roi, and toolCostAttribution (whether tool and human cost was measured per job or apportioned by agent; the answer explains the value it carries)
 • report_outcome — Report a job outcome (executionStatus plus optional outcomeType,
   outcomeReason, and a metrics array of per-job facts; 409 = already reported)
 • amend_outcome — Correct an outcome already reported (reason, any outcome field,
@@ -4005,6 +4097,9 @@ Track and analyze job performance in the Revenium Jobs & Outcomes system.
   declared PERIOD). Append-only and never retried
 • append_outcome_metrics — Append PER_JOB facts to a job whose outcome is already
   reported, without rewriting the outcome row or advancing its entityVersion
+• list_outcome_metrics — Read back a job's outcome metric values one page at a time
+  (page, size up to {job_outcome_metrics.MAX_OUTCOME_METRICS_PAGE_SIZE}); active=false marks a value a later correction
+  replaced, and the listing is not exactly-once across pages while writes continue
 • list_session_attributions — Read the tickets a coding-assistant session was
   attributed to, current first, with the opt-out reason category recorded for
   each interval. Read-only, and the read exposes no splits, so a weighted

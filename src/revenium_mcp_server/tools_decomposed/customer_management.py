@@ -30,8 +30,9 @@ from ..common.error_handling import (
 from ..common.department_aliases import deprecated_aliases_note
 from ..common.formatting import format_page_count_heading
 from ..common.metadata_format import refuse_malformed_metadata
-from ..common.one_line import one_line
+from ..common.one_line import PLATFORM_WARNING_MAX_LENGTH, one_line
 from ..common.partial_update_handler import PartialUpdateHandler
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
 from ..common.sample_coverage import (
     describe_sample,
     distinct_ids_in_lists,
@@ -40,6 +41,24 @@ from ..common.sample_coverage import (
     share_of_sample,
 )
 from ..common.update_configs import UpdateConfigFactory
+from ..common.customer_fields import (
+    CUSTOMER_BUSINESS_RULES,
+    CUSTOMER_REQUIRED_FIELD_CONDITIONS,
+    CUSTOMER_REQUIRED_FIELDS,
+    CUSTOMER_TYPES,
+    DEFAULT_ORGANIZATION_CURRENCY,
+    DEFAULT_ROLE,
+    ORGANIZATION_TYPES,
+    SUBSCRIBER_ONE_ROLE_RULE,
+    SUBSCRIBER_ROLE_NOTE,
+    SUBSCRIBER_ROLES,
+    USER_FIRST_NAME_FROM_EMAIL,
+    USER_LAST_NAME_FROM_EMAIL,
+    USER_ROLE_NOTE,
+    USER_ROLES_FROM_AUTO_GENERATE,
+    USER_ROLES,
+    customer_create_schema,
+)
 from ..common.customer_filters import (
     CUSTOMER_FILTER_MAPS,
     CUSTOMER_FILTERS_DESCRIPTION,
@@ -131,6 +150,16 @@ CUSTOMER_DATA_ARGUMENTS = {
     "teams": "team_data",
 }
 
+CUSTOMER_ID_ARGUMENTS = {
+    "organizations": "organization_id",
+    "users": "user_id",
+    "subscribers": "subscriber_id",
+    "teams": "team_id",
+}
+
+#: The customer types a get may also find by email.
+CUSTOMER_TYPES_FOUND_BY_EMAIL = ("users", "subscribers")
+
 CUSTOMER_DATA_READERS = ("create", "update", "validate")
 
 
@@ -188,23 +217,68 @@ def _validate_lookup_email(email: Any, action: str) -> str:
     return candidate
 
 
-def _refuse_user_without_last_name(resource_data: Any) -> None:
-    """Refuse a user create that has no lastName once auto-generation has run.
+#: What the platform's user create requires once auto-generation has run, each with
+#: the refusal that names it; UserResource holds firstName and lastName @NotBlank and
+#: roles @NotEmpty on create.
+USER_CREATE_REQUIREMENTS = (
+    (
+        "firstName",
+        "A firstName is required to create a user, given as text. Add it as "
+        'resource_data.firstName, for example {"firstName": "John"}. It '
+        f"{USER_FIRST_NAME_FROM_EMAIL}.",
+    ),
+    (
+        "lastName",
+        "A lastName is required to create a user, given as text. Add it as "
+        'resource_data.lastName, for example {"lastName": "Doe"}. It '
+        f"{USER_LAST_NAME_FROM_EMAIL}.",
+    ),
+    (
+        "roles",
+        "roles is required to create a user. Add it as resource_data.roles, for "
+        f'example {{"roles": ["{DEFAULT_ROLE}"]}}. It {USER_ROLES_FROM_AUTO_GENERATE}.',
+    ),
+)
 
-    The upstream API needs a lastName for a user and the server will not invent one,
-    so a one-word email prefix with no explicit lastName is refused with the fix in
-    the message text.
+
+def _user_requirement_unmet(resource_data: Dict[str, Any], field: str) -> bool:
+    if field == "roles":
+        return _roles_left_out(resource_data)
+    name = resource_data.get(field)
+    return not (isinstance(name, str) and name.strip())
+
+
+def _refuse_incomplete_user_create(resource_data: Any) -> None:
+    """Refuse a user create still missing a field the platform requires once auto-generation has run.
+
+    A firstName or lastName that is not non-blank text counts as missing, as a create
+    email that is not text does in ``_refuse_incomplete_person_create``.
     """
-    if isinstance(resource_data, dict) and not str(
-        resource_data.get("lastName") or ""
-    ).strip():
+    if not isinstance(resource_data, dict):
+        return
+    missing = [
+        (field, message)
+        for field, message in USER_CREATE_REQUIREMENTS
+        if _user_requirement_unmet(resource_data, field)
+    ]
+    if missing:
+        raise_refusal(" ".join(message for _, message in missing), field=missing[0][0])
+
+
+#: The customer types a create must name, with the noun and example name the refusal uses.
+NAMED_CUSTOMER_TYPES = {
+    "organizations": ("an organization", "Acme Corp"),
+    "teams": ("a team", "Platform"),
+}
+
+
+def _refuse_non_object_data(resource_type: str, resource_data: Any) -> None:
+    if not isinstance(resource_data, dict):
+        named = NAMED_CUSTOMER_TYPES.get(resource_type)
+        example = f'{{"name": "{named[1]}"}}' if named else '{"email": "john.doe@acme.com"}'
         raise_refusal(
-            "A lastName is required to create a user. Add it as "
-            'resource_data.lastName, for example {"lastName": "Doe"}. With '
-            "auto_generate on, the server fills it only when the part of the email "
-            "before @ has two or more words separated by . or _ (for example "
-            "john.doe@acme.com).",
-            field="lastName",
+            f"resource_data must be an object with the resource fields, for example {example}.",
+            field="resource_data",
         )
 
 
@@ -218,20 +292,16 @@ def _refuse_incomplete_person_create(resource_type: str, resource_data: Any) -> 
     if resource_type not in ("users", "subscribers"):
         return
 
-    if not isinstance(resource_data, dict):
-        raise_refusal(
-            "resource_data must be an object with the resource fields, for example "
-            '{"email": "john.doe@acme.com"}.',
-            field="resource_data",
-        )
+    _refuse_non_object_data(resource_type, resource_data)
 
     groups: List[str] = []
     field: Optional[str] = None
 
-    if not str(resource_data.get("email") or "").strip():
+    email = resource_data.get("email")
+    if not (isinstance(email, str) and email.strip()):
         noun = "user" if resource_type == "users" else "subscriber"
         groups.append(
-            f"An email is required to create a {noun}. Add it as "
+            f"An email is required to create a {noun}, given as text. Add it as "
             'resource_data.email, for example {"email": "john.doe@acme.com"}. '
             "The server does not generate an email from a name."
         )
@@ -258,21 +328,179 @@ def _refuse_incomplete_person_create(resource_type: str, resource_data: Any) -> 
         raise_refusal(" ".join(groups), field=field)
 
 
-def refuse_invalid_organization_create(resource_type: str, resource_data: Any) -> None:
-    """Refuse an organization create the platform would reject or store with its metadata lost.
-
-    Runs before the create, its dry-run preview and validate, so all three refuse the
-    same organization with the same text. Other resource types are left alone.
-    """
-    if resource_type != "organizations" or not isinstance(resource_data, dict):
+def _refuse_nameless_create(resource_type: str, resource_data: Any) -> None:
+    """Refuse an organization or team create without a name given as text, which the platform rejects."""
+    named = NAMED_CUSTOMER_TYPES.get(resource_type)
+    if named is None or not isinstance(resource_data, dict):
         return
-    if not str(resource_data.get("name") or "").strip():
+    name = resource_data.get("name")
+    if not (isinstance(name, str) and name.strip()):
+        noun, example = named
         raise_refusal(
-            "A name is required to create an organization. Add it as "
-            'resource_data.name, for example {"name": "Acme Corp"}.',
+            f"A name is required to create {noun}. Add it as text in "
+            f'resource_data.name, for example {{"name": "{example}"}}.',
             field="name",
         )
+
+
+def refuse_invalid_organization_create(resource_type: str, resource_data: Any) -> None:
+    """Refuse an organization create whose metadata the platform would store lost."""
+    if resource_type != "organizations" or not isinstance(resource_data, dict):
+        return
     refuse_malformed_metadata(resource_data.get("metadata"))
+
+
+CREATE_TYPE_EXAMPLES = (
+    '{"action": "create", "resource_type": "organizations", "resource_data": {"name": "Company"}}',
+    '{"action": "create", "resource_type": "subscribers", "resource_data": {"email": "user@company.com", "organizationIds": ["<organization id>"]}}',
+)
+UPDATE_TYPE_EXAMPLES = (
+    "update(resource_type='users', user_id='user_123', user_data={...})",
+    "update(resource_type='organizations', organization_id='org_456', organization_data={...})",
+)
+
+
+LIST_TYPE_EXAMPLES = (
+    "list(resource_type='organizations')",
+    "list(resource_type='subscribers')",
+)
+GET_TYPE_EXAMPLES = (
+    "get(resource_type='organizations', organization_id='org_123')",
+    "get(resource_type='subscribers', subscriber_id='sub_456')",
+)
+DELETE_TYPE_EXAMPLES = (
+    "delete(resource_type='organizations', organization_id='org_123')",
+    "delete(resource_type='subscribers', subscriber_id='sub_456')",
+)
+DEPARTMENT_ACTIONS_HINT = {
+    "departments": "Departments have their own actions: list_departments(), search_directory_people(), delete_department_person(), clear_department_assignment(), name_department_admin(), remove_department_admin()"
+}
+
+
+def _refuse_unknown_customer_type(
+    resource_type: str,
+    example_calls: Tuple[str, ...] = CREATE_TYPE_EXAMPLES,
+    further_examples: Optional[Dict[str, str]] = None,
+) -> None:
+    if resource_type in CUSTOMER_TYPES:
+        return
+    raise create_structured_validation_error(
+        message=f"Unknown resource type: {resource_type}",
+        field="resource_type",
+        value=resource_type,
+        suggestions=[
+            "Use one of the supported resource types",
+            "Check the resource_type parameter for typos",
+            "Ensure the resource type is valid for customer management",
+        ],
+        examples={
+            "valid_resource_types": list(CUSTOMER_TYPES),
+            "usage": example_calls[0],
+            "example_calls": list(example_calls),
+            "billing_safety": "BILLING SAFETY: The correct resource type keeps each change on the customer record it is meant for",
+            **(further_examples or {}),
+        },
+    )
+
+
+def _names_from_email(email: str) -> Optional[List[str]]:
+    """The words of an email's part before @, the way auto_generate reads a name from it.
+
+    None when the text does not have exactly one @, which leaves the names unset;
+    [] when the part before @ is empty, which makes the first name "User".
+    """
+    parts = email.split("@")
+    if len(parts) != 2:
+        return None
+    return parts[0].replace(".", " ").replace("_", " ").title().split()
+
+
+def auto_generated_customer_data(resource_data: Dict[str, Any], resource_type: str) -> Dict[str, Any]:
+    """The create data with the fields auto_generate fills where the caller left them out."""
+    result = resource_data.copy()
+
+    if resource_type == "organizations" and "name" in result:
+        result["currency"] = result.get("currency") or DEFAULT_ORGANIZATION_CURRENCY
+        result["types"] = result.get("types") or list(ORGANIZATION_TYPES)
+        if result.get("elementDefinitionAutoDiscoveryEnabled") is None:
+            result["elementDefinitionAutoDiscoveryEnabled"] = True
+
+    if resource_type in ("users", "subscribers"):
+        names = _names_from_email(result["email"]) if "email" in result else None
+        if names is not None:
+            if _name_left_out(result, "firstName"):
+                result["firstName"] = names[0] if names else "User"
+            if _name_left_out(result, "lastName") and len(names) > 1:
+                result["lastName"] = names[-1]
+
+    if resource_type == "users" and _roles_left_out(result):
+        result["roles"] = [DEFAULT_ROLE]
+
+    return result
+
+
+def _name_left_out(resource_data: Dict[str, Any], field: str) -> bool:
+    """Whether a create gives no such name: absent, null or empty text, the only names auto_generate may fill."""
+    return resource_data.get(field) in (None, "")
+
+
+def _roles_left_out(resource_data: Dict[str, Any]) -> bool:
+    """Whether a create names no role: roles absent, null or an empty list, the only roles a default may fill."""
+    roles = resource_data.get("roles")
+    return roles is None or roles == []
+
+
+def _refuse_malformed_roles(resource_type: str, resource_data: Any) -> None:
+    """Refuse a user or subscriber create whose roles is given but is not a list of role names.
+
+    A default fills only a left-out roles, so a malformed one is refused rather than
+    replaced by a role the caller never asked for.
+    """
+    if resource_type not in ("users", "subscribers") or not isinstance(resource_data, dict):
+        return
+    if _roles_left_out(resource_data):
+        return
+    roles = resource_data["roles"]
+    if isinstance(roles, list) and all(isinstance(role, str) for role in roles):
+        return
+    raise_refusal(
+        "resource_data.roles must be a list of role names given as text, for example "
+        f'{{"roles": ["{DEFAULT_ROLE}"]}}, or be left out.',
+        field="roles",
+    )
+
+
+def _refuse_roles_a_subscriber_cannot_have(resource_type: str, resource_data: Any) -> None:
+    """Refuse a subscriber create or update whose roles is given and names a role outside SUBSCRIBER_ROLES.
+
+    The platform stores every subscriber as an API consumer whatever roles the write
+    sends and still answers it with success, so another role would read as granted.
+    """
+    if resource_type != "subscribers" or not isinstance(resource_data, dict):
+        return
+    if _roles_left_out(resource_data):
+        return
+    roles = resource_data["roles"]
+    if isinstance(roles, list) and all(role in SUBSCRIBER_ROLES for role in roles):
+        return
+    raise_refusal(
+        f"A subscriber has only the role {DEFAULT_ROLE}. The platform ignores any other role "
+        "sent for a subscriber and stores the subscriber as an API consumer, so leave "
+        f'resource_data.roles out or send {{"roles": ["{DEFAULT_ROLE}"]}}. To give a person '
+        "another role, create a user instead (resource_type='users').",
+        field="roles",
+    )
+
+
+def with_default_subscriber_role(subscriber_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The subscriber data with roles set to the one role a subscriber takes when the caller left it out.
+
+    The only place a subscriber's role is filled, whatever auto_generate is, so the
+    preview shows the roles the create sends.
+    """
+    if not _roles_left_out(subscriber_data):
+        return subscriber_data
+    return {**subscriber_data, "roles": [DEFAULT_ROLE]}
 
 
 # Marketplace-settings support -------------------------------------------------
@@ -358,12 +586,6 @@ def _with_marketplace_example(
     return payload
 
 
-# A warning line is a status line, so it is bounded. The real TEAM_NAME_COLLISION
-# message is one short sentence; anything far longer is not something a reader
-# gains from and would push the success banner off the top of the output.
-_WARNING_FIELD_MAX_LENGTH = 500
-
-
 def _one_line(value: Any) -> str:
     """Flatten an untrusted warning field to a single bounded line of text.
 
@@ -372,9 +594,9 @@ def _one_line(value: Any) -> str:
     is plain text an agent reads as status, so an embedded newline must not be
     able to fabricate a second "Warning:" line — or any other line — above the
     success banner; ``one_line`` flattens it and truncates it to
-    ``_WARNING_FIELD_MAX_LENGTH``.
+    ``PLATFORM_WARNING_MAX_LENGTH``.
     """
-    return one_line(value, _WARNING_FIELD_MAX_LENGTH)
+    return one_line(value, PLATFORM_WARNING_MAX_LENGTH)
 
 
 # Non-blocking warnings the platform attaches to a successful create response
@@ -1503,6 +1725,78 @@ REPORT_AUTHORING_NOTE = (
     "shows canAuthorReports once the platform stores it."
 )
 
+# The committed contract snapshot predates canAuthorReports (platform release
+# v2.29.0) and a user's read-only department (BACK-6013), which the users list
+# returns in a tenant with departments on, and omits a subscriber's roles, which
+# create sends on every subscriber. The platform's SubscriberResource and
+# TeamResource mark primaryUser, isDemo, useV2InvoiceDataLoading,
+# accountConfiguration and the write-only accountConfigurationId hidden, so no
+# published contract lists them, yet every subscriber or team read from dev
+# carries the read ones (tests/unit/platform_record_keys.py).
+CUSTOMER_FIELDS = {
+    "users": ResourceFields(
+        "a user", "UserResource", contract_omits=(REPORT_AUTHORING_FIELD, "department")
+    ),
+    "subscribers": ResourceFields(
+        "a subscriber", "SubscriberResource", contract_omits=("roles", "primaryUser")
+    ),
+    "organizations": ResourceFields("an organization", "OrganizationResource"),
+    "teams": ResourceFields(
+        "a team",
+        "TeamResource",
+        contract_omits=(
+            "isDemo",
+            "useV2InvoiceDataLoading",
+            "accountConfiguration",
+            "accountConfigurationId",
+        ),
+    ),
+}
+
+
+def refuse_unknown_customer_fields(resource_type: str, resource_data: Any) -> None:
+    """Refuse a create, update or validate naming a field the resource type does not have.
+
+    Runs ahead of the dry-run branches, so a preview refuses what the write refuses.
+    """
+    CUSTOMER_FIELDS[resource_type].refuse_unknown(resource_data)
+
+
+def checked_customer_update(resource_type: str, resource_data: Any) -> None:
+    """Run every check an update runs on its data, in its order.
+
+    The update, its dry run and a direct update_<type> call all reach their verdict here.
+    """
+    refuse_unknown_customer_fields(resource_type, resource_data)
+    _refuse_roles_a_subscriber_cannot_have(resource_type, resource_data)
+
+
+def checked_customer_create(
+    resource_type: str, resource_data: Any, *, auto_generate: bool
+) -> Dict[str, Any]:
+    """Run every check a create runs, in its order, and return the data it would send.
+
+    The create, its dry run and validate all reach their verdict here, so none of them
+    accepts what another refuses. An unknown field is named before a missing one, a
+    roles that is not a list of role names before a role a subscriber cannot have, and
+    the user firstName, lastName and roles check runs after auto_generate, which can fill them.
+    """
+    _refuse_unknown_customer_type(resource_type)
+    _refuse_non_object_data(resource_type, resource_data)
+    refuse_unknown_customer_fields(resource_type, resource_data)
+    _refuse_incomplete_person_create(resource_type, resource_data)
+    _refuse_malformed_roles(resource_type, resource_data)
+    _refuse_roles_a_subscriber_cannot_have(resource_type, resource_data)
+    _refuse_nameless_create(resource_type, resource_data)
+    refuse_invalid_organization_create(resource_type, resource_data)
+    if auto_generate:
+        resource_data = auto_generated_customer_data(resource_data, resource_type)
+    if resource_type == "subscribers":
+        resource_data = with_default_subscriber_role(resource_data)
+    if resource_type == "users":
+        _refuse_incomplete_user_create(resource_data)
+    return cast(Dict[str, Any], resource_data)
+
 
 class UserManager(BaseManager):
     """Internal manager for user operations."""
@@ -1621,7 +1915,7 @@ class UserManager(BaseManager):
         return user
 
     async def create_user(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Create a new user."""
+        """Create a new user after the checks every create runs."""
         user_data = arguments.get("user_data")
 
         if not user_data:
@@ -1630,7 +1924,10 @@ class UserManager(BaseManager):
                 action="create user",
                 examples={
                     "usage": "create(resource_type='users', user_data={'email': 'user@company.com', 'firstName': 'John', 'lastName': 'Doe'})",
-                    "required_fields": ["email", "firstName", "lastName", "roles"],
+                    "required_fields": list(CUSTOMER_REQUIRED_FIELDS["users"]),
+                    "required_field_conditions": dict(
+                        CUSTOMER_REQUIRED_FIELD_CONDITIONS["users"]
+                    ),
                     "example_data": {
                         "email": "user@company.com",
                         "firstName": "John",
@@ -1638,11 +1935,18 @@ class UserManager(BaseManager):
                         "roles": ["ROLE_API_CONSUMER"],
                     },
                     "billing_safety": "🔒 BILLING SAFETY: User creation establishes billing relationships and access permissions",
-                    "role_requirement": "roles field is required - use ROLE_API_CONSUMER unless the customer explicitly asks for an administrator (ROLE_TENANT_ADMIN)",
+                    "role_requirement": USER_ROLE_NOTE,
                 },
             )
 
-        _refuse_incomplete_person_create("users", user_data)
+        checked = checked_customer_create(
+            "users", user_data, auto_generate=arguments.get("auto_generate", True)
+        )
+        return await self.send_checked_create({**arguments, "user_data": checked})
+
+    async def send_checked_create(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a user create whose data ``checked_customer_create`` returned."""
+        user_data = arguments["user_data"]
 
         # Add required fields from client environment
         if "teamIds" not in user_data:
@@ -1663,7 +1967,12 @@ class UserManager(BaseManager):
         return result
 
     async def update_user(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Update existing user using PartialUpdateHandler."""
+        """Update an existing user after the checks every update runs."""
+        checked_customer_update("users", arguments.get("user_data"))
+        return await self.send_checked_update(arguments)
+
+    async def send_checked_update(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a user update, through PartialUpdateHandler, whose data ``checked_customer_update`` passed."""
         user_id = arguments.get("user_id")
         user_data = arguments.get("user_data")
 
@@ -1686,7 +1995,7 @@ class UserManager(BaseManager):
                 examples={
                     "usage": "update(resource_type='users', user_id='user_123', user_data={'firstName': 'Updated', 'lastName': 'Name'})",
                     "partial_update": "Only provide the fields you want to update",
-                    "updatable_fields": ["firstName", "lastName", "email", "roles", "status", REPORT_AUTHORING_FIELD],
+                    "updatable_fields": ["firstName", "lastName", "email", "roles", REPORT_AUTHORING_FIELD],
                     REPORT_AUTHORING_FIELD: REPORT_AUTHORING_NOTE,
                     "billing_safety": "🔒 BILLING SAFETY: Partial updates preserve existing user configuration while changing specific fields",
                 },
@@ -1847,7 +2156,7 @@ class SubscriberManager(BaseManager):
         return self._enhance_subscriber_response(subscriber)
 
     async def create_subscriber(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Create new subscriber."""
+        """Create a new subscriber after the checks every create runs."""
         subscriber_data = arguments.get("subscriber_data")
         if not subscriber_data:
             raise create_structured_missing_parameter_error(
@@ -1855,13 +2164,7 @@ class SubscriberManager(BaseManager):
                 action="create subscriber",
                 examples={
                     "usage": "create(resource_type='subscribers', subscriber_data={'email': 'subscriber@company.com', 'firstName': 'John', 'lastName': 'Doe', 'organizationIds': ['org_id_123'], 'roles': ['ROLE_API_CONSUMER']})",
-                    "required_fields": [
-                        "email",
-                        "firstName",
-                        "lastName",
-                        "organizationIds",
-                        "roles",
-                    ],
+                    "required_fields": list(CUSTOMER_REQUIRED_FIELDS["subscribers"]),
                     "example_data": {
                         "email": "subscriber@company.com",
                         "firstName": "John",
@@ -1870,11 +2173,20 @@ class SubscriberManager(BaseManager):
                         "organizationIds": ["org_id_123"],
                         "roles": ["ROLE_API_CONSUMER"],
                     },
-                    "role_requirement": "ROLE_API_CONSUMER must be explicitly provided in the roles field (API requirement)",
+                    "role_requirement": SUBSCRIBER_ROLE_NOTE,
                     "helper": "Use resolve_organization_name_to_id() to get organization ID from name",
                     "billing_safety": "🔒 BILLING INTEGRATION: Subscriber creation establishes billing identity and subscription relationships",
                 },
             )
+
+        checked = checked_customer_create(
+            "subscribers", subscriber_data, auto_generate=arguments.get("auto_generate", True)
+        )
+        return await self.send_checked_create({**arguments, "subscriber_data": checked})
+
+    async def send_checked_create(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a subscriber create whose data ``checked_customer_create`` returned."""
+        subscriber_data = arguments["subscriber_data"]
 
         # Add required fields from client environment
         if "teamId" not in subscriber_data:
@@ -1888,13 +2200,6 @@ class SubscriberManager(BaseManager):
                 logger.warning(
                     "REVENIUM_OWNER_ID not available from configuration store, API will use default owner"
                 )
-
-        _refuse_incomplete_person_create("subscribers", subscriber_data)
-
-        # MCP convenience: Add ROLE_API_CONSUMER if not provided (API requires this field)
-        # Note: API requires roles field to be explicitly set, but MCP tool provides fallback for better UX
-        if "roles" not in subscriber_data:
-            subscriber_data["roles"] = ["ROLE_API_CONSUMER"]
 
         try:
             result = await self.client.create_subscriber(subscriber_data)
@@ -1955,7 +2260,12 @@ class SubscriberManager(BaseManager):
                 raise
 
     async def update_subscriber(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Update existing subscriber using PartialUpdateHandler."""
+        """Update an existing subscriber after the checks every update runs."""
+        checked_customer_update("subscribers", arguments.get("subscriber_data"))
+        return await self.send_checked_update(arguments)
+
+    async def send_checked_update(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a subscriber update, through PartialUpdateHandler, whose data ``checked_customer_update`` passed."""
         subscriber_id = arguments.get("subscriber_id")
         subscriber_data = arguments.get("subscriber_data")
 
@@ -1982,22 +2292,12 @@ class SubscriberManager(BaseManager):
                         "firstName",
                         "lastName",
                         "email",
-                        "status",
                         "organizationIds",
                     ],
-                    "role_behavior": "roles field can be provided but backend enforces ROLE_API_CONSUMER only",
+                    "role_behavior": SUBSCRIBER_ONE_ROLE_RULE,
                     "billing_safety": "🔒 BILLING SAFETY: Partial updates preserve existing subscriber configuration while changing specific fields",
-                    "backend_enforcement": "⚠️ BACKEND RULE: API will reject any roles other than ['ROLE_API_CONSUMER']",
                 },
             )
-
-        # Log role update attempts for debugging (backend will enforce validation)
-        if "roles" in subscriber_data:
-            provided_roles = subscriber_data.get("roles", [])
-            logger.info(
-                f"Subscriber {subscriber_id} role update requested: {provided_roles} (backend will validate)"
-            )
-            # Note: No MCP-level enforcement - let backend API handle role validation
 
         # Get update configuration for subscribers
         config = self.update_config_factory.get_config("customers", customer_type="subscriber")
@@ -2035,7 +2335,7 @@ class SubscriberManager(BaseManager):
                 # Only add roles if not already present
                 if "roles" not in subscriber_data:
                     subscriber_data = subscriber_data.copy()
-                    subscriber_data["roles"] = ["ROLE_API_CONSUMER"]
+                    subscriber_data["roles"] = [DEFAULT_ROLE]
         return subscriber_data
 
     async def delete_subscriber(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
@@ -2138,7 +2438,7 @@ class OrganizationManager(BaseManager):
         return organization
 
     async def create_organization(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Create new organization."""
+        """Create a new organization after the checks every create runs."""
         organization_data = arguments.get("organization_data")
         if not organization_data:
             raise create_structured_missing_parameter_error(
@@ -2146,16 +2446,25 @@ class OrganizationManager(BaseManager):
                 action="create organization",
                 examples={
                     "usage": "create(resource_type='organizations', organization_data={'name': 'Acme Corp'})",
-                    "required_fields": ["name"],
+                    "required_fields": list(CUSTOMER_REQUIRED_FIELDS["organizations"]),
                     "example_data": {
                         "name": "Acme Corp",
-                        "description": "Technology company",
-                        "status": "active",
+                        "externalId": "acme-001",
+                        "billingEmail": "billing@acme.com",
                     },
                     "billing_safety": "🔒 BILLING SAFETY: Organization creation establishes primary billing entity and customer hierarchy",
                     "api_requirements": "API requires tenantId and metadata fields - these are auto-populated from environment. parentId is optional: omit it for a top-level organization, or set it to an existing organization id to nest one.",
                 },
             )
+
+        checked = checked_customer_create(
+            "organizations", organization_data, auto_generate=arguments.get("auto_generate", True)
+        )
+        return await self.send_checked_create({**arguments, "organization_data": checked})
+
+    async def send_checked_create(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send an organization create whose data ``checked_customer_create`` returned."""
+        organization_data = arguments["organization_data"]
 
         # Add required API fields from client environment
         # The organization API requires these specific fields in the request body
@@ -2174,7 +2483,12 @@ class OrganizationManager(BaseManager):
         return result
 
     async def update_organization(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Update existing organization using PartialUpdateHandler."""
+        """Update an existing organization after the checks every update runs."""
+        checked_customer_update("organizations", arguments.get("organization_data"))
+        return await self.send_checked_update(arguments)
+
+    async def send_checked_update(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send an organization update, through PartialUpdateHandler, whose data ``checked_customer_update`` passed."""
         organization_id = arguments.get("organization_id")
         organization_data = arguments.get("organization_data")
 
@@ -2197,7 +2511,7 @@ class OrganizationManager(BaseManager):
                 examples={
                     "usage": "update(resource_type='organizations', organization_id='org_123', organization_data={'name': 'Updated Corp'})",
                     "partial_update": "Only provide the fields you want to update",
-                    "updatable_fields": ["name", "domain", "type", "status"],
+                    "updatable_fields": ["name", "externalId", "billingEmail", "currency", "parentId", "metadata"],
                     "metadata": "Send metadata as a string of name=value pairs separated by commas, such as 'region=eu, tier=gold'; it replaces the organization's editable metadata keys. A comma always ends a value",
                     "billing_safety": "🔒 BILLING SAFETY: Partial updates preserve existing organization configuration while changing specific fields",
                 },
@@ -2318,23 +2632,28 @@ class TeamManager(BaseManager):
         return team
 
     async def create_team(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Create new team."""
+        """Create a new team after the checks every create runs."""
         team_data = arguments.get("team_data")
         if not team_data:
             raise create_structured_missing_parameter_error(
                 parameter_name="team_data",
                 action="create team",
                 examples={
-                    "usage": "create(resource_type='teams', team_data={'name': 'Development Team', 'organization_id': 'org_123'})",
-                    "required_fields": ["name", "organization_id"],
-                    "example_data": {
-                        "name": "Development Team",
-                        "organization_id": "org_123",
-                        "description": "Main dev team",
-                    },
+                    "usage": "create(resource_type='teams', team_data={'name': 'Development Team'})",
+                    "required_fields": list(CUSTOMER_REQUIRED_FIELDS["teams"]),
+                    "example_data": {"name": "Development Team"},
                     "billing_safety": "🔒 BILLING SAFETY: Team creation affects organizational structure and access control for billing",
                 },
             )
+
+        checked = checked_customer_create(
+            "teams", team_data, auto_generate=arguments.get("auto_generate", True)
+        )
+        return await self.send_checked_create({**arguments, "team_data": checked})
+
+    async def send_checked_create(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a team create whose data ``checked_customer_create`` returned."""
+        team_data = arguments["team_data"]
 
         # Add required fields from client environment
         if "teamId" not in team_data:
@@ -2363,7 +2682,12 @@ class TeamManager(BaseManager):
     # Indexed under `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml.
     # Revisit if the gate opens to organisation admins again.
     async def update_team(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Update existing team using PartialUpdateHandler."""
+        """Update an existing team after the checks every update runs."""
+        checked_customer_update("teams", arguments.get("team_data"))
+        return await self.send_checked_update(arguments)
+
+    async def send_checked_update(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Send a team update, through PartialUpdateHandler, whose data ``checked_customer_update`` passed."""
         team_id = arguments.get("team_id")
         team_data = arguments.get("team_data")
 
@@ -2386,7 +2710,7 @@ class TeamManager(BaseManager):
                 examples={
                     "usage": "update(resource_type='teams', team_id='team_123', team_data={'name': 'Updated Team'})",
                     "partial_update": "Only provide the fields you want to update",
-                    "updatable_fields": ["name", "description", "status"],
+                    "updatable_fields": ["name", "billingEmail", "metadata"],
                     "billing_safety": "🔒 BILLING SAFETY: Partial updates preserve existing team configuration while changing specific fields",
                 },
             )
@@ -3281,57 +3605,27 @@ class CustomerValidator:
         """Get customer capabilities using UCM or fallback."""
         if self.ucm_helper:
             try:
-                ucm_capabilities = await self.ucm_helper.ucm.get_capabilities("customers")
-                # Override UCM subscriber fields with correct API requirements
-                if "schemas" in ucm_capabilities and "subscribers" in ucm_capabilities["schemas"]:
-                    ucm_capabilities["schemas"]["subscribers"] = {
-                        "required": ["email", "firstName", "lastName", "organizationIds", "roles"],
-                        "optional": ["status"],
-                    }
-                return ucm_capabilities
+                return await self.ucm_helper.ucm.get_capabilities("customers")
             except Exception as e:
                 logger.warning(f"UCM capabilities failed, using fallback: {e}")
 
         # Fallback to schema discovery or hardcoded values
         if self.schema_discovery:
-            schema_capabilities = self.schema_discovery.get_customer_capabilities()
-            # Override schema discovery subscriber fields with correct API requirements
-            if "schemas" in schema_capabilities and "subscribers" in schema_capabilities["schemas"]:
-                schema_capabilities["schemas"]["subscribers"] = {
-                    "required": ["email", "firstName", "lastName", "organizationIds", "roles"],
-                    "optional": ["status"],
-                }
-            return schema_capabilities
+            return self.schema_discovery.get_customer_capabilities()
 
         # Final fallback to conservative hardcoded values
         return {
-            "resource_types": ["organizations", "subscribers", "users", "teams"],
-            "user_roles": ["ROLE_API_CONSUMER"],  # Only valid role for subscribers/users
-            "organization_types": ["ENTERPRISE", "STANDARD", "TRIAL"],  # UCM-compatible format
-            "user_statuses": ["ACTIVE", "INACTIVE", "PENDING"],  # UCM-compatible format
-            "user_fields": {
-                "required": ["email", "firstName", "lastName", "roles"],
-                "optional": ["status", "organizationId", "teamId"],
-            },
-            "subscriber_fields": {
-                "required": ["email", "firstName", "lastName", "organizationIds", "roles"],
-                "optional": ["status"],
-            },
-            "organization_fields": {
-                "required": ["name"],
-                "optional": ["description", "status"],
-                "auto_populated": ["tenantId", "metadata"],
-                "note": "API-required fields (tenantId, metadata) are automatically populated from environment. parentId is optional: omit it for a top-level organization, or set it to an existing organization id to nest one.",
-            },
-            "team_fields": {
-                "required": ["name", "organizationId"],
-                "optional": ["description", "status"],
+            "resource_types": list(CUSTOMER_TYPES),
+            "user_roles": list(USER_ROLES),
+            "organization_types": list(ORGANIZATION_TYPES),
+            "schemas": {
+                resource_type: customer_create_schema(resource_type)
+                for resource_type in CUSTOMER_TYPES
             },
             "validation_rules": {
                 "email": {"type": "string", "format": "email"},
                 "firstName": {"type": "string", "min_length": 1, "max_length": 255},
                 "lastName": {"type": "string", "min_length": 1, "max_length": 255},
-                "organizationId": {"type": "string", "format": "uuid"},
             },
             "id_parameter_requirements": {
                 "CRITICAL": "Customer management uses DIFFERENT ID parameters than other tools",
@@ -3345,14 +3639,7 @@ class CustomerValidator:
                     "parameter_confusion": "Customer management requires BOTH REVENIUM_TEAM_ID and REVENIUM_TENANT_ID",
                 },
             },
-            "business_rules": [
-                "Email addresses must be unique within the system",
-                "Organization names should be unique within the team",
-                "When created, subscribers should use the parent_organization_id of the organization they belong to properly associate users to their parent organization",
-                "Users can belong to multiple teams within an organization",
-                "Organizations can have hierarchical structures with parent-child relationships",
-                "Teams can have hierarchical structures within a Revenium tenant (Enterprise accounts only)",
-            ],
+            "business_rules": list(CUSTOMER_BUSINESS_RULES),
         }
 
     def get_examples(self, resource_type: Optional[str] = None) -> Dict[str, Any]:
@@ -3361,18 +3648,18 @@ class CustomerValidator:
         static_examples = {
             "users": {
                 "name": "Create User",
-                "description": "Create a new user account with required roles field",
+                "description": "Create a new user account",
                 "template": {
                     "email": "user@example.com",
                     "firstName": "John",
                     "lastName": "Doe",
                     "roles": ["ROLE_API_CONSUMER"],
                 },
-                "note": "⚠️ CRITICAL: roles field is required - use ROLE_API_CONSUMER unless the customer explicitly asks for an administrator (ROLE_TENANT_ADMIN)",
+                "note": USER_ROLE_NOTE,
             },
             "subscribers": {
                 "name": "Create Subscriber",
-                "description": "Create a new subscriber with required roles and organizationIds fields",
+                "description": "Create a new subscriber in the organizations organizationIds names",
                 "template": {
                     "email": "subscriber@example.com",
                     "firstName": "Jane",
@@ -3381,27 +3668,22 @@ class CustomerValidator:
                     "organizationIds": ["org_id_123"],
                     "roles": ["ROLE_API_CONSUMER"],
                 },
-                "note": "⚠️ REQUIRED: First use list action with resource_type='organizations' to get valid organization ID, then replace 'org_id_123' with actual ID",
+                "note": f"First use list action with resource_type='organizations' to get valid organization ID, then replace 'org_id_123' with actual ID. {SUBSCRIBER_ROLE_NOTE}",
             },
             "organizations": {
                 "name": "Create Organization",
                 "description": "Create a new organization (tenantId and metadata are auto-populated)",
                 "template": {
                     "name": "Acme Corporation",
-                    "description": "Technology company",
-                    "status": "active",
+                    "externalId": "acme-001",
+                    "billingEmail": "billing@acme.com",
                 },
                 "note": "Required API fields (tenantId, metadata) are automatically added from environment. parentId is optional: omit it for a top-level organization, or set it to an existing organization id to nest one.",
             },
             "teams": {
                 "name": "Create Team",
-                "description": "Create a new team within an organization",
-                "template": {
-                    "name": "Development Team",
-                    "description": "Software development team",
-                    "organizationId": "org_123",
-                    "status": "active",
-                },
+                "description": "Create a new team",
+                "template": {"name": "Development Team"},
                 "note": (
                     "The team is still created when the platform returns a warning "
                     "(for example TEAM_NAME_COLLISION, when another organization in the "
@@ -3450,9 +3732,13 @@ class CustomerValidator:
         )
 
     async def validate_configuration(
-        self, resource_type: str, resource_data: Dict[str, Any], dry_run: bool = True
+        self,
+        resource_type: str,
+        resource_data: Dict[str, Any],
+        dry_run: bool = True,
+        auto_generate: bool = True,
     ) -> Dict[str, Any]:
-        """Validate customer configuration using UCM-only validation."""
+        """Refuse what the create refuses, through its own checks, then answer with the schema's warnings and next steps."""
         if not self.schema_discovery:
             # No fallbacks - force proper UCM integration
             raise ToolError(
@@ -3473,10 +3759,22 @@ class CustomerValidator:
                 },
             )
 
-        refuse_invalid_organization_create(resource_type, resource_data)
-        return self.schema_discovery.validate_customer_configuration(
-            resource_data, resource_type, dry_run
-        )
+        checked_customer_create(resource_type, resource_data, auto_generate=auto_generate)
+        advice = self.schema_discovery.customer_create_advice(resource_data, resource_type)
+        return {
+            "valid": True,
+            "errors": [],
+            "warnings": advice["warnings"],
+            "suggestions": [
+                {
+                    "type": "success",
+                    "message": f"{resource_type.title()} configuration is valid and ready for creation",
+                    "next_steps": advice["next_steps"],
+                }
+            ],
+            "dry_run": dry_run,
+            "resource_type": resource_type,
+        }
 
     def get_roles(self) -> Dict[str, Any]:
         """Get available roles by resource type."""
@@ -3500,9 +3798,15 @@ class CustomerValidator:
                             ],
                             "usage": "Grant only when the customer explicitly asks for an administrator",
                         },
+                        {
+                            "name": "ROLE_READ_ONLY",
+                            "description": "Read Only user",
+                            "permissions": ["Read access"],
+                            "usage": "For people who only read; canAuthorReports also lets one author saved reports",
+                        },
                     ],
                     "role_requirements": [
-                        "At least one role must be specified when creating users",
+                        USER_ROLE_NOTE,
                         "Multiple roles can be assigned to a single user",
                         "Role names are case-sensitive and must match exactly",
                     ],
@@ -3511,16 +3815,12 @@ class CustomerValidator:
                     "available_roles": [
                         {
                             "name": "ROLE_API_CONSUMER",
-                            "description": "API consumer role for programmatic access (ONLY role allowed for subscribers)",
+                            "description": "API consumer role for programmatic access (the only role a subscriber has)",
                             "permissions": ["API access", "Resource consumption"],
-                            "usage": "Required field that must be explicitly provided - no other roles permitted",
+                            "usage": "Every subscriber has this role and no other",
                         }
                     ],
-                    "role_requirements": [
-                        "ROLE_API_CONSUMER must be explicitly provided in the roles field (API requirement)",
-                        "No other roles are permitted for subscribers",
-                        "Agents MUST specify roles: ['ROLE_API_CONSUMER'] when creating subscribers",
-                    ],
+                    "role_requirements": [SUBSCRIBER_ROLE_NOTE],
                 },
             },
             "examples": {
@@ -3532,10 +3832,10 @@ class CustomerValidator:
                 "subscriber": {
                     "resource_type": "subscribers",
                     "roles": ["ROLE_API_CONSUMER"],
-                    "use_case": "Subscriber for billing and API access (roles field required)",
+                    "use_case": "Subscriber for billing and API access",
                 },
             },
-            "important_note": "⚠️ SUBSCRIBERS can only have ROLE_API_CONSUMER - this must be explicitly provided in the roles field",
+            "important_note": f"Subscribers can only have ROLE_API_CONSUMER. {SUBSCRIBER_ROLE_NOTE}.",
         }
 
 
@@ -3626,7 +3926,7 @@ class CustomerAnalytics:
                     "Ensure the resource type is valid for customer analytics",
                 ],
                 examples={
-                    "valid_resource_types": ["users", "subscribers", "organizations", "teams"],
+                    "valid_resource_types": list(CUSTOMER_TYPES),
                     "usage": "get_analytics(resource_type='users', ...)",
                     "analytics_types": [
                         "user_activity",
@@ -3687,40 +3987,16 @@ class CustomerManagement(ToolBase):
 
             # Route to appropriate manager based on resource type and action
             if action == "list":
-                if resource_type == "users":
-                    result = await user_manager.list_users(arguments)
-                elif resource_type == "subscribers":
-                    result = await subscriber_manager.list_subscribers(arguments)
-                elif resource_type == "organizations":
-                    result = await organization_manager.list_organizations(arguments)
-                elif resource_type == "teams":
-                    result = await team_manager.list_teams(arguments)
-                else:
-                    raise create_structured_validation_error(
-                        message=f"Unknown resource type: {resource_type}",
-                        field="resource_type",
-                        value=resource_type,
-                        suggestions=[
-                            "Use one of the supported resource types",
-                            "Check the resource_type parameter for typos",
-                            "Ensure the resource type is valid for customer management",
-                        ],
-                        examples={
-                            "valid_resource_types": [
-                                "organizations",
-                                "subscribers",
-                                "users",
-                                "teams",
-                            ],
-                            "usage": "list(resource_type='organizations')",
-                            "departments": "Departments have their own actions: list_departments(), search_directory_people(), delete_department_person(), clear_department_assignment(), name_department_admin(), remove_department_admin()",
-                            "example_calls": [
-                                "list(resource_type='organizations')",
-                                "list(resource_type='subscribers')",
-                            ],
-                            "billing_safety": "🔒 BILLING SAFETY: Correct resource type ensures proper customer data management",
-                        },
-                    )
+                _refuse_unknown_customer_type(
+                    resource_type, LIST_TYPE_EXAMPLES, DEPARTMENT_ACTIONS_HINT
+                )
+                list_resources = {
+                    "users": user_manager.list_users,
+                    "subscribers": subscriber_manager.list_subscribers,
+                    "organizations": organization_manager.list_organizations,
+                    "teams": team_manager.list_teams,
+                }[resource_type]
+                result = await list_resources(arguments)
 
                 return [
                     TextContent(
@@ -3737,43 +4013,17 @@ class CustomerManagement(ToolBase):
                 ]
 
             elif action == "get":
-                if resource_type == "users":
-                    result = await user_manager.get_user(arguments)
-                    identifier = arguments.get("user_id") or arguments.get("email")
-                elif resource_type == "subscribers":
-                    result = await subscriber_manager.get_subscriber(arguments)
-                    identifier = arguments.get("subscriber_id") or arguments.get("email")
-                elif resource_type == "organizations":
-                    result = await organization_manager.get_organization(arguments)
-                    identifier = arguments.get("organization_id")
-                elif resource_type == "teams":
-                    result = await team_manager.get_team(arguments)
-                    identifier = arguments.get("team_id")
-                else:
-                    raise create_structured_validation_error(
-                        message=f"Unknown resource type: {resource_type}",
-                        field="resource_type",
-                        value=resource_type,
-                        suggestions=[
-                            "Use one of the supported resource types",
-                            "Check the resource_type parameter for typos",
-                            "Ensure the resource type is valid for customer management",
-                        ],
-                        examples={
-                            "valid_resource_types": [
-                                "organizations",
-                                "subscribers",
-                                "users",
-                                "teams",
-                            ],
-                            "usage": "get(resource_type='organizations', organization_id='org_123')",
-                            "example_calls": [
-                                "get(resource_type='organizations', organization_id='org_123')",
-                                "get(resource_type='subscribers', subscriber_id='sub_456')",
-                            ],
-                            "billing_safety": "🔒 BILLING SAFETY: Correct resource type ensures proper customer data retrieval",
-                        },
-                    )
+                _refuse_unknown_customer_type(resource_type, GET_TYPE_EXAMPLES)
+                get_resource = {
+                    "users": user_manager.get_user,
+                    "subscribers": subscriber_manager.get_subscriber,
+                    "organizations": organization_manager.get_organization,
+                    "teams": team_manager.get_team,
+                }[resource_type]
+                identifier = arguments.get(CUSTOMER_ID_ARGUMENTS[resource_type])
+                if resource_type in CUSTOMER_TYPES_FOUND_BY_EMAIL:
+                    identifier = identifier or arguments.get("email")
+                result = await get_resource(arguments)
 
                 return [
                     TextContent(
@@ -3813,30 +4063,15 @@ class CustomerManagement(ToolBase):
                         parameter_name="resource_data",
                         action="create",
                         examples={
-                            "usage": "create(resource_type='organizations', resource_data={'name': 'Acme Corp', 'domain': 'acme.com'})",
-                            "valid_resource_types": [
-                                "organizations",
-                                "subscribers",
-                                "users",
-                                "teams",
-                            ],
+                            "usage": "create(resource_type='organizations', resource_data={'name': 'Acme Corp', 'externalId': 'acme-001'})",
+                            "valid_resource_types": list(CUSTOMER_TYPES),
                         },
                     )
 
-                # Refuse before auto-generation so dry run and live create agree
-                _refuse_incomplete_person_create(resource_type, resource_data)
-                refuse_invalid_organization_create(resource_type, resource_data)
+                resource_data = checked_customer_create(
+                    resource_type, resource_data, auto_generate=auto_generate
+                )
 
-                # PROGRESSIVE COMPLEXITY: Auto-generate missing fields based on mode
-                if auto_generate and resource_data:
-                    resource_data = self._apply_auto_generation(
-                        resource_data, resource_type, arguments
-                    )
-
-                if resource_type == "users":
-                    _refuse_user_without_last_name(resource_data)
-
-                # Handle dry_run mode for create operations
                 if dry_run:
                     return [
                         TextContent(
@@ -3850,45 +4085,15 @@ class CustomerManagement(ToolBase):
                         )
                     ]
 
-                # Map resource_data to legacy format for managers
-                legacy_arguments = arguments.copy()
-                if resource_type == "users":
-                    legacy_arguments["user_data"] = resource_data
-                    result = await user_manager.create_user(legacy_arguments)
-                elif resource_type == "subscribers":
-                    legacy_arguments["subscriber_data"] = resource_data
-                    result = await subscriber_manager.create_subscriber(legacy_arguments)
-                elif resource_type == "organizations":
-                    legacy_arguments["organization_data"] = resource_data
-                    result = await organization_manager.create_organization(legacy_arguments)
-                elif resource_type == "teams":
-                    legacy_arguments["team_data"] = resource_data
-                    result = await team_manager.create_team(legacy_arguments)
-                else:
-                    raise create_structured_validation_error(
-                        message=f"Unknown resource type: {resource_type}",
-                        field="resource_type",
-                        value=resource_type,
-                        suggestions=[
-                            "Use one of the supported resource types",
-                            "Check the resource_type parameter for typos",
-                            "Ensure the resource type is valid for customer management",
-                        ],
-                        examples={
-                            "valid_resource_types": [
-                                "organizations",
-                                "subscribers",
-                                "users",
-                                "teams",
-                            ],
-                            "usage": '{"action": "create", "resource_type": "organizations", "resource_data": {"name": "Company"}}',
-                            "example_calls": [
-                                '{"action": "create", "resource_type": "organizations", "resource_data": {"name": "Company"}}',
-                                '{"action": "create", "resource_type": "subscribers", "resource_data": {"email": "user@company.com", "organizationIds": ["<organization id>"]}}',
-                            ],
-                            "billing_safety": "🔒 BILLING SAFETY: Correct resource type ensures proper customer creation and billing setup",
-                        },
-                    )
+                create_resource = {
+                    "users": user_manager.send_checked_create,
+                    "subscribers": subscriber_manager.send_checked_create,
+                    "organizations": organization_manager.send_checked_create,
+                    "teams": team_manager.send_checked_create,
+                }[resource_type]
+                result = await create_resource(
+                    {**arguments, CUSTOMER_DATA_ARGUMENTS[resource_type]: resource_data}
+                )
 
                 return [
                     TextContent(
@@ -3900,16 +4105,14 @@ class CustomerManagement(ToolBase):
                 ]
 
             elif action == "update":
-                # Handle dry_run mode for update operations
+                _refuse_unknown_customer_type(resource_type, UPDATE_TYPE_EXAMPLES)
+                checked_customer_update(
+                    resource_type, customer_data_for(resource_type, arguments)
+                )
+                identifier = arguments.get(CUSTOMER_ID_ARGUMENTS[resource_type])
                 dry_run = arguments.get("dry_run", False)
                 if dry_run:
                     resource_data = customer_data_for(resource_type, arguments)
-                    identifier = (
-                        arguments.get("user_id")
-                        or arguments.get("subscriber_id")
-                        or arguments.get("organization_id")
-                        or arguments.get("team_id")
-                    )
                     return [
                         TextContent(
                             type="text",
@@ -3920,43 +4123,13 @@ class CustomerManagement(ToolBase):
                         )
                     ]
 
-                if resource_type == "users":
-                    result = await user_manager.update_user(arguments)
-                    identifier = arguments.get("user_id")
-                elif resource_type == "subscribers":
-                    result = await subscriber_manager.update_subscriber(arguments)
-                    identifier = arguments.get("subscriber_id")
-                elif resource_type == "organizations":
-                    result = await organization_manager.update_organization(arguments)
-                    identifier = arguments.get("organization_id")
-                elif resource_type == "teams":
-                    result = await team_manager.update_team(arguments)
-                    identifier = arguments.get("team_id")
-                else:
-                    raise create_structured_validation_error(
-                        message=f"Unknown resource type: {resource_type}",
-                        field="resource_type",
-                        value=resource_type,
-                        suggestions=[
-                            "Use one of the supported resource types",
-                            "Check the resource_type parameter for typos",
-                            "Ensure the resource type is valid for customer management",
-                        ],
-                        examples={
-                            "valid_resource_types": [
-                                "users",
-                                "subscribers",
-                                "organizations",
-                                "teams",
-                            ],
-                            "usage": "update(resource_type='users', user_id='user_123', user_data={...})",
-                            "example_calls": [
-                                "update(resource_type='users', user_id='user_123', user_data={...})",
-                                "update(resource_type='organizations', organization_id='org_456', organization_data={...})",
-                            ],
-                            "billing_safety": "🔒 BILLING SAFETY: Correct resource type ensures proper customer updates and billing integrity",
-                        },
-                    )
+                update_resource = {
+                    "users": user_manager.send_checked_update,
+                    "subscribers": subscriber_manager.send_checked_update,
+                    "organizations": organization_manager.send_checked_update,
+                    "teams": team_manager.send_checked_update,
+                }[resource_type]
+                result = await update_resource(arguments)
 
                 return [
                     TextContent(
@@ -3967,15 +4140,10 @@ class CustomerManagement(ToolBase):
                 ]
 
             elif action == "delete":
-                # Handle dry_run mode for delete operations
+                _refuse_unknown_customer_type(resource_type, DELETE_TYPE_EXAMPLES)
+                identifier = arguments.get(CUSTOMER_ID_ARGUMENTS[resource_type])
                 dry_run = arguments.get("dry_run", False)
                 if dry_run:
-                    identifier = (
-                        arguments.get("user_id")
-                        or arguments.get("subscriber_id")
-                        or arguments.get("organization_id")
-                        or arguments.get("team_id")
-                    )
                     return [
                         TextContent(
                             type="text",
@@ -3986,43 +4154,13 @@ class CustomerManagement(ToolBase):
                         )
                     ]
 
-                if resource_type == "users":
-                    result = await user_manager.delete_user(arguments)
-                    identifier = arguments.get("user_id")
-                elif resource_type == "subscribers":
-                    result = await subscriber_manager.delete_subscriber(arguments)
-                    identifier = arguments.get("subscriber_id")
-                elif resource_type == "organizations":
-                    result = await organization_manager.delete_organization(arguments)
-                    identifier = arguments.get("organization_id")
-                elif resource_type == "teams":
-                    result = await team_manager.delete_team(arguments)
-                    identifier = arguments.get("team_id")
-                else:
-                    raise create_structured_validation_error(
-                        message=f"Unknown resource type: {resource_type}",
-                        field="resource_type",
-                        value=resource_type,
-                        suggestions=[
-                            "Use one of the supported resource types",
-                            "Check the resource_type parameter for typos",
-                            "Ensure the resource type is valid for customer management",
-                        ],
-                        examples={
-                            "valid_resource_types": [
-                                "organizations",
-                                "subscribers",
-                                "users",
-                                "teams",
-                            ],
-                            "usage": "delete(resource_type='organizations', organization_id='org_123')",
-                            "example_calls": [
-                                "delete(resource_type='organizations', organization_id='org_123')",
-                                "delete(resource_type='subscribers', subscriber_id='sub_456')",
-                            ],
-                            "billing_safety": "🔒 BILLING SAFETY: Correct resource type ensures proper customer deletion and billing cleanup",
-                        },
-                    )
+                delete_resource = {
+                    "users": user_manager.delete_user,
+                    "subscribers": subscriber_manager.delete_subscriber,
+                    "organizations": organization_manager.delete_organization,
+                    "teams": team_manager.delete_team,
+                }[resource_type]
+                result = await delete_resource(arguments)
 
                 return [
                     TextContent(
@@ -4276,19 +4414,15 @@ class CustomerManagement(ToolBase):
                         parameter_name="resource_data",
                         action="validate",
                         examples={
-                            "usage": "validate(resource_type='organizations', resource_data={'name': 'Acme Corp', 'domain': 'acme.com'})",
-                            "valid_resource_types": [
-                                "organizations",
-                                "subscribers",
-                                "users",
-                                "teams",
-                            ],
+                            "usage": "validate(resource_type='organizations', resource_data={'name': 'Acme Corp', 'externalId': 'acme-001'})",
+                            "valid_resource_types": list(CUSTOMER_TYPES),
                             "example_data": {
-                                "organizations": {"name": "Acme Corp", "domain": "acme.com"},
+                                "organizations": {"name": "Acme Corp", "externalId": "acme-001"},
                                 "subscribers": {
                                     "email": "subscriber@company.com",
                                     "firstName": "John",
                                     "lastName": "Doe",
+                                    "organizationIds": ["<organization id>"],
                                 },
                             },
                             "billing_safety": "🔒 BILLING SAFETY: Validation ensures customer data integrity for billing operations",
@@ -4297,7 +4431,10 @@ class CustomerManagement(ToolBase):
 
                 dry_run = arguments.get("dry_run", True)
                 result = await self.validator.validate_configuration(
-                    resource_type, resource_data, dry_run
+                    resource_type,
+                    resource_data,
+                    dry_run,
+                    auto_generate=arguments.get("auto_generate", True),
                 )
                 return self._format_validation_response(result)
 
@@ -4359,7 +4496,7 @@ class CustomerManagement(ToolBase):
                         ],
                         "validation_actions": ["validate", "get_roles"],
                         "metadata_actions": ["get_tool_metadata"],
-                        "resource_types": ["organizations", "subscribers", "users", "teams"],
+                        "resource_types": list(CUSTOMER_TYPES),
                         "example_usage": {
                             "list_organizations": "list(resource_type='organizations')",
                             "create_organization": "create(resource_type='organizations', organization_data={...})",
@@ -4415,6 +4552,7 @@ class CustomerManagement(ToolBase):
         result_text += "```json\n"
         result_text += '{"action": "create", "resource_type": "organizations", "resource_data": {"name": "Company Name"}}\n'
         result_text += "```\n\n"
+        result_text += f"{UNKNOWN_FIELDS_NOTE} A dry run and validate refuse it the same way.\n\n"
         result_text += "**Top-level parameters** for tool behavior:\n"
         result_text += "- `action` - What operation to perform (default: get_capabilities)\n"
         result_text += "- `resource_type` - Type of customer resource (users, organizations, subscribers, teams)\n"
@@ -4442,9 +4580,8 @@ class CustomerManagement(ToolBase):
                 else:
                     result_text += f"- `{role}`\n"
             result_text += "### Subscribers\n"
-            result_text += (
-                "- `ROLE_API_CONSUMER` (required field - only role allowed for subscribers)\n"
-            )
+            for role in SUBSCRIBER_ROLES:
+                result_text += f"- `{role}` ({SUBSCRIBER_ROLE_NOTE})\n"
 
         # Add organization types if available (VERIFIED API CAPABILITIES)
         if capabilities.get("organization_types"):
@@ -4452,48 +4589,27 @@ class CustomerManagement(ToolBase):
             for org_type in capabilities.get("organization_types", []):
                 result_text += f"- `{org_type}`\n"
 
-        # REMOVED: user_statuses - NOT FOUND in actual Revenium API responses
-        # REMOVED: team_roles - NOT FOUND in actual Revenium API responses
-
         result_text += "\n## **Field Requirements by Resource Type**\n"
 
-        # Use UCM schema format instead of legacy {resource_type}_fields format
         schemas = capabilities.get("schemas", {})
-        if schemas:
-            for resource_type in capabilities.get("resource_types", []):
-                schema = schemas.get(resource_type, {})
-                if schema:
-                    if resource_type == "organizations":
-                        result_text += f"### {resource_type.title()} (the names of customeres or internal business units)\n"
-                    elif resource_type == "teams":
-                        result_text += f"### {resource_type.title()} (a concept for a group of users within a Revenium tenant)\n  Note: non-enterprise accounts (the majority, can have only a single team)\n"
-                    else:
-                        result_text += f"### {resource_type.title()}\n"
-                    result_text += "**Required Fields**:\n"
-                    for field in schema.get("required", []):
-                        result_text += f"- `{field}`\n"
-                    result_text += "**Optional Fields**:\n"
-                    for field in schema.get("optional", []):
-                        result_text += f"- `{field}`\n"
-                    result_text += "\n"
-        else:
-            # Fallback to legacy format if UCM schemas not available
-            for resource_type in capabilities.get("resource_types", []):
-                field_config = capabilities.get(f"{resource_type}_fields", {})
-                if field_config:
-                    if resource_type == "organizations":
-                        result_text += f"### {resource_type.title()} (the names of customeres or internal business units)\n"
-                    elif resource_type == "teams":
-                        result_text += f"### {resource_type.title()} (a concept for a group of users within a Revenium tenant)\n  Note: non-enterprise accounts (the majority, can have only a single team)\n"
-                    else:
-                        result_text += f"### {resource_type.title()}\n"
-                    result_text += "**Required Fields**:\n"
-                    for field in field_config.get("required", []):
-                        result_text += f"- `{field}`\n"
-                    result_text += "**Optional Fields**:\n"
-                    for field in field_config.get("optional", []):
-                        result_text += f"- `{field}`\n"
-                    result_text += "\n"
+        for resource_type in capabilities.get("resource_types", []):
+            schema = schemas.get(resource_type, {})
+            if schema:
+                if resource_type == "organizations":
+                    result_text += f"### {resource_type.title()} (the names of customeres or internal business units)\n"
+                elif resource_type == "teams":
+                    result_text += f"### {resource_type.title()} (a concept for a group of users within a Revenium tenant)\n  Note: non-enterprise accounts (the majority, can have only a single team)\n"
+                else:
+                    result_text += f"### {resource_type.title()}\n"
+                result_text += "**Required Fields**:\n"
+                conditions = schema.get("required_field_conditions", {})
+                for field in schema.get("required", []):
+                    condition = f" ({conditions[field]})" if field in conditions else ""
+                    result_text += f"- `{field}`{condition}\n"
+                result_text += "**Optional Fields**:\n"
+                for field in schema.get("optional", []):
+                    result_text += f"- `{field}`\n"
+                result_text += "\n"
 
         result_text += "## **Team Internal-Marketplace Settings**\n"
         result_text += "Which Claude Code plugin marketplaces a team treats as internal (company-owned).\n\n"
@@ -4786,14 +4902,14 @@ class CustomerManagement(ToolBase):
         result_text += "}\n"
         result_text += "```\n\n"
 
-        result_text += "### Subscriber Creation (roles field required)\n"
+        result_text += "### Subscriber Creation\n"
         result_text += "```json\n"
         result_text += "{\n"
         result_text += '  "email": "subscriber@example.com",\n'
         result_text += '  "firstName": "Jane",\n'
         result_text += '  "lastName": "Doe",\n'
         result_text += '  "organizationIds": ["org_id_123"],  // First use list action to get valid org ID\n'
-        result_text += '  "roles": ["ROLE_API_CONSUMER"]  // Required field\n'
+        result_text += '  "roles": ["ROLE_API_CONSUMER"]\n'
         result_text += "}\n"
         result_text += "```\n\n"
 
@@ -4819,7 +4935,7 @@ class CustomerManagement(ToolBase):
         # Define key capabilities
         key_capabilities = [
             "Manage multiple customer resource types (users, subscribers, organizations, teams)",
-            "Hierarchical customer structures with organizations containing teams and users",
+            "Hierarchies through parentId: organizations nest under organizations and teams under teams",
             "Customer analytics",
             "Cross-resource validation and business rule enforcement",
             "Bulk customer operations and data management",
@@ -4836,12 +4952,12 @@ class CustomerManagement(ToolBase):
             {
                 "title": "Create Organization",
                 "description": "Set up a new customer organization",
-                "example": "create(resource_type='organizations', organization_data={'name': 'Acme Corp', 'description': 'Technology company'})",
+                "example": "create(resource_type='organizations', organization_data={'name': 'Acme Corp', 'externalId': 'acme-001'})",
             },
             {
                 "title": "Manage Teams",
-                "description": "Create and manage teams within organizations",
-                "example": "create(resource_type='teams', team_data={'name': 'Dev Team', 'organizationId': 'org_123'})",
+                "description": "Create and manage teams",
+                "example": "create(resource_type='teams', team_data={'name': 'Dev Team'})",
             },
             {
                 "title": "Look Up a Person by Email",
@@ -4896,7 +5012,7 @@ class CustomerManagement(ToolBase):
             {
                 "title": "Update Customer Data",
                 "description": "Modify customer information and settings",
-                "example": "update(resource_type='users', user_id='user_123', user_data={'status': 'active'})",
+                "example": "update(resource_type='users', user_id='user_123', user_data={'lastName': 'Doe'})",
             },
         ]
 
@@ -4960,11 +5076,11 @@ class CustomerManagement(ToolBase):
                 examples=[
                     "list(resource_type='users', page=0, size=10)",
                     "get(resource_type='organizations', organization_id='org_123')",
-                    "create(resource_type='users', user_data={'email': 'user@example.com', 'name': 'John Doe'})",
+                    "create(resource_type='users', user_data={'email': 'user@example.com', 'firstName': 'John', 'lastName': 'Doe'})",
                 ],
                 limitations=[
                     "Requires valid API authentication",
-                    "Some operations require specific roles",
+                    "Some operations depend on the caller's role",
                     "Deletion may affect related resources",
                 ],
             ),
@@ -5300,81 +5416,15 @@ class CustomerManagement(ToolBase):
                 parameters={
                     "organization_id": "str",
                     "team_id": "str",
-                    "parent_organization_id": "str",
+                    "resource_data.parentId": "str (an organization's parent organization id, or a team's parent team id)",
                 },
                 examples=[
-                    "Organizations contain teams and users",
-                    "Teams manage users and resources",
-                    "Hierarchical permission inheritance",
+                    "An organization or a team names its parent in parentId",
+                    "A subscriber names its organizations in organizationIds",
+                    "A user names its teams in teamIds",
                 ],
             ),
         ]
-
-    def _apply_auto_generation(
-        self, resource_data: Dict[str, Any], resource_type: str, arguments: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Apply auto-generation to fill in missing required fields and assist with complex product creation.
-
-        Args:
-            resource_data: User-provided resource data
-            resource_type: Type of resource being created
-            arguments: Full arguments dict for context
-
-        Returns:
-            Enhanced resource data with auto-generated fields
-        """
-        result = resource_data.copy()
-
-        # Organizations auto-generation
-        if resource_type == "organizations":
-            if "name" in result and not result.get("currency"):
-                result["currency"] = "USD"
-            if "name" in result and not result.get("types"):
-                result["types"] = ["CONSUMER"]
-            if "name" in result and not result.get("elementDefinitionAutoDiscoveryEnabled"):
-                result["elementDefinitionAutoDiscoveryEnabled"] = True
-
-        # Users auto-generation
-        elif resource_type == "users":
-            if "email" in result:
-                email_parts = result["email"].split("@")
-                if len(email_parts) == 2 and not result.get("firstName"):
-                    # Generate firstName from email prefix
-                    name_part = email_parts[0].replace(".", " ").replace("_", " ").title()
-                    result["firstName"] = name_part.split()[0] if name_part else "User"
-                if len(email_parts) == 2 and not result.get("lastName"):
-                    # Generate lastName from email prefix or domain
-                    name_part = email_parts[0].replace(".", " ").replace("_", " ").title()
-                    parts = name_part.split()
-                    if len(parts) > 1:
-                        result["lastName"] = parts[-1]
-            if not result.get("roles"):
-                result["roles"] = ["ROLE_API_CONSUMER"]
-
-        # Subscribers auto-generation
-        elif resource_type == "subscribers":
-            if "email" in result:
-                email_parts = result["email"].split("@")
-                if len(email_parts) == 2 and not result.get("firstName"):
-                    name_part = email_parts[0].replace(".", " ").replace("_", " ").title()
-                    result["firstName"] = name_part.split()[0] if name_part else "User"
-                if len(email_parts) == 2 and not result.get("lastName"):
-                    name_part = email_parts[0].replace(".", " ").replace("_", " ").title()
-                    parts = name_part.split()
-                    if len(parts) > 1:
-                        result["lastName"] = parts[-1]
-            if not result.get("roles"):
-                result["roles"] = ["ROLE_API_CONSUMER"]
-            if not result.get("organizationIds") and "email" in result:
-                # Note: organizationIds still required, but we can indicate it needs to be provided
-                pass
-
-        # Teams auto-generation
-        elif resource_type == "teams":
-            if "name" in result and not result.get("description"):
-                result["description"] = f"Team for {result['name']}"
-
-        return result
 
     async def _get_supported_actions(self) -> List[str]:
         """Get supported actions."""
@@ -5434,15 +5484,15 @@ class CustomerManagement(ToolBase):
                     "type": "object",
                     "description": (
                         "The resource fields for create/update. Organizations and "
-                        "teams need name. Users and subscribers need email; with "
-                        "auto_generate on, firstName is taken from the part of the "
-                        "email before @, and lastName too when that part has two or "
-                        "more words separated by . or _ (for example "
-                        "john.doe@acme.com). Users always need a lastName, so give "
-                        "one when the email cannot supply it. Subscribers also need "
+                        "teams need name. Users and subscribers need email. Users "
+                        "need a firstName, which " + USER_FIRST_NAME_FROM_EMAIL
+                        + "; a lastName, which " + USER_LAST_NAME_FROM_EMAIL
+                        + "; and roles, which " + USER_ROLES_FROM_AUTO_GENERATE
+                        + ". Subscribers also need "
                         "organizationIds (use list with resource_type='organizations' "
                         "to find ids). There is no top-level name parameter. Users also "
-                        "take " + REPORT_AUTHORING_NOTE
+                        "take " + REPORT_AUTHORING_NOTE + " " + UNKNOWN_FIELDS_NOTE
+                        + " A dry run and validate refuse it the same way."
                     ),
                 },
                 "team_id": {

@@ -40,3 +40,15 @@ def credentials_are_per_request() -> bool:
     One process then serves many organizations, so process-wide state mixes them.
     """
     return read_auth_mode() in ("clerk", "api_key")
+
+
+def usage_submission_available() -> bool:
+    """False when this server cannot submit AI usage or tool events to Revenium metering.
+
+    Every surface that offers or refuses a submission reads this one answer.
+    """
+    # The metering endpoints, /meter/v2/tool/events included, read only an
+    # x-api-key and answer the Clerk bearer this mode forwards with 403
+    # (BACK-7244, BACK-7677). api_key mode is left as it was:
+    # whether the endpoint takes a customer's key there has not been tested.
+    return read_auth_mode() != "clerk"

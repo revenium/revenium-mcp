@@ -1783,6 +1783,258 @@ class TestBudgetPortfolioGroupLimit:
 
 
 # ---------------------------------------------------------------------------
+# BACK-7509: get_budget_portfolio period_totals -> periodTotals, answered on page 0
+# ---------------------------------------------------------------------------
+
+MONTHLY_TOTALS = {
+    "period": "MONTHLY",
+    "budgetCount": 9,
+    "ungroupedDollar": {
+        "budgetCount": 4, "spendTotal": 1234.5, "limitTotal": 5000.0,
+        "atRiskCount": 1, "limitReachedCount": 2,
+    },
+    "groupedDollar": {"budgetCount": 2, "spendTotal": 300.0, "atRiskCount": 0, "limitReachedCount": 1},
+    "otherMetricCounts": {"COST_PER_TRANSACTION": 1},
+    "notInTotals": {"DEPARTMENT_DELETED": 1, "INVALID_LIMIT": 1},
+}
+DAILY_TOTALS = {
+    "period": "DAILY",
+    "budgetCount": 1,
+    "ungroupedDollar": {
+        "budgetCount": 1, "spendTotal": 12.0, "limitTotal": 50.0,
+        "atRiskCount": 0, "limitReachedCount": 0,
+    },
+    "groupedDollar": {"budgetCount": 0, "spendTotal": 0.0, "atRiskCount": 0, "limitReachedCount": 0},
+    "otherMetricCounts": {},
+    "notInTotals": {},
+}
+EMPTY_TEAM_TEXT = (
+    "**Budget Progress Portfolio**\n\n"
+    "No budget alerts on the team your credentials resolve to (other teams you can read may have "
+    "some). Create one with `create_cumulative_usage_alert(...)` to start tracking period spend."
+)
+PORTFOLIO_ROW = {
+    "alertId": "a1", "name": "Eng", "metricType": "TOTAL_COST",
+    "currentValue": 10.0, "threshold": 100.0, "percentUsed": 0.1,
+}
+
+
+class TestBudgetPortfolioPeriodTotals:
+    @staticmethod
+    def _portfolio(mock_client, rows=(PORTFOLIO_ROW,), **answer):
+        mock_client.get_budget_portfolio = AsyncMock(return_value={"_embedded": {}, **answer})
+        mock_client._extract_embedded_data = MagicMock(return_value=list(rows))
+        mock_client._extract_pagination_info = MagicMock(
+            return_value={"number": 0, "totalPages": 3, "totalElements": 41}
+        )
+
+    async def _text_for(self, alert_mgmt, mock_client, arguments, **answer):
+        self._portfolio(mock_client, **answer)
+        return _text(await alert_mgmt._handle_get_budget_portfolio(mock_client, arguments))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [{"period_totals": True}, {"period_totals": True, "page": 0}])
+    async def test_page_0_sends_period_totals_true(self, alert_mgmt, mock_client, arguments):
+        self._portfolio(mock_client)
+        await alert_mgmt._handle_get_budget_portfolio(mock_client, arguments)
+        kwargs = mock_client.get_budget_portfolio.call_args.kwargs
+        assert kwargs["periodTotals"] is True
+        assert kwargs["page"] == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [{}, {"period_totals": False}, {"page": 2}])
+    async def test_period_totals_is_not_sent_unless_asked(self, alert_mgmt, mock_client, arguments):
+        text = await self._text_for(alert_mgmt, mock_client, arguments)
+        assert "periodTotals" not in mock_client.get_budget_portfolio.call_args.kwargs
+        assert "Totals per budget period" not in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("page", [1, "2"])
+    async def test_refused_off_page_0_before_the_call(self, alert_mgmt, mock_client, page):
+        self._portfolio(mock_client)
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt._handle_get_budget_portfolio(
+                mock_client, {"period_totals": True, "page": page}
+            )
+        assert exc_info.value.field == "period_totals"
+        assert "page 0 only" in exc_info.value.message
+        assert "ignores it on every other page" in exc_info.value.message
+        assert any("page=0" in s for s in exc_info.value.suggestions)
+        mock_client.get_budget_portfolio.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", ["maybe", 1, "true"])
+    async def test_refuses_a_value_that_is_not_true_or_false(self, alert_mgmt, mock_client, value):
+        self._portfolio(mock_client)
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt._handle_get_budget_portfolio(mock_client, {"period_totals": value})
+        assert exc_info.value.field == "period_totals"
+        mock_client.get_budget_portfolio.assert_not_called()
+
+    def test_progress_reads_never_carry_period_totals(self):
+        assert AlertManagement._budget_progress_filters({"period_totals": True}) == {}
+        assert AlertManagement._single_budget_progress_filters({"period_totals": True}) == {}
+
+    @pytest.mark.asyncio
+    async def test_renders_each_period_with_both_dollar_lines_apart(self, alert_mgmt, mock_client):
+        text = await self._text_for(
+            alert_mgmt, mock_client, {"period_totals": True},
+            periodTotals=[MONTHLY_TOTALS, DAILY_TOTALS],
+        )
+
+        assert "- Eng (`a1`)" in text
+        assert "Page 0 of 3 · 41 total" in text
+        totals = text.split("**Totals per budget period**", 1)[1]
+        assert "A dollar covered by two budgets counts in both, so these totals can double count" in totals
+        assert "never added to the one-limit line" in totals
+        assert "- MONTHLY · 9 budgets\n" in totals
+        assert (
+            "  - One limit per budget: $1,234.50 spent of $5,000.00 budgeted · 4 budgets, switched-off "
+            "ones included · 1 enabled at risk (70% to 100% used) · 2 enabled over the limit "
+            "(more than 100% used)\n"
+        ) in totals
+        assert (
+            "  - Split per group (no limit total: each group has its own limit): $300.00 spent · "
+            "2 budgets, switched-off ones included · 0 enabled with the highest group at risk "
+            "(70% to 100% used) · 1 enabled with the highest group over the limit (more than 100% used)\n"
+        ) in totals
+        assert (
+            "  - Budgets on other metrics, not in the totals above (those cover TOTAL_COST and TOOL_COST "
+            "budgets only): COST_PER_TRANSACTION 1\n"
+        ) in totals
+        assert "not a dollar metric" not in totals.lower()
+        assert (
+            "  - Left out of both dollar lines: DEPARTMENT_DELETED 1 (the budget's department was "
+            "deleted), INVALID_LIMIT 1 (the limit is zero or negative)\n"
+        ) in totals
+        assert "- DAILY · 1 budget\n" in totals
+        assert "$12.00 spent of $50.00 budgeted · 1 budget, switched-off ones included" in totals
+        assert "$12.00 spent of $50.00 budgeted" in totals
+        assert "$1,534.50" not in totals
+
+    @pytest.mark.asyncio
+    async def test_a_period_without_other_metrics_or_left_out_budgets_has_no_such_lines(
+        self, alert_mgmt, mock_client
+    ):
+        text = await self._text_for(
+            alert_mgmt, mock_client, {"period_totals": True}, periodTotals=[DAILY_TOTALS]
+        )
+        assert "Budgets on other metrics" not in text
+        assert "Left out of both dollar lines" not in text
+
+    @pytest.mark.asyncio
+    async def test_absent_figures_read_n_a_never_zero(self, alert_mgmt, mock_client):
+        sparse = {
+            "period": "WEEKLY",
+            "ungroupedDollar": {"budgetCount": 1, "spendTotal": None, "atRiskCount": 0, "limitReachedCount": 0},
+            "groupedDollar": None,
+        }
+        text = await self._text_for(
+            alert_mgmt, mock_client, {"period_totals": True}, periodTotals=[sparse]
+        )
+        assert "- WEEKLY · n/a budgets" in text
+        assert "One limit per budget: n/a spent of n/a budgeted" in text
+        assert "Split per group (no limit total: each group has its own limit): not in the platform's answer" in text
+        assert "$0.00" not in text
+
+    @pytest.mark.asyncio
+    async def test_says_so_when_the_answer_carries_no_totals(self, alert_mgmt, mock_client):
+        text = await self._text_for(alert_mgmt, mock_client, {"period_totals": True})
+        assert text.endswith(
+            "**Totals per budget period**: period_totals was asked for, but the platform's answer "
+            "carries no periodTotals."
+        )
+
+    @pytest.mark.asyncio
+    async def test_totals_show_on_a_page_with_no_listed_budget(self, alert_mgmt, mock_client):
+        not_calculated = {
+            **DAILY_TOTALS,
+            "budgetCount": 2,
+            "ungroupedDollar": {**DAILY_TOTALS["ungroupedDollar"], "budgetCount": 0, "spendTotal": 0.0, "limitTotal": 0.0},
+            "notInTotals": {"NOT_CALCULATED": 2},
+        }
+        text = await self._text_for(
+            alert_mgmt, mock_client, {"period_totals": True}, rows=(), periodTotals=[not_calculated]
+        )
+        assert "No budget on this page." in text
+        assert "NOT_CALCULATED 2 (the budget cannot be calculated; the items leave it out)" in text
+        assert "No budget alerts on the team" not in text
+
+    @pytest.mark.asyncio
+    async def test_an_empty_totals_list_says_there_is_nothing_to_total(self, alert_mgmt, mock_client):
+        text = await self._text_for(alert_mgmt, mock_client, {"period_totals": True}, periodTotals=[])
+        assert text.endswith("**Totals per budget period**\n\nNo budget to total.")
+
+    @pytest.mark.asyncio
+    async def test_a_team_with_no_budget_and_an_empty_totals_list_reads_as_an_empty_team(
+        self, alert_mgmt, mock_client
+    ):
+        text = await self._text_for(
+            alert_mgmt, mock_client, {"period_totals": True}, rows=(), periodTotals=[]
+        )
+        assert text == EMPTY_TEAM_TEXT
+
+    @pytest.mark.asyncio
+    async def test_a_team_with_no_budget_and_no_totals_in_the_answer_reads_as_an_empty_team(
+        self, alert_mgmt, mock_client
+    ):
+        text = await self._text_for(alert_mgmt, mock_client, {"period_totals": True}, rows=())
+        assert text == (
+            f"{EMPTY_TEAM_TEXT}\n\n**Totals per budget period**: period_totals was asked for, but the "
+            "platform's answer carries no periodTotals."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action, arguments",
+        [
+            ("get_budget_progress", {"anomaly_id": "a1", "period_totals": True}),
+            ("list", {"resource_type": "anomalies", "period_totals": True}),
+            ("get", {"anomaly_id": "a1", "period_totals": False}),
+        ],
+    )
+    async def test_every_other_action_refuses_period_totals(
+        self, alert_mgmt, mock_client, action, arguments
+    ):
+        mock_client.get_anomaly_budget_progress = AsyncMock()
+        with pytest.raises(ToolError) as exc_info:
+            await alert_mgmt.handle_action(action, arguments)
+        assert exc_info.value.field == "period_totals"
+        assert exc_info.value.message == (
+            f"{action} does not read period_totals; it is read only by get_budget_portfolio. "
+            "For totals per budget period over every budget on the team, call get_budget_portfolio "
+            "with page=0 and period_totals=true."
+        )
+        mock_client.get_anomaly_budget_progress.assert_not_called()
+        mock_client.get_anomalies.assert_not_called()
+        mock_client.get_anomaly_by_id.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_get_budget_portfolio_takes_period_totals_through_handle_action(
+        self, alert_mgmt, mock_client
+    ):
+        self._portfolio(mock_client)
+        result = await alert_mgmt.handle_action("get_budget_portfolio", {"period_totals": True})
+        assert mock_client.get_budget_portfolio.call_args.kwargs["periodTotals"] is True
+        assert _text(result).endswith(
+            "**Totals per budget period**: period_totals was asked for, but the platform's answer "
+            "carries no periodTotals."
+        )
+
+    def test_fixtures_match_the_platform_contract(self):
+        from src.revenium_mcp_server.generated.hypercurrent_models import BudgetPeriodTotalsResource
+
+        for fixture in (MONTHLY_TOTALS, DAILY_TOTALS):
+            BudgetPeriodTotalsResource.model_validate(fixture)
+
+    @pytest.mark.asyncio
+    async def test_period_totals_is_in_the_input_schema(self, alert_mgmt):
+        schema = (await alert_mgmt._get_input_schema())["properties"]["period_totals"]
+        assert "page 0 only" in schema["description"]
+        assert "counts in both" in schema["description"]
+
+
+# ---------------------------------------------------------------------------
 # BACK-6891: one per-group budget's groups, a page at a time, with totals over all of them
 # ---------------------------------------------------------------------------
 
@@ -1836,7 +2088,7 @@ class TestSingleBudgetGroupPages:
         )
         assert "state unavailable" not in text
         assert self._entry_line(text) == (
-            "- `178302` · metric TOTAL_COST · 48210.5/500 summed across groups"
+            "- `178302` · metric TOTAL_COST · $48,210.50/$500.00 summed across groups"
             " · highest group 120% used (the figure the per-group alert uses)"
             " · 37 of 1198 checked groups at or over the threshold"
             " · 1200 groups, 2 of them deleted departments' groups that are never checked"
@@ -1855,7 +2107,7 @@ class TestSingleBudgetGroupPages:
         summary = {**self.SUMMARY, "worstPercentUsed": None}
         text = await self._single(alert_mgmt, mock_client, self._paged_progress(summary), group_size=25)
         assert self._entry_line(text) == (
-            "- `178302` · metric TOTAL_COST · 48210.5/500 summed across groups"
+            "- `178302` · metric TOTAL_COST · $48,210.50/$500.00 summed across groups"
             " · 37 of 1198 checked groups at or over the threshold"
             " · 1200 groups, 2 of them deleted departments' groups that are never checked"
         )
@@ -2015,7 +2267,7 @@ class TestSingleBudgetGroupPages:
         text = await self._single(alert_mgmt, mock_client, self._paged_progress())
         assert "Groups: page" not in text
         assert self._entry_line(text) == (
-            "- `178302` · metric TOTAL_COST · 600/500 summed across groups"
+            "- `178302` · metric TOTAL_COST · $600.00/$500.00 summed across groups"
             " · highest group 120% used (the figure the per-group alert uses)"
             " · 1 of 1 checked groups at or over the threshold"
         )
@@ -2205,7 +2457,7 @@ class TestHandleGetBudgetPortfolio:
         over the threshold, which is what the per-group alert acts on."""
         text = await self._render_portfolio(alert_mgmt, mock_client, [self._grouped_entry()])
         line = next(ln for ln in text.splitlines() if "`g1`" in ln)
-        assert "460/500 summed across groups" in line
+        assert "$460.00/$500.00 summed across groups" in line
         assert "92% used summed across groups" in line
         assert "highest group 60% used (the figure the per-group alert uses)" in line
         assert "risk LOW (from the highest group)" in line
@@ -2242,7 +2494,7 @@ class TestHandleGetBudgetPortfolio:
         text = await self._render_portfolio(alert_mgmt, mock_client, [entry])
         line = next(ln for ln in text.splitlines() if "`a1`" in ln)
         assert line == (
-            "- Monthly Budget (`a1`) · metric TOTAL_COST · 250/1000 · 25% used"
+            "- Monthly Budget (`a1`) · metric TOTAL_COST · $250.00/$1,000.00 · 25% used"
             " · vs-linear ON_TRACK"
         )
 
@@ -2254,17 +2506,17 @@ class TestHandleGetBudgetPortfolio:
                 1988.0135082699,
                 20000.0,
                 0.0994006754,
-                "1988.01/20000 · 9.9% used · vs-linear ON_TRACK",
+                "$1,988.01/$20,000.00 · 9.9% used · vs-linear ON_TRACK",
             ),
             (
                 638.2451313514,
                 250.0,
                 2.5529805254,
-                "638.25/250 · 255.3% used (over budget) · vs-linear ON_TRACK",
+                "$638.25/$250.00 · 255.3% used (over budget) · vs-linear ON_TRACK",
             ),
-            (250.0, 250.0, 1.0, "250/250 · 100% used · vs-linear ON_TRACK"),
-            (0.0042, 0.5, 0.0084, "0.0042/0.5 · 0.8% used · vs-linear ON_TRACK"),
-            (0, 1000, 0.0, "0/1000 · 0% used · vs-linear ON_TRACK"),
+            (250.0, 250.0, 1.0, "$250.00/$250.00 · 100% used · vs-linear ON_TRACK"),
+            (0.0042, 0.5, 0.0084, "$0.0042/$0.50 · 0.8% used · vs-linear ON_TRACK"),
+            (0, 1000, 0.0, "$0.00/$1,000.00 · 0% used · vs-linear ON_TRACK"),
         ],
         ids=["below-limit", "over-limit", "at-limit", "sub-cent-spend", "no-spend"],
     )
@@ -2301,8 +2553,8 @@ class TestHandleGetBudgetPortfolio:
         text = await self._render_portfolio(alert_mgmt, mock_client, [entry])
         line = next(ln for ln in text.splitlines() if "`d1`" in ln)
         assert line.count(self._OUTSIDE_EVERY_DEPARTMENT) == 1
-        assert f"1250 {self._OUTSIDE_EVERY_DEPARTMENT}" in line
-        assert "460/500 summed across groups" in line
+        assert f"$1,250.00 {self._OUTSIDE_EVERY_DEPARTMENT}" in line
+        assert "$460.00/$500.00 summed across groups" in line
         assert "92% used summed across groups" in line
 
     @pytest.mark.asyncio
@@ -2340,7 +2592,7 @@ class TestHandleGetBudgetPortfolio:
         text = await self._render_portfolio(alert_mgmt, mock_client, [entry])
         line = next(ln for ln in text.splitlines() if "`a1`" in ln)
         assert line == (
-            "- Monthly Budget (`a1`) · metric TOTAL_COST · 250/1000 · 25% used"
+            "- Monthly Budget (`a1`) · metric TOTAL_COST · $250.00/$1,000.00 · 25% used"
             " · vs-linear ON_TRACK"
         )
 
@@ -2348,7 +2600,7 @@ class TestHandleGetBudgetPortfolio:
     async def test_portfolio_grouped_totals_print_two_decimals(self, alert_mgmt, mock_client):
         entry = self._grouped_entry(currentValue=460.123456, threshold=500.0)
         text = await self._render_portfolio(alert_mgmt, mock_client, [entry])
-        assert "460.12/500 summed across groups" in text
+        assert "$460.12/$500.00 summed across groups" in text
 
     @pytest.mark.asyncio
     async def test_portfolio_empty_state(self, alert_mgmt, mock_client):
@@ -2503,7 +2755,7 @@ class TestHandleGetBudgetProgress:
             await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_id": "5jgQQ7"})
         )
         line = next(ln for ln in text.splitlines() if ln.startswith("- "))
-        assert line.endswith("· 1250 outside every department (not covered by this budget)")
+        assert line.endswith("· $1,250.00 outside every department (not covered by this budget)")
 
     @pytest.mark.asyncio
     async def test_single_grouped_progress_without_the_figure_reads_its_groups(
@@ -2517,7 +2769,7 @@ class TestHandleGetBudgetProgress:
         )
         line = next(ln for ln in text.splitlines() if ln.startswith("- "))
         assert line == (
-            "- `178302` · metric TOTAL_COST · 300/500 summed across groups"
+            "- `178302` · metric TOTAL_COST · $300.00/$500.00 summed across groups"
             " · highest group 60% used (the figure the per-group alert uses)"
             " · 0 of 1 checked groups at or over the threshold"
         )
@@ -2620,7 +2872,7 @@ class TestHandleGetBudgetProgress:
         )
         mock_client._extract_pagination_info = MagicMock(return_value={})
         portfolio = _text(await alert_mgmt._handle_get_budget_portfolio(mock_client, {}))
-        usage = "638.25/250 · 255.3% used (over budget)"
+        usage = "$638.25/$250.00 · 255.3% used (over budget)"
         assert usage in single
         assert usage in portfolio
 
@@ -2650,7 +2902,7 @@ class TestHandleGetBudgetProgress:
         mock_client.get_budget_progress_bulk = AsyncMock(return_value={"items": [item]})
         result = await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_ids": ["a1"]})
         text = _text(result)
-        assert "400/1000 · 40% used" in text
+        assert "$400.00/$1,000.00 · 40% used" in text
         assert "summed across groups" not in text
 
     @pytest.mark.asyncio
@@ -2729,8 +2981,8 @@ class TestHandleGetBudgetProgress:
         )
         line = next(ln for ln in text.splitlines() if "`jR2kmLs`" in ln)
         assert line == (
-            "- `jR2kmLs` · metric TOTAL_COST · 460/1000 · 46% used"
-            " · 1250 outside every department (not covered by this budget)"
+            "- `jR2kmLs` · metric TOTAL_COST · $460.00/$1,000.00 · 46% used"
+            " · $1,250.00 outside every department (not covered by this budget)"
             " · vs-linear ON_TRACK"
         )
 
@@ -2745,7 +2997,7 @@ class TestHandleGetBudgetProgress:
             await alert_mgmt._handle_get_budget_progress(mock_client, {"anomaly_ids": ["jR2kmLs"]})
         )
         line = next(ln for ln in text.splitlines() if "`jR2kmLs`" in ln)
-        assert line == "- `jR2kmLs` · metric TOTAL_COST · 460/1000 · 46% used · vs-linear ON_TRACK"
+        assert line == "- `jR2kmLs` · metric TOTAL_COST · $460.00/$1,000.00 · 46% used · vs-linear ON_TRACK"
 
     @pytest.mark.asyncio
     async def test_bulk_degrades_entry_without_numeric_fields(self, alert_mgmt, mock_client):

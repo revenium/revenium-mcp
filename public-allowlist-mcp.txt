@@ -48,3 +48,4 @@ PUBLISH.md
 !tests/unit/test_fetch_openapi_specs.py
 !tests/unit/test_derive_consumed_operations.py
 uv.lock
+glama.json

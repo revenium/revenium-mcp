@@ -122,6 +122,7 @@ _RECORD_ID_REQUIRED = (
 # Verified on dev 2026-10-22: the value is case-sensitive (ADVISORY is
 # ignored), and the platform drops the advisory rows whenever ruleId is sent.
 ENFORCEMENT_RULES_ADVISORY_INCLUDE = "advisory"
+ENFORCEMENT_RULES_NOTIFY_ONLY_INCLUDE = "notify-only"
 
 
 def _retries_for(method: str, configured: int, headers: Optional[Dict[str, str]] = None) -> int:
@@ -312,6 +313,19 @@ def _may_refuse_the_key(status_code: int, body: Any) -> bool:
     return status_code == PERMISSION_REFUSAL_STATUS and not _names_a_code(_code_named_by(body))
 
 
+def _lists_coded_errors(body: Any) -> bool:
+    """Whether a refusal body's ``errors`` list names a code, such as PERSON_NOT_RECORDED.
+
+    Such a refusal is the platform's own instruction, quoting the caller's values, so a
+    value that happens to contain "json" or "format" must not turn it into a generic
+    data-format refusal.
+    """
+    errors = body.get("errors") if isinstance(body, dict) else None
+    return isinstance(errors, list) and any(
+        isinstance(entry, dict) and _names_a_code(entry.get("code")) for entry in errors
+    )
+
+
 def _names_a_generic_refusal(status_code: Optional[int], code: Any) -> bool:
     return (
         isinstance(code, str)
@@ -401,10 +415,20 @@ class ReveniumAPIError(Exception):
         return self._body_code
 
     @property
+    def lists_coded_errors(self) -> bool:
+        """Whether the refusal body's ``errors`` list names a code (``_lists_coded_errors``)."""
+        return _lists_coded_errors(self._refusal_body)
+
+    @property
     def _body_code(self) -> Any:
+        return _code_named_by(self._refusal_body)
+
+    @property
+    def _refusal_body(self) -> Any:
+        """The platform's refusal body: ``error_data`` when wrapped, else ``response_data`` itself."""
         if not isinstance(self.response_data, dict):
             return None
-        return _code_named_by(self.response_data.get("error_data", self.response_data))
+        return self.response_data.get("error_data", self.response_data)
 
     @property
     def platform_message(self) -> str:
@@ -469,7 +493,18 @@ def _strip_internal_error_id(text: str) -> str:
 # verbatim publishes internal implementation naming to anyone who can call this
 # server. Requires at least two lowercase package segments before a CamelCase
 # tail so ordinary prose and hostnames are left alone.
-_FQ_CLASS_NAME = re.compile(r"\b(?:[a-z][a-z0-9_]*\.){2,}([A-Z][A-Za-z0-9_$]*)\b")
+_FQ_CLASS_NAME_PATTERN = r"\b(?:[a-z][a-z0-9_]*\.){2,}(?P<simple_name>[A-Z][A-Za-z0-9_$]*)\b"
+
+# BACK-7507: a refusal can quote the caller's email address for them to send back
+# verbatim (PERSON_NOT_RECORDED), and `jane.doe.Smith@acme.com` has a class name's
+# shape up to the @. An address is matched first and kept whole; a Java object's
+# `pkg.Type@1a2b3c` identity has no dotted domain, so it is still shortened.
+# Every character RFC 5322 allows in an unquoted local part, so no valid address is cut.
+_EMAIL_LOCAL_PART_CHARACTER = r"[\w.!#$%&'*+/=?^`{|}~\-]"
+_EMAIL_ADDRESS_PATTERN = (
+    rf"(?<!{_EMAIL_LOCAL_PART_CHARACTER}){_EMAIL_LOCAL_PART_CHARACTER}+@[\w\-]+(?:\.[\w\-]+)+"
+)
+_EMAIL_ADDRESS_OR_FQ_CLASS_NAME = re.compile(rf"(?P<address>{_EMAIL_ADDRESS_PATTERN})|{_FQ_CLASS_NAME_PATTERN}")
 
 # BACK-2941: the shape Spring uses when a request parameter cannot be bound.
 _TYPE_CONVERSION_FAILURE = re.compile(
@@ -484,9 +519,11 @@ def _strip_internal_class_names(text: str) -> str:
 
     `io.hypercurrent.profitstream.model.entity.ExecutionStatus` becomes
     `ExecutionStatus`, which still tells the caller which field was rejected
-    without publishing the backend's package layout.
+    without publishing the backend's package layout. An email address is left whole.
     """
-    return _FQ_CLASS_NAME.sub(r"\1", text)
+    return _EMAIL_ADDRESS_OR_FQ_CLASS_NAME.sub(
+        lambda match: match["address"] or match["simple_name"], text
+    )
 
 
 _LOGGED_RESPONSE_TEXT_LIMIT = 1000
@@ -1580,7 +1617,7 @@ class ReveniumClient:
                         )
 
                     # Enhanced error handling for specific error types
-                    if "invalid json format" in error_text.lower() or "json" in error_text.lower():
+                    if "json" in error_text.lower() and not _lists_coded_errors(error_data):
                         # Provide more helpful error message for JSON format issues
                         enhanced_message = (
                             f"API Request Failed - Request Data Refused\n\n"
@@ -2531,7 +2568,10 @@ class ReveniumClient:
         ))
 
     async def get_enforcement_rules(
-        self, rule_id: Optional[str] = None, include_advisory: bool = False
+        self,
+        rule_id: Optional[str] = None,
+        include_advisory: bool = False,
+        include_notify_only: bool = False,
     ) -> Dict[str, Any]:
         """Get the compiled enforcement rules for the current team.
 
@@ -2550,6 +2590,11 @@ class ReveniumClient:
                 ``source`` is ANOMALY. Such a row never blocks. The server
                 ignores the flag whenever ``ruleId`` is sent, so the two are
                 refused together rather than answered with no advisory rows.
+            include_notify_only: Send ``include=notify-only`` so the answer
+                also carries the budgets that only notify (``notifyOnly``
+                true), which a request without it never sees. Honoured beside
+                ``ruleId``. With ``include_advisory`` both names go in one
+                comma-separated ``include`` value.
 
         Returns:
             Compiled enforcement rules, e.g. {"rules": [...], "compiledAt": ...}
@@ -2561,8 +2606,16 @@ class ReveniumClient:
         params: Dict[str, Any] = {}
         if rule_id is not None:
             params["ruleId"] = rule_id
-        if include_advisory:
-            params["include"] = ENFORCEMENT_RULES_ADVISORY_INCLUDE
+        included = [
+            name
+            for name, wanted in (
+                (ENFORCEMENT_RULES_ADVISORY_INCLUDE, include_advisory),
+                (ENFORCEMENT_RULES_NOTIFY_ONLY_INCLUDE, include_notify_only),
+            )
+            if wanted
+        ]
+        if included:
+            params["include"] = ",".join(included)
         return cast(Dict[str, Any], await self.get(
             f"/profitstream/v2/api/ai/enforcement-rules/{self._quote_path_segment(self.team_id)}", params=params
         ))
@@ -2876,6 +2929,7 @@ class ReveniumClient:
         end_date: str,
         department_id: Optional[int] = None,
         include_descendants: Optional[bool] = None,
+        include_attribution_coverage: bool = False,
     ) -> Dict[str, Any]:
         """Get the PR-health report for the team the session resolved.
 
@@ -2900,12 +2954,15 @@ class ReveniumClient:
             end_date: End of the closed/merged window, inclusive (ISO ``yyyy-MM-dd``)
             department_id: Department to narrow every figure to (omit for the whole organization)
             include_descendants: Also cover the department's descendants; needs department_id
+            include_attribution_coverage: Ask for the attributionCoverage block, which the
+                platform fills only for source github; sent only when true
 
         Returns:
             Flat PR-health report payload
         """
         params = self._vcs_window_params(
             source, start_date, end_date,
+            includeAttributionCoverage=True if include_attribution_coverage else None,
             **self._vcs_department_params(department_id, include_descendants),
         )
         return cast(Dict[str, Any], await self.get(
@@ -4785,7 +4842,9 @@ class ReveniumClient:
             **filters: Optional query params — ``now`` (ISO timestamp anchoring
                 the progress window), ``includeTrend`` (bool) and ``groupLimit``
                 (1 to 100: for a per-group budget, only its highest groups,
-                highest first; ``groupCount`` still counts every group)
+                highest first; ``groupCount`` still counts every group) and
+                ``periodTotals`` (bool: page 0 also carries totals per budget
+                period over every budget the request can read)
 
         Returns:
             Paginated HAL response of budget-progress entries
@@ -5252,14 +5311,25 @@ class ReveniumClient:
         """
         params = self._add_team_id_to_params({})
         return cast(Dict[str, Any], await self.get(f"/profitstream/v2/api/jobs/{self._quote_path_segment(job_id)}", params=params))
-    async def get_job_transactions(self, job_id: str) -> Dict[str, Any]:
-        """Get every transaction of a job, ordered by time.
+    async def get_job_transactions(
+        self, job_id: str, cursor: Optional[str] = None, size: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """Get one page of a job's transactions, ordered by time.
+
+        Args:
+            job_id: The job identifier
+            cursor: The opaque cursor a previous page returned; omitted for the first page
+            size: Rows per page; omitted, the platform sends its own default
 
         Returns:
-            The platform body ``{"transactions": [...], "totalCount": N}``; the
-            operation takes no paging parameters.
+            The platform body ``{"transactions": [...], "hasMore": bool,
+            "cursor": str | None}``. The job's total is ``transactionCount`` on
+            ``get_job_roi``.
         """
-        params = self._add_team_id_to_params({})
+        paging: Dict[str, Any] = {
+            name: value for name, value in (("cursor", cursor), ("size", size)) if value is not None
+        }
+        params = self._add_team_id_to_params(paging)
         return cast(Dict[str, Any], await self.get(f"/profitstream/v2/api/jobs/{self._quote_path_segment(job_id)}/transactions", params=params))
     async def get_job_roi(self, job_id: str) -> Dict[str, Any]:
         """Get ROI metrics for a specific job.
@@ -5603,6 +5673,35 @@ class ReveniumClient:
                 params=params,
                 use_retry=False,
             ),
+        )
+
+    async def get_job_outcome_metrics(
+        self, job_id: str, page: Optional[int] = None, size: Optional[int] = None
+    ) -> Any:
+        """Read one page of the outcome metric values recorded on a job.
+
+        Paged by page number and size, not by cursor as ``get_job_transactions``
+        is; each is sent only when given, so the platform's own defaults apply
+        otherwise. The body is returned uncoerced so the caller can tell an
+        empty page from a body of another shape.
+
+        Args:
+            job_id: The agentic job identifier
+            page: Zero-based page number
+            size: Values per page
+
+        Returns:
+            The decoded JobOutcomeMetricPagedModel: values under
+            ``_embedded.jobOutcomeMetricResourceList`` and ``page`` metadata. A
+            job with no values answers a page with no ``_embedded`` member.
+        """
+        paging: Dict[str, Any] = {
+            name: value for name, value in (("page", page), ("size", size)) if value is not None
+        }
+        params = self._add_team_id_to_params(paging)
+        return await self.get(
+            f"/profitstream/v2/api/jobs/{self._quote_path_segment(job_id)}/outcome/metrics",
+            params=params,
         )
 
     async def get_session_attributions(self, session_id: str) -> Dict[str, Any]:
@@ -6217,7 +6316,6 @@ class ReveniumClient:
         filter_environment: str = "",
         filter_department_id: str = "",
         filter_include_descendants: bool = True,
-        filter_include_coding_assistants: bool = True,
         exclude_investigator_ids: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """POST /insights/runs — trigger an analysis run (returns 202 + runId).
@@ -6232,12 +6330,14 @@ class ReveniumClient:
             filter_include_descendants: include the department's sub-departments. Always
                 sent, defaulting to the backend's own default of True — sending
                 False would narrow the run to the department's own rows.
-            filter_include_coding_assistants: the one coding-assistant switch the
-                platform honours. Its cost-detector sibling,
-                ``filterIncludeCodingAssistantsForCostDetectors``, is never sent:
-                the platform accepts and ignores it, and the cost checks follow
-                the team's coding-assistant pricing policy instead.
             exclude_investigator_ids: skip specific detectors; None = run all.
+
+        The body declares two coding-assistant switches,
+        ``filterIncludeCodingAssistants`` and
+        ``filterIncludeCodingAssistantsForCostDetectors``, and neither is sent:
+        the platform describes both as "Accepted for compatibility and
+        ignored". From release 2.30.0 Insights leaves coding-assistant spend
+        out, except assistant calls billed per call through a cloud provider.
 
         Returns:
             {"runId": str, "findingsCount": int, "recommendationsCount": int,
@@ -6261,7 +6361,6 @@ class ReveniumClient:
             "filterEnvironment": filter_environment,
             "filterDepartmentId": filter_department_id,
             "filterIncludeDescendants": filter_include_descendants,
-            "filterIncludeCodingAssistants": filter_include_coding_assistants,
         }
         if exclude_investigator_ids is not None:
             body["excludeInvestigatorIds"] = exclude_investigator_ids

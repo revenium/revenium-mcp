@@ -606,7 +606,7 @@ class TestArgumentsTheHelpNamesAreAccepted:
         create_user = AsyncMock(return_value={"id": "u_1"})
         with patch.object(
             CustomerManagement, "get_client", AsyncMock(return_value=AsyncMock())
-        ), patch.object(UserManager, "create_user", create_user):
+        ), patch.object(UserManager, "send_checked_create", create_user):
             await CustomerManagement().handle_action(
                 "create", dict(self._BOTH_DATA_ARGUMENTS)
             )

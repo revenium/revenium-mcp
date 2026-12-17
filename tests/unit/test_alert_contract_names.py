@@ -16,12 +16,11 @@ from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManag
 from src.revenium_mcp_server.validators import InputValidator
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform
 from tests.unit._helpers_registered_closures import call_through_the_boundary
+from tests.unit._server_skills import skill_call
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SNAPSHOT = REPO_ROOT / "specs" / "openapi" / "hypercurrent.json"
 OWNER = "owner@example.com"
-PER_TRANSACTION_COMMAND = REPO_ROOT / ".claude" / "commands" / "rm-alert-per-transaction.md"
-FENCED_JSON = re.compile(r"```json\n(.*?)\n```", re.DOTALL)
 
 METRICS_KNOWN_BEFORE_THE_FIX = [
     "total_cost",
@@ -216,6 +215,23 @@ class TestTheCreateActionSendsOnlyContractNames:
         assert body["metricType"] == "COST_PER_TRANSACTION"
         assert body["periodDuration"] == "FIFTEEN_MINUTES"
 
+    @pytest.mark.parametrize(
+        "text, metric",
+        [
+            ("monthly tool calls budget of 1000", "TOOL_CALL_COUNT"),
+            ("monthly tool cost budget of $50", "TOOL_COST"),
+            ("monthly cost budget of $50", "TOTAL_COST"),
+        ],
+    )
+    async def test_a_plain_text_budget_without_a_comparison_word_keeps_its_metric(
+        self, tools, platform, owner_email, text, metric
+    ):
+        await tools.handle_action("create_from_text", {"text": text})
+
+        body = platform.created_bodies[-1]
+        assert body["metricType"] == metric
+        assert body["alertType"] == "CUMULATIVE_USAGE"
+
     async def test_plain_text_tokens_per_minute_is_sent_as_tokens_per_minute(
         self, tools, platform, owner_email
     ):
@@ -348,27 +364,44 @@ async def test_the_help_text_states_the_fifteen_minute_default(tools):
     assert "every 5 minutes" not in source
 
 
-@pytest.mark.asyncio
-async def test_the_per_transaction_command_creates_a_cost_per_transaction_alert_that_notifies_someone(
-    tools, platform, owner_email
-):
-    blocks = FENCED_JSON.findall(PER_TRANSACTION_COMMAND.read_text())
-    assert len(blocks) == 1, "the command must give its arguments as one json block"
-    command_arguments = json.loads(blocks[0])
+async def _create_as_the_skill_says(tools, action: str) -> str:
+    """Send the set-spend-alert call for ``action``, with an amount of 5, through the tool."""
+    arguments = skill_call("set-spend-alert", action, amount=5).arguments
 
     is_error, text, captured = await call_through_the_boundary(
-        "_register_manage_alerts", "manage_alerts", command_arguments
+        "_register_manage_alerts", "manage_alerts", arguments
     )
     assert not is_error, text
-    result = await tools.handle_action(command_arguments["action"], captured)
+    result = await tools.handle_action(arguments["action"], captured)
+    return result[0].text
 
-    assert "Created" in result[0].text
+
+@pytest.mark.asyncio
+async def test_the_set_spend_alert_skill_creates_a_cost_per_transaction_alert_that_notifies_someone(
+    tools, platform, owner_email
+):
+    assert "Created" in await _create_as_the_skill_says(tools, "create_threshold_alert")
+
     body = platform.created_bodies[-1]
     assert body["alertType"] == "THRESHOLD"
     assert body["metricType"] == "COST_PER_TRANSACTION"
     assert body["operatorType"] == "GREATER_THAN"
     assert body["threshold"] == 5.0
     assert body["periodDuration"] == "FIFTEEN_MINUTES"
+    assert body["notificationAddresses"] == [owner_email]
+
+
+@pytest.mark.asyncio
+async def test_the_set_spend_alert_skill_creates_a_daily_budget_that_notifies_someone(
+    tools, platform, owner_email
+):
+    assert "Created" in await _create_as_the_skill_says(tools, "create_cumulative_usage_alert")
+
+    body = platform.created_bodies[-1]
+    assert body["alertType"] == "CUMULATIVE_USAGE"
+    assert body["metricType"] == "TOTAL_COST"
+    assert body["threshold"] == 5.0
+    assert body["periodDuration"] == "DAILY"
     assert body["notificationAddresses"] == [owner_email]
 
 

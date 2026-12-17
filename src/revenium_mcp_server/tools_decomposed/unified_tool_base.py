@@ -495,7 +495,7 @@ class ToolBase(ABC, MetadataProvider):
         # Build fresh metadata
         metadata = ToolMetadata(
             name=self.tool_name,
-            description=self.tool_description,
+            description=self._published_tool_description(),
             version=self.tool_version,
             tool_type=self.tool_type,
             capabilities=await self._get_tool_capabilities(),
@@ -662,9 +662,13 @@ class ToolBase(ABC, MetadataProvider):
         """Get usage patterns. Override in subclasses."""
         return []
 
+    def _published_tool_description(self) -> str:
+        """The description introspection publishes; override where it depends on the server."""
+        return self.tool_description
+
     async def _get_agent_summary(self) -> str:
         """Get agent summary. Override in subclasses."""
-        return f"Tool: {self.public_tool_name} - {self.tool_description}"
+        return f"Tool: {self.public_tool_name} - {self._published_tool_description()}"
 
     async def _get_quick_start_guide(self) -> List[str]:
         """Get quick start guide. Override in subclasses."""

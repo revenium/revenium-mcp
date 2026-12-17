@@ -740,6 +740,33 @@ class TestGetVcsPrHealth:
             "teamId": "test_team_id_456",
         }
 
+    @pytest.mark.asyncio
+    async def test_asks_for_attribution_coverage_only_when_told_to(self, mock_env_vars):
+        """BACK-7514: includeAttributionCoverage is opt-in; false or omitted sends nothing."""
+        client = ReveniumClient()
+
+        with patch.object(client, "get", new_callable=AsyncMock, return_value={}) as mock_get:
+            await client.get_vcs_pr_health(
+                "github", "2026-01-01", "2026-01-31", include_attribution_coverage=True
+            )
+            asked = mock_get.call_args[1]["params"]
+            await client.get_vcs_pr_health(
+                "github", "2026-01-01", "2026-01-31", include_attribution_coverage=False
+            )
+            declined = mock_get.call_args[1]["params"]
+            await client.get_vcs_pr_health("github", "2026-01-01", "2026-01-31")
+            omitted = mock_get.call_args[1]["params"]
+
+        window = {
+            "source": "github",
+            "startDate": "2026-01-01",
+            "endDate": "2026-01-31",
+            "teamId": "test_team_id_456",
+        }
+        assert asked == {**window, "includeAttributionCoverage": True}
+        assert declined == window
+        assert omitted == window
+
 
 class TestVcsPrHealthScopedSubReads:
     """BACK-3387: the drill-downs forward the department scope and assistedOnly; the team is the resolved one."""

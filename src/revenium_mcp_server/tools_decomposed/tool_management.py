@@ -33,6 +33,7 @@ from loguru import logger
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
 from ..analytics_parameters import TimePeriod
+from ..auth import auth_mode
 from ..analytics_window import CALENDAR_RANGE_MAX_DAYS, CalendarRangeError, capped_utc_instant_bounds
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.tool_surface import public_tool_for
@@ -46,6 +47,12 @@ from ..common.error_handling import (
 from ..common.formatting import format_page_count_heading
 from ..common.sample_coverage import platform_total
 from ..common.tool_surface import tool_call
+from ..common.usage_submission import (
+    TOOL_EVENTS_UNAVAILABLE_NOTE,
+    refuse_metering_write_without_metering_key,
+    submission_text,
+    without_refused_metering_writes,
+)
 from ..common.validation import apply_filter_allowlist, validate_pagination_params
 from ..introspection.metadata import (
     ToolCapability,
@@ -1183,6 +1190,78 @@ class ToolManager:
         return errors
 
 
+def _offered_examples(tool_name: str, examples: Dict[str, Any]) -> Dict[str, Any]:
+    return {action: examples[action] for action in without_refused_metering_writes(tool_name, examples)}
+
+
+def _event_metering_capability() -> ToolCapability:
+    return ToolCapability(
+        name="Event Metering",
+        description=(
+            "Record tool usage events through the metering ingest path so they become "
+            "billable and analyzable. Recording only — reading the resulting log is the "
+            "Tool Usage Events capability."
+        ),
+        parameters={
+            "meter_event": {
+                "event_data": (
+                    "dict (toolId, durationMs, success, timestamp optional; "
+                    "agenticJobId optional — links the cost to an agentic job)"
+                )
+            },
+            "record_event": {
+                "tool_id": "str (registry id from create or list, or the tool's toolId)",
+                "event_data": (
+                    "dict (durationMs, success, timestamp optional; toolId is taken "
+                    "from tool_id; agenticJobId optional — links the cost to an "
+                    "agentic job)"
+                ),
+            },
+        },
+        examples=[
+            "meter_event(event_data={'toolId': 'tool_123', 'durationMs': 1500, 'success': True})",
+            "meter_event(event_data={'toolId': 'tool_123', 'durationMs': 1500, 'success': True, "
+            "'agenticJobId': 'job-abc-123'})",
+            "record_event(tool_id='X5oon5', event_data={'durationMs': 150, 'success': True})",
+            "record_event(tool_id='X5oon5', event_data={'durationMs': 150, 'agenticJobId': 'job-abc-123'})",
+        ],
+        limitations=[
+            "Events are append-only and cannot be modified after creation",
+            "Timestamp defaults to server time if not provided",
+            "Subscriber-credential attribution is not supported on meter_event — use "
+            "manage_metering (e.g. submit_ai_transaction) when attribution to a specific "
+            "subscriber credential is required",
+            # Payoff caveat, stated so an agent does not promise a report that
+            # does not exist yet: ingest carries the field onto the tool-event
+            # record, but the ROI rollup of tool cost into jobs is still open
+            # backend work (BACK-780, BACK-803, BACK-2552).
+            "agenticJobId is optional and links a tool event to the agentic job that "
+            "incurred it; omit it and the cost cannot be attributed to any job. The "
+            "value is carried through ingest today, but the rollup of tool cost into "
+            "job ROI and conversion-funnel reporting is still pending backend work — "
+            "sending it is necessary but not yet sufficient for those reports",
+            "agenticJobId is not validated client-side: a value the server rejects "
+            "(leading non-alphanumeric character, or the reserved words types / "
+            "conversion-funnel) comes back as an HTTP 400",
+        ],
+    )
+
+
+_KEY_ACTIONS_BEFORE_EVENTS = "list, get, get_by_tool_id, create, create_simple, update, replace, delete, search, "
+_KEY_ACTIONS_AFTER_EVENTS = (
+    "get_cost_breakdown, get_cost_aggregated, get_top_tools, get_success_rate, get_latency, "
+    "get_cost_by_agent, get_agent_breakdown, get_cost_by_provider, get_cost_by_provider_aggregated, "
+    "get_filter_options, get_pricing_help. "
+)
+_TOOL_DESCRIPTION_WITHOUT_TOOL_EVENTS = (
+    "Tool Registry management for Revenium platform. "
+    f"Key actions: {_KEY_ACTIONS_BEFORE_EVENTS}list_events, get_events, {_KEY_ACTIONS_AFTER_EVENTS}"
+    "Usage events are read-only once logged: list_events and get_events read the log, "
+    "and no action edits or removes an entry. "
+    f"{TOOL_EVENTS_UNAVAILABLE_NOTE} Use get_capabilities for full action list."
+)
+
+
 class ToolManagement(ToolBase):
     """Consolidated tool registry management MCP tool.
 
@@ -1198,11 +1277,9 @@ class ToolManagement(ToolBase):
     tool_name = "manage_tools"
     tool_description = (
         "Tool Registry management for Revenium platform. "
-        "Key actions: list, get, get_by_tool_id, create, create_simple, update, replace, delete, search, "
+        f"Key actions: {_KEY_ACTIONS_BEFORE_EVENTS}"
         "meter_event, list_events, record_event, get_events, "
-        "get_cost_breakdown, get_cost_aggregated, get_top_tools, get_success_rate, get_latency, "
-        "get_cost_by_agent, get_agent_breakdown, get_cost_by_provider, get_cost_by_provider_aggregated, "
-        "get_filter_options, get_pricing_help. "
+        f"{_KEY_ACTIONS_AFTER_EVENTS}"
         "Usage events are read-only once logged: list_events and get_events read the log, "
         "meter_event and record_event add to it, and no action edits or removes an entry. "
         "Use get_capabilities for full action list."
@@ -1214,6 +1291,9 @@ class ToolManagement(ToolBase):
     def __init__(self, ucm_helper=None) -> None:
         """Initialize consolidated tool management."""
         super().__init__(ucm_helper)
+
+    def _published_tool_description(self) -> str:
+        return submission_text(self.tool_description, _TOOL_DESCRIPTION_WITHOUT_TOOL_EVENTS)
 
     async def _get_input_schema(self) -> Dict[str, Any]:
         """Return the JSON schema for manage_tools."""
@@ -1311,9 +1391,12 @@ class ToolManagement(ToolBase):
                     "type": "object",
                     "description": (
                         "Event data payload for meter_event and record_event actions. "
-                        "Note: subscriber-credential attribution is not supported on this path — "
-                        "use manage_metering (e.g. submit_ai_transaction) when attribution to a "
-                        "specific subscriber credential is required."
+                        "Note: subscriber-credential attribution is not supported on this path"
+                        + submission_text(
+                            " — use manage_metering (e.g. submit_ai_transaction) when attribution to a "
+                            "specific subscriber credential is required.",
+                            ".",
+                        )
                     ),
                     "properties": {
                         "toolId": {"type": "string", "description": "Tool identifier (required for meter_event; not needed for record_event since tool_id is provided separately)"},
@@ -1466,7 +1549,7 @@ class ToolManagement(ToolBase):
 
     async def _get_supported_actions(self) -> List[str]:
         """Get list of supported actions for this tool."""
-        return [
+        return without_refused_metering_writes(self.tool_name, [
             # CRUD actions
             "list",
             "get",
@@ -1499,9 +1582,10 @@ class ToolManagement(ToolBase):
             "get_capabilities",
             "get_examples",
             "get_tool_metadata",
-        ]
+        ])
 
     async def _get_tool_capabilities(self) -> List[ToolCapability]:
+        event_metering = [_event_metering_capability()] if auth_mode.usage_submission_available() else []
         return [
             ToolCapability(
                 name="Tool CRUD Operations",
@@ -1541,56 +1625,7 @@ class ToolManagement(ToolBase):
                     _DELETE_ANSWERS_NOTE,
                 ],
             ),
-            ToolCapability(
-                name="Event Metering",
-                description=(
-                    "Record tool usage events through the metering ingest path so they become "
-                    "billable and analyzable. Recording only — reading the resulting log is the "
-                    "Tool Usage Events capability."
-                ),
-                parameters={
-                    "meter_event": {
-                        "event_data": (
-                            "dict (toolId, durationMs, success, timestamp optional; "
-                            "agenticJobId optional — links the cost to an agentic job)"
-                        )
-                    },
-                    "record_event": {
-                        "tool_id": "str (registry id from create or list, or the tool's toolId)",
-                        "event_data": (
-                            "dict (durationMs, success, timestamp optional; toolId is taken "
-                            "from tool_id; agenticJobId optional — links the cost to an "
-                            "agentic job)"
-                        ),
-                    },
-                },
-                examples=[
-                    "meter_event(event_data={'toolId': 'tool_123', 'durationMs': 1500, 'success': True})",
-                    "meter_event(event_data={'toolId': 'tool_123', 'durationMs': 1500, 'success': True, "
-                    "'agenticJobId': 'job-abc-123'})",
-                    "record_event(tool_id='X5oon5', event_data={'durationMs': 150, 'success': True})",
-                    "record_event(tool_id='X5oon5', event_data={'durationMs': 150, 'agenticJobId': 'job-abc-123'})",
-                ],
-                limitations=[
-                    "Events are append-only and cannot be modified after creation",
-                    "Timestamp defaults to server time if not provided",
-                    "Subscriber-credential attribution is not supported on meter_event — "
-                    "use manage_metering (e.g. submit_ai_transaction) when attribution to a "
-                    "specific subscriber credential is required",
-                    # Payoff caveat, stated so an agent does not promise a report that
-                    # does not exist yet: ingest carries the field onto the tool-event
-                    # record, but the ROI rollup of tool cost into jobs is still open
-                    # backend work (BACK-780, BACK-803, BACK-2552).
-                    "agenticJobId is optional and links a tool event to the agentic job that "
-                    "incurred it; omit it and the cost cannot be attributed to any job. The "
-                    "value is carried through ingest today, but the rollup of tool cost into "
-                    "job ROI and conversion-funnel reporting is still pending backend work — "
-                    "sending it is necessary but not yet sufficient for those reports",
-                    "agenticJobId is not validated client-side: a value the server rejects "
-                    "(leading non-alphanumeric character, or the reserved words types / "
-                    "conversion-funnel) comes back as an HTTP 400",
-                ],
-            ),
+            *event_metering,
             ToolCapability(
                 name="Tool Usage Events",
                 description=(
@@ -1623,8 +1658,11 @@ class ToolManagement(ToolBase):
                 limitations=[
                     "Read-only by design — creating, updating or deleting a logged usage event is "
                     "deliberately not exposed, so an agent cannot rewrite billing history. "
-                    "Recording new usage goes through the metering ingest actions instead "
-                    "(meter_event, record_event).",
+                    + submission_text(
+                        "Recording new usage goes through the metering ingest actions instead "
+                        "(meter_event, record_event).",
+                        TOOL_EVENTS_UNAVAILABLE_NOTE,
+                    ),
                     "There is no read of a single usage event by its own event ID: the upstream "
                     "log offers the list read only. Narrow with list_events(filters={...}) or "
                     "scope to one tool with get_events(tool_id='...').",
@@ -1702,7 +1740,10 @@ class ToolManagement(ToolBase):
             "Use get_capabilities() to discover all actions and their parameters",
             "List existing tools with list(page=0, size=20)",
             "Create a tool quickly with create_simple(tool_name='...', pricing_model='per_request', per_unit_price=0.01)",
-            "Record usage with meter_event(event_data={'toolId': '...', 'durationMs': 500, 'success': True})",
+            submission_text(
+                "Record usage with meter_event(event_data={'toolId': '...', 'durationMs': 500, 'success': True})",
+                TOOL_EVENTS_UNAVAILABLE_NOTE,
+            ),
             "Analyze costs with get_cost_breakdown(tool_id='...') and get_top_tools()",
             "Use get_pricing_help() for guidance on pricing model configuration",
         ]
@@ -1712,17 +1753,27 @@ class ToolManagement(ToolBase):
             f"{public_tool_for(self.tool_name, 'list')} and {public_tool_for(self.tool_name, 'create')} "
             "register, configure and monitor tools in the Revenium platform: the first reads the "
             "registry, its analytics (cost, latency, success rate) and pricing model discovery; the "
-            "second creates, updates and deletes entries (deletion is permanent) and meters events "
-            "for billing. Analytics are only available once events have been metered. "
-            "Start with get_capabilities or list to explore the registry, use create_simple for quick "
-            "onboarding, and meter_event to record usage for monetization."
+            + submission_text(
+                "second creates, updates and deletes entries (deletion is permanent) and meters events "
+                "for billing. Analytics are only available once events have been metered. "
+                "Start with get_capabilities or list to explore the registry, use create_simple for quick "
+                "onboarding, and meter_event to record usage for monetization.",
+                "second creates, updates and deletes entries (deletion is permanent). Analytics are "
+                "only available once events have been metered. Start with get_capabilities or list "
+                "to explore the registry and use create_simple for quick onboarding. "
+                f"{TOOL_EVENTS_UNAVAILABLE_NOTE}",
+            )
         )
 
     async def _get_common_use_cases(self) -> List[str]:
         return [
             "Register a new API or MCP tool with pricing configuration",
             "Search and browse the tool registry",
-            "Record tool invocation events for usage-based billing",
+            *(
+                ["Record tool invocation events for usage-based billing"]
+                if auth_mode.usage_submission_available()
+                else []
+            ),
             "Analyze cost breakdown and top tools by spend",
             "Monitor tool reliability via success rate and latency analytics",
         ]
@@ -1738,8 +1789,12 @@ class ToolManagement(ToolBase):
             "Tool cost that does not attribute to an agentic job was metered without "
             "agenticJobId in event_data; pass the same identifier the job reports on its "
             "AI completion events (get_jobs get_job / get_job_roi)",
-            "The usage event log is read-only: list_events / get_events read it, meter_event / "
-            "record_event add to it, and no action edits or removes a logged event",
+            submission_text(
+                "The usage event log is read-only: list_events / get_events read it, meter_event / "
+                "record_event add to it, and no action edits or removes a logged event",
+                "The usage event log is read-only: list_events / get_events read it, and no action "
+                "edits or removes a logged event",
+            ),
             "Ensure tool_data includes 'name' and 'toolType' when using create",
             _PARTIAL_UPDATE_NOTE,
         ]
@@ -1752,6 +1807,7 @@ class ToolManagement(ToolBase):
         ctx: Optional["TenantContext"] = None,
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle tool registry management actions."""
+        refuse_metering_write_without_metering_key(self.tool_name, action)
         try:
             if action == "get_tool_metadata":
                 metadata = await self.get_tool_metadata()
@@ -1761,7 +1817,7 @@ class ToolManagement(ToolBase):
                 capabilities = {
                     "supported_actions": await self._get_supported_actions(),
                     "schema": await self._get_input_schema(),
-                    "examples": {
+                    "examples": _offered_examples(self.tool_name, {
                         "list": {"action": "list", "page": 0, "size": 20},
                         "get": {"action": "get", "tool_id": "X5oon5"},
                         "get_by_tool_id": {"action": "get_by_tool_id", "tool_id": "my-tool-id"},
@@ -1820,7 +1876,7 @@ class ToolManagement(ToolBase):
                         "get_cost_by_provider_aggregated": {"action": "get_cost_by_provider_aggregated"},
                         "get_filter_options": {"action": "get_filter_options"},
                         "get_pricing_help": {"action": "get_pricing_help"},
-                    },
+                    }),
                 }
                 if action == "get_examples":
                     return [

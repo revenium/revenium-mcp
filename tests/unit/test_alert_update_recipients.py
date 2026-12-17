@@ -105,6 +105,69 @@ class TestAnUpdateThatLeavesNoRecipient:
         assert platform.store["a1"]["name"] == "Renamed"
 
 
+NOT_AN_ADDRESS_REFUSAL = "is not an email address; nothing was sent"
+
+
+@pytest.mark.asyncio
+class TestAnUpdateToARecipientThatIsNotAnEmailAddress:
+    """BACK-7685: the update refuses a bad address, and a stored bad address can still be read and fixed."""
+
+    @pytest.mark.parametrize(
+        ("update", "field", "value"),
+        [
+            ({"anomaly_data": {"email": "<email to notify>"}}, "email", "<email to notify>"),
+            ({"email": "<email to notify>"}, "email", "<email to notify>"),
+            (
+                {"anomaly_data": {"notificationAddresses": ["ops@example.com", "not-an-email"]}},
+                "notificationAddresses",
+                "not-an-email",
+            ),
+            ({"notificationAddresses": ["not-an-email"]}, "notificationAddresses", "not-an-email"),
+        ],
+        ids=["nested-email", "flat-email", "nested-list", "flat-list"],
+    )
+    async def test_is_refused_by_name_alike_by_preview_and_update(self, update, field, value):
+        platform = FakeAnomalyPlatform([threshold_alert("a1")])
+        tools = _tools(platform)
+        call = {"anomaly_id": "a1", **update}
+
+        dry = await answer(tools.handle_action("update", {**call, "dry_run": True}))
+        live = await answer(tools.handle_action("update", call))
+
+        assert dry == live
+        assert live[0] is True
+        assert f"{field} '{value}' {NOT_AN_ADDRESS_REFUSAL}" in live[1]
+        assert platform.updated_bodies == []
+        assert platform.store["a1"]["notificationAddresses"] == ["old@example.com"]
+
+    async def test_an_alert_that_already_holds_a_bad_address_is_still_readable(self):
+        platform = FakeAnomalyPlatform([threshold_alert("a1", notificationAddresses=["not-an-email"])])
+
+        failed, text = await answer(_tools(platform).handle_action("get", {"anomaly_id": "a1"}))
+
+        assert failed is False
+        assert "not-an-email" in text
+
+    async def test_an_alert_that_already_holds_a_bad_address_accepts_an_unrelated_change(self):
+        platform = FakeAnomalyPlatform([threshold_alert("a1", notificationAddresses=["not-an-email"])])
+
+        _, live = await _preview_and_update(platform, {"name": "Renamed"})
+
+        assert live[0] is False
+        assert platform.store["a1"]["name"] == "Renamed"
+        assert platform.store["a1"]["notificationAddresses"] == ["not-an-email"]
+
+    async def test_an_alert_that_already_holds_a_bad_address_can_be_given_a_good_one(self):
+        platform = FakeAnomalyPlatform([threshold_alert("a1", notificationAddresses=["not-an-email"])])
+
+        dry, live = await _preview_and_update(platform, {"notificationAddresses": ["ops@example.com"]})
+
+        assert dry[0] is False
+        assert live[0] is False
+        assert platform.updated_bodies[-1][1]["notificationAddresses"] == ["ops@example.com"]
+        assert platform.store["a1"]["notificationAddresses"] == ["ops@example.com"]
+
+
 def _disabled_alert_on_a_missing_slack_channel():
     return SlackCheckingPlatform(
         [threshold_alert("a1", enabled=False, slackConfigurations=[UNKNOWN_SLACK])]

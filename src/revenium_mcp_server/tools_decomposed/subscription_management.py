@@ -577,8 +577,6 @@ _UPDATABLE_FIELDS_HINT = ("name", "expiration", "clientEmailAddress", "productId
 # config sends although the spec omits it.
 _SUBSCRIPTION_WRITE_FIELDS = frozenset(
     {
-        "account",
-        "accountId",
         "additionalInvoiceRecipients",
         "allowImmediateCancellation",
         "charge",

@@ -593,12 +593,6 @@ class TestGenerateEntitySummary:
         assert summary["OpenAI"]["anomalous_time_periods"] == ["Monday"]
         assert summary["OpenAI"]["total_anomalous_cost"] > 0
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# _format_temporal_results
-# ─────────────────────────────────────────────────────────────────────────────
-
-
 class TestFormatTemporalResults:
     """Tests for temporal results formatting."""
 
@@ -662,7 +656,7 @@ class TestFormatTemporalResults:
             [], "SEVEN_DAYS", "normal", ["providers"], [new_entity]
         )
         assert result["new_entities_detected"] == 1
-        assert result["new_entities_total_cost_impact"] == 100.0
+        assert result["new_entities_by_type"]["agent"]["total_cost_impact"] == 100.0
 
     def test_period_conversion_notice_included(self):
         result = self.analyzer._format_temporal_results(
@@ -712,9 +706,10 @@ class TestFormatNewEntityResults:
 
         result = self.analyzer._format_new_entity_results([entity1, entity2])
         assert result["new_entities_detected"] == 2
-        assert result["new_entities_total_cost_impact"] == 150.0
-        assert "agent" in result["new_entities_by_type"]
-        assert "api_key" in result["new_entities_by_type"]
+        by_type = result["new_entities_by_type"]
+        assert by_type["agent"]["total_cost_impact"] == 50.0
+        assert by_type["api_key"]["total_cost_impact"] == 100.0
+        assert "$" not in result["new_entity_summary"]
 
     @staticmethod
     def _entity(name, entity_type, cost, introduction_type):
@@ -735,15 +730,13 @@ class TestFormatNewEntityResults:
         )
 
         summary = result["new_entity_summary"]
-        assert summary.startswith("Detected 1 new and 1 activated cost sources")
-        assert "$1,136.00" in summary
+        assert summary == "Detected 1 new and 1 activated cost sources."
         assert "2 new" not in summary
         assert result["new_entities_detected"] == 2
         assert result["new_entities_new_count"] == 1
         assert result["new_entities_activated_count"] == 1
         agents = result["new_entities_by_type"]["agent"]["summary"]
-        assert agents.startswith("1 new and 1 activated agents")
-        assert "2 new" not in agents
+        assert agents == "1 new and 1 activated agents, $1,136.00 in the recent part"
 
     def test_the_api_key_line_names_api_keys_in_plain_words(self):
         """The per-type line says "API keys", not the raw "api_keys" (BACK-4846)."""
@@ -761,7 +754,7 @@ class TestFormatNewEntityResults:
             [self._entity("daytime-bot", "agent", 10.0, ACTIVATION)]
         )
 
-        assert result["new_entity_summary"].startswith("Detected 1 activated cost source with")
+        assert result["new_entity_summary"] == "Detected 1 activated cost source."
         assert result["new_entities_by_type"]["agent"]["summary"].startswith(
             "1 activated agent,"
         )
@@ -787,16 +780,12 @@ class TestMoneyInAnomalySentences:
 
     def test_a_sub_cent_new_source_keeps_its_fraction_of_a_cent(self):
         result = self.analyzer._format_new_entity_results([self._new_entity(0.004)])
-        assert result["new_entity_summary"] == (
-            "Detected 1 new cost source with $0.004 in the recent part"
-        )
         assert result["new_entities_by_type"]["agent"]["summary"] == (
             "1 new agent, $0.004 in the recent part"
         )
 
     def test_a_whole_dollar_new_source_keeps_two_decimals_and_commas(self):
         result = self.analyzer._format_new_entity_results([self._new_entity(1234.5)])
-        assert "$1,234.50 in the recent part" in result["new_entity_summary"]
         assert "$1,234.50 in the recent part" in result["new_entities_by_type"]["agent"]["summary"]
 
     def test_a_sub_cent_anomaly_keeps_its_fraction_of_a_cent(self):
@@ -1569,6 +1558,77 @@ class TestNewEntityDetectionComparison:
         assert [entity.introduction_period for entity in found] == [
             "the 2 buckets starting 2026-10-09 00:00 UTC to 2026-10-09 12:00 UTC"
         ]
+
+
+@pytest.mark.usefixtures("frozen_now")
+class TestNewSourceAnswerAcrossDimensions:
+    """Dimensions are different cuts of the same calls, so no figure adds money across them (BACK-7686)."""
+
+    @staticmethod
+    async def _answer(dimensions, newbot_cost):
+        from src.revenium_mcp_server.tools_decomposed.business_analytics_management import (
+            BusinessAnalyticsManagement,
+        )
+
+        def buckets(first, late_groups):
+            return _six_hour_buckets_from(
+                first,
+                [{"codexcli": 20.0, **(late_groups if index >= 20 else {})} for index in range(28)],
+            )
+
+        late = {"newbot": newbot_cost} if newbot_cost else {}
+        client = _DetectionReports(
+            window=buckets(_NOW - timedelta(days=7), late),
+            comparison=buckets(_WEEK_BEFORE, {}),
+        )
+        result = await EnhancedSpikeAnalyzer(client).analyze_temporal_anomalies(
+            "SEVEN_DAYS",
+            min_impact_threshold=1000,
+            include_dimensions=dimensions,
+            detect_new_entities=True,
+        )
+        return BusinessAnalyticsManagement(ucm_helper=None)._format_anomaly_results_markdown(
+            result
+        )
+
+    @pytest.mark.asyncio
+    async def test_two_dimensions_over_the_same_calls_are_priced_apart_and_never_summed(
+        self, monkeypatch
+    ):
+        monkeypatch.delenv("REVENIUM_USE_NEW_ANALYTICS_API", raising=False)
+
+        text = await self._answer(["providers", "api_keys"], newbot_cost=15.0)
+
+        assert (
+            "Detected 2 new cost sources. The dimensions below are different cuts of the "
+            "same calls, so their dollar figures overlap and are not added together."
+        ) in text
+        assert "### Provider (1)\n\n1 new provider, $120.00 in the recent part" in text
+        assert "### API key (1)\n\n1 new API key, $120.00 in the recent part" in text
+        assert "$240.00" not in text
+
+    @pytest.mark.asyncio
+    async def test_one_dimension_states_its_count_and_prices_it_under_its_own_heading(
+        self, monkeypatch
+    ):
+        monkeypatch.delenv("REVENIUM_USE_NEW_ANALYTICS_API", raising=False)
+
+        text = await self._answer(["providers"], newbot_cost=15.0)
+
+        assert "\nDetected 1 new cost source.\n" in text
+        assert "not added together" not in text
+        assert "### Provider (1)\n\n1 new provider, $120.00 in the recent part" in text
+
+    @pytest.mark.asyncio
+    async def test_no_new_source_prints_no_headline_and_no_dollar_total(self, monkeypatch):
+        monkeypatch.delenv("REVENIUM_USE_NEW_ANALYTICS_API", raising=False)
+
+        text = await self._answer(["providers", "api_keys"], newbot_cost=None)
+
+        new_sources = text.split("## New Entities Detected", 1)[1]
+        assert "No new provider or API key appeared in the recent part" in new_sources
+        assert "Detected" not in new_sources
+        assert "$" not in new_sources
 
 
 class TestApiKeyRollupAnomalies:

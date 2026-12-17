@@ -21,7 +21,7 @@ from src.revenium_mcp_server.tools_decomposed.tool_management import (
     ToolManager,
     ToolManagement,
 )
-from src.revenium_mcp_server.auth import AuthConfig
+from src.revenium_mcp_server.auth import AuthConfig, auth_mode
 from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
 from mcp.types import TextContent
@@ -1452,6 +1452,197 @@ class TestToolManagementMetadata:
         joined_limitations = " ".join(event_metering.limitations)
         assert "manage_metering" in joined_limitations
         assert "subscriber-credential attribution" in joined_limitations.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("available", "points_at_metering"), [(True, True), (False, False)])
+    async def test_the_pointer_to_usage_submission_follows_whether_this_server_can_submit(
+        self, tool_mgmt, monkeypatch, available, points_at_metering
+    ):
+        """BACK-7244: a server that cannot submit usage does not send callers to manage_metering.
+
+        BACK-7677: such a server does not offer the Event Metering capability at all.
+        """
+        monkeypatch.setattr(auth_mode, "usage_submission_available", lambda: available)
+
+        schema = await tool_mgmt._get_input_schema()
+        event_data_desc = schema["properties"]["event_data"]["description"]
+        capabilities = await tool_mgmt._get_tool_capabilities()
+        event_metering = [c for c in capabilities if c.name == "Event Metering"]
+        texts = [event_data_desc, *(" ".join(c.limitations) for c in event_metering)]
+
+        assert len(event_metering) == (1 if available else 0)
+        for text in texts:
+            assert ("submit_ai_transaction" in text) is points_at_metering
+            assert "subscriber-credential attribution is not supported" in text.lower()
+
+
+TOOL_EVENT_CALLS = [
+    {"action": "record_event", "tool_id": "X5oon5", "event_data": {"durationMs": 150, "success": True}},
+    {"action": "meter_event", "event_data": {"toolId": "tool_123", "durationMs": 150, "success": True}},
+]
+TOOL_EVENTS_REFUSAL = (
+    "Recording tool events is not available here: it needs a Revenium metering API key, and "
+    "this server acts with your Revenium sign-in, which cannot record them. Nothing was sent. "
+    "Send tool events from your application through a Revenium SDK or middleware set up with "
+    "a metering API key, such as meter_tool or report_tool_call in the Python SDK."
+)
+
+
+async def _call_manage_tools_signed_in(monkeypatch, httpserver, arguments):
+    from fastmcp import FastMCP
+
+    from src.revenium_mcp_server.common.tool_surface import domain_for
+    from src.revenium_mcp_server.tool_configuration.config import ToolConfig
+    from src.revenium_mcp_server.tool_configuration.registry import ToolConfigurationRegistry
+    from tests.unit._registered_tool_harness import (
+        CALLER_JWT,
+        CallerContextMiddleware,
+        RegisteredTools,
+        answer_text,
+        caller_context,
+        isolate_server_settings,
+        platform_url,
+    )
+
+    isolate_server_settings(monkeypatch, "clerk")
+    mcp = FastMCP("back-7677")
+    registry = ToolConfigurationRegistry(tool_config=ToolConfig.create_for_testing(profile="business"))
+    await registry._register_domain(mcp, domain_for("manage_tools"))
+    middleware = CallerContextMiddleware()
+    mcp.add_middleware(middleware)
+    result = await RegisteredTools(mcp, middleware).call(
+        "manage_tools",
+        arguments,
+        tenant=caller_context(platform_url(httpserver), clerk_jwt=CALLER_JWT),
+    )
+    return result, answer_text(result)
+
+
+class TestToolEventsWithoutAMeteringKey:
+    """BACK-7677: tool events go to the metering endpoint, which a Revenium sign-in cannot write to."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.parametrize("call", TOOL_EVENT_CALLS, ids=lambda call: call["action"])
+    async def test_a_signed_in_call_is_refused_before_any_request(
+        self, monkeypatch, httpserver, call, dry_run
+    ):
+        # manage_tools declares no dry_run argument; event_data is where one can arrive.
+        arguments = {**call, "event_data": {**call["event_data"], "dry_run": True}} if dry_run else dict(call)
+
+        result, text = await _call_manage_tools_signed_in(monkeypatch, httpserver, arguments)
+
+        assert result.is_error is True
+        assert TOOL_EVENTS_REFUSAL in text, text
+        assert "get_tools(action='list_events') reads the tool events already recorded." in text
+        assert "has no preview" not in text
+        assert httpserver.log == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["record_event", "meter_event"])
+    async def test_the_tool_refuses_without_building_a_client(self, tool_mgmt, monkeypatch, action):
+        monkeypatch.setattr(auth_mode, "usage_submission_available", lambda: False)
+        get_client = AsyncMock()
+        monkeypatch.setattr(tool_mgmt, "get_client", get_client)
+
+        with pytest.raises(ToolError) as refused:
+            await tool_mgmt.handle_action(action, {"tool_id": "X5oon5", "event_data": {}})
+
+        assert refused.value.error_code == ErrorCodes.BUSINESS_RULE_VIOLATION
+        assert refused.value.value == action
+        get_client.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("available", [True, False])
+    async def test_the_actions_are_offered_only_with_a_metering_key(self, tool_mgmt, monkeypatch, available):
+        monkeypatch.setattr(auth_mode, "usage_submission_available", lambda: available)
+
+        actions = await tool_mgmt._get_supported_actions()
+        schema_actions = (await tool_mgmt._get_input_schema())["properties"]["action"]["enum"]
+        capabilities_text = (await tool_mgmt.handle_action("get_capabilities", {}))[0].text
+        offered = json.loads(capabilities_text.split("\n", 1)[1])
+        examples_text = (await tool_mgmt.handle_action("get_examples", {}))[0].text
+        examples = json.loads(examples_text.split("\n", 1)[1])["examples"]
+
+        for listed in (actions, schema_actions, offered["supported_actions"], offered["examples"], examples):
+            assert ("record_event" in listed) is available
+            assert ("meter_event" in listed) is available
+            assert "list_events" in listed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("available", [True, False])
+    async def test_the_metadata_names_the_actions_only_with_a_metering_key(
+        self, tool_mgmt, monkeypatch, available
+    ):
+        monkeypatch.setattr(auth_mode, "usage_submission_available", lambda: available)
+
+        capabilities = await tool_mgmt._get_tool_capabilities()
+        metadata_texts = [
+            tool_mgmt._published_tool_description(),
+            await tool_mgmt._get_agent_summary(),
+            *await tool_mgmt._get_quick_start_guide(),
+            *await tool_mgmt._get_common_use_cases(),
+            *await tool_mgmt._get_troubleshooting_tips(),
+            *(example for capability in capabilities for example in capability.examples),
+            *(limit for capability in capabilities for limit in capability.limitations),
+        ]
+        joined = " ".join(metadata_texts)
+
+        assert ("meter_event" in joined) is available
+        assert ("record_event" in joined) is available
+        assert ("meter_tool or report_tool_call in the Python SDK" in joined) is not available
+
+    @pytest.mark.asyncio
+    async def test_the_metadata_with_a_metering_key_reads_as_before(self, tool_mgmt, monkeypatch):
+        monkeypatch.setattr(auth_mode, "usage_submission_available", lambda: True)
+
+        quick_start = await tool_mgmt._get_quick_start_guide()
+        tips = await tool_mgmt._get_troubleshooting_tips()
+
+        assert tool_mgmt._published_tool_description() == ToolManagement.tool_description
+        assert ToolManagement.tool_description.startswith(
+            "Tool Registry management for Revenium platform. Key actions: list, get, "
+            "get_by_tool_id, create, create_simple, update, replace, delete, search, "
+            "meter_event, list_events, record_event, get_events, get_cost_breakdown, "
+        )
+        assert (
+            "Record usage with meter_event(event_data={'toolId': '...', 'durationMs': 500, 'success': True})"
+            in quick_start
+        )
+        assert (
+            "The usage event log is read-only: list_events / get_events read it, meter_event / "
+            "record_event add to it, and no action edits or removes a logged event"
+        ) in tips
+
+    @pytest.mark.parametrize("available", [True, False])
+    def test_the_published_write_description_follows_the_metering_key(self, monkeypatch, available):
+        from src.revenium_mcp_server.common.tool_surface import ToolSide, domain_for
+
+        monkeypatch.setattr(auth_mode, "usage_submission_available", lambda: available)
+        domain = domain_for("manage_tools")
+
+        published = domain.description_for(ToolSide.WRITE)
+
+        if available:
+            assert published == domain.write_description
+        else:
+            assert published == domain.without_submission_write_description
+            assert "records tool usage events" not in published
+            assert "SDK or middleware" in published
+        assert domain.description_for(ToolSide.READ) == domain.read_description
+
+    @pytest.mark.asyncio
+    async def test_a_dry_run_with_a_metering_key_gets_the_dry_run_refusal_as_before(self, monkeypatch, tmp_path):
+        result, text = await call_domain_tool(
+            monkeypatch,
+            tmp_path,
+            "manage_tools",
+            {**TOOL_EVENT_CALLS[0], "event_data": {"durationMs": 150, "dry_run": True}},
+        )
+
+        assert result.is_error is True
+        assert "dry_run was sent inside event_data, where nothing reads it" in text, text
+        assert "metering API key" not in text
 
 
 # ===========================================================================

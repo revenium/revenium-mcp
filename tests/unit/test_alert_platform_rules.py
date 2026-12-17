@@ -128,6 +128,24 @@ BREACHES: Dict[str, Breach] = {
         {"groupBy": "TOOL"}, "a1", {"groupBy": "TOOL"},
         "TOOL is supported as an alert groupBy only on a TOOL_COST or TOOL_CALL_COUNT alert",
     ),
+    "tool metric alert type": Breach(
+        {"metricType": "TOOL_COST", "alertType": "RELATIVE_CHANGE", "operatorType": "INCREASES_BY"},
+        "r1",
+        {"metricType": "TOOL_COST"},
+        "TOOL_COST supports only THRESHOLD and CUMULATIVE_USAGE alerts",
+    ),
+    "tool metric filter dimension": Breach(
+        {"metricType": "TOOL_COST", "filters": _row(value="gpt-4")},
+        "a1",
+        {"metricType": "TOOL_COST", "filters": _row(value="gpt-4")},
+        "TOOL_COST alerts can filter only by TOOL, AGENT, PRODUCT; got MODEL",
+    ),
+    "tool metric groupBy": Breach(
+        {"metricType": "TOOL_CALL_COUNT", "groupBy": "MODEL"},
+        "a1",
+        {"metricType": "TOOL_CALL_COUNT", "groupBy": "MODEL"},
+        "Alerts on tool usage support grouping only by TOOL, AGENT, PRODUCT; got MODEL",
+    ),
 }
 
 
@@ -209,7 +227,20 @@ PASSES: Dict[str, Pass] = {
         {"metricType": "QUALITY_RATE", "filters": JOB_TYPE_ROW},
     ),
     "TOOL scope needs a tool metric": Pass(
-        {"filters": _row("AGENT", value="bot")}, "a1", {"filters": _row("AGENT", value="bot")}
+        {"metricType": "TOOL_COST", "groupBy": "TOOL"}, "a1", {"metricType": "TOOL_COST", "groupBy": "TOOL"}
+    ),
+    "tool metric alert type": Pass(
+        {"metricType": "TOOL_COST", "alertType": "CUMULATIVE_USAGE"},
+        "a1",
+        {"metricType": "TOOL_COST", "alertType": "CUMULATIVE_USAGE"},
+    ),
+    "tool metric filter dimension": Pass(
+        {"metricType": "TOOL_CALL_COUNT", "filters": _row("AGENT", value="bot")},
+        "a1",
+        {"metricType": "TOOL_CALL_COUNT", "filters": _row("AGENT", value="bot")},
+    ),
+    "tool metric groupBy": Pass(
+        {"metricType": "TOOL_COST", "groupBy": "PRODUCT"}, "a1", {"metricType": "TOOL_COST", "groupBy": "PRODUCT"}
     ),
 }
 
@@ -573,16 +604,23 @@ def _enums(node):
             yield from _enums(value)
 
 
-def test_no_published_metric_list_names_a_per_second_metric():
-    """BACK-4802: the platform has no per-second metric, so no published list offers one."""
+def test_no_published_metric_list_names_a_per_second_metric_the_platform_lacks():
+    """BACK-4802: no published list offers a per-second metric the platform does not have.
+
+    COST_PER_SECOND is one the platform has, so a list may offer it.
+    """
     from src.revenium_mcp_server.alert_metrics import METRIC_BUCKETS
+    from src.revenium_mcp_server.alerts.update_fidelity import platform_metric_types
     from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 
     bucketed = [metric for metrics in METRIC_BUCKETS.values() for metric in metrics]
     enumerated = [str(value) for value in _enums(JSONSchemaValidator()._build_alerts_schema())]
 
-    assert [name for name in bucketed if "PER_SECOND" in name] == []
-    assert [name for name in enumerated if "PER_SECOND" in name.upper()] == []
+    def lacked(name):
+        return "PER_SECOND" in name.upper() and name.upper() not in platform_metric_types()
+
+    assert [name for name in bucketed if lacked(name)] == []
+    assert [name for name in enumerated if lacked(name)] == []
 
 
 def _published_examples():

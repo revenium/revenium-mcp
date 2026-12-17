@@ -24,9 +24,10 @@ MCP_SERVER_VERSION = get_package_version()  # MCP server version - dynamically r
 # Cacheable-list hints (SEP-2549, protocol revision 2026-07-28)
 #
 # These feed FastMCP's `cache_ttl`/`cache_scope` constructor arguments, which emit
-# `ttlMs`/`cacheScope` on every SDK-cacheable list result — `tools/list` above all
-# (this server registers no MCP resources or prompts, so the other cacheable methods
-# carry nothing worth caching).
+# `ttlMs`/`cacheScope` on every SDK-cacheable list result — `tools/list` above all.
+# The only resources are the skill files the server ships (BACK-6592), which are as
+# fixed for the life of a process as the tool surface, so the same hint fits them;
+# the server registers no prompts.
 #
 # Why 15 minutes, and why "public": the tool surface is frozen for the lifetime of a
 # server process. `register_tools_conditionally` runs once during startup off the
