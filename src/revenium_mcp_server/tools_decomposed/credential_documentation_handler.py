@@ -7,6 +7,10 @@ and natural language processing for credential operations.
 from typing import Any, Dict
 
 from ..common.called_tool import presented_name
+from ..common.credential_external_fields import (
+    EXTERNAL_FIELDS_ON_UPDATE,
+    masked_value_validation_notes,
+)
 from ..common.error_handling import create_structured_missing_parameter_error
 from ..common.tool_surface import tool_call
 from ..nlp.credential_nlp_processor import CredentialNLPProcessor
@@ -61,7 +65,8 @@ class CredentialDocumentationHandler:
         result_text += "### **Update**\n"
         result_text += "- Update existing credential properties\n"
         result_text += "- Supports partial updates\n"
-        result_text += "- All fields except system fields are updatable\n\n"
+        result_text += "- All fields except system fields are updatable\n"
+        result_text += f"- {EXTERNAL_FIELDS_ON_UPDATE}\n\n"
 
         result_text += "### **Delete**\n"
         result_text += "- Delete credential permanently\n"
@@ -76,7 +81,9 @@ class CredentialDocumentationHandler:
         result_text += ("- `organizationId` - ID of the organization "
                         "(use resolve_organization_name_to_id if needed)\n")
         result_text += "- `externalId` - External credential identifier\n"
-        result_text += "- `externalSecret` - Secret/password for the credential\n\n"
+        result_text += "- `externalSecret` - Secret/password for the credential\n"
+        result_text += ("- Send the real values: a value that looks like the masked form "
+                        "answers show is refused\n\n")
 
         result_text += "### **Optional Fields**\n"
         result_text += "- `name` - Internal name (typically same as label)\n"
@@ -191,9 +198,10 @@ class CredentialDocumentationHandler:
 
         result_text += "### **Update Credential**\n"
         result_text += "```bash\n"
-        result_text += "update(credential_id='jM7Xg7j', credential_data={'label': 'Updated API Key', 'externalSecret': '***NEW_SECRET***'})\n"
+        result_text += "update(credential_id='jM7Xg7j', credential_data={'label': 'Updated API Key', 'externalSecret': 'new-secret-0042'})\n"
         result_text += "```\n"
-        result_text += "Supports partial updates of any field\n\n"
+        result_text += "Supports partial updates of any field\n"
+        result_text += f"{EXTERNAL_FIELDS_ON_UPDATE}\n\n"
 
         result_text += "### **Delete Credential**\n"
         result_text += "```bash\n"
@@ -365,6 +373,15 @@ class CredentialDocumentationHandler:
             validation_results["warnings"].append(
                 "External secret should be at least 8 characters long for security"
             )
+
+        masked_notes = masked_value_validation_notes(
+            credential_data, for_update=operation_type == "update"
+        )
+        if operation_type == "update":
+            validation_results["warnings"].extend(masked_notes)
+        elif masked_notes:
+            validation_results["errors"].extend(masked_notes)
+            validation_results["valid"] = False
 
         return validation_results
 

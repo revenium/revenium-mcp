@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import time
 from unittest.mock import AsyncMock, patch
 
@@ -16,14 +18,21 @@ from fastmcp.server.auth.oauth_proxy.models import (
 from fastmcp.server.auth.auth import AccessToken
 from fastmcp.server.auth.oidc_proxy import OIDCConfiguration
 from key_value.aio.stores.memory import MemoryStore
-from mcp.server.auth.handlers.revoke import RevocationRequest
+from mcp.server.auth.handlers.revoke import RevocationHandler
+from mcp.server.auth.middleware.client_auth import (
+    AuthenticationError,
+    ClientAuthenticator,
+)
 from mcp.shared.auth import OAuthClientInformationFull
 from pydantic import AnyUrl
 from starlette.applications import Starlette
+from starlette.requests import Request
 from starlette.routing import Route
 
 from src.revenium_mcp_server.auth.oidc_logging import AuthLoggingOIDCProxy
 from src.revenium_mcp_server.auth.public_client_revocation import (
+    PublicClientRevocationHandler,
+    PublicClientRevocationRequest,
     with_public_client_revocation,
 )
 
@@ -31,6 +40,7 @@ ISSUER = "https://clerk.example.invalid"
 SERVER = "https://mcp.example.invalid"
 PUBLIC_CLIENT = "claude-public-client"
 OTHER_CLIENT = "another-public-client"
+BASIC_CLIENT = "client-that-asked-for-basic"
 UPSTREAM_TOKEN_ID = "upstream-token-set-1"
 UPSTREAM_ID_TOKEN = "upstream-id-token"
 
@@ -48,16 +58,60 @@ DISCOVERY = OIDCConfiguration.model_validate(
 )
 
 
-def test_upstream_revocation_request_still_requires_a_client_secret():
-    field = RevocationRequest.model_fields.get("client_secret")
-    assert field is not None, (
-        "mcp dropped RevocationRequest.client_secret; revisit public_client_revocation.py"
+def _authenticator_reads_a_basic_only_client_id() -> bool:
+    """mcp 2.4.0 reads a client id sent only in a Basic header; 2.3.0 wants it in the form."""
+    provider = AsyncMock()
+    provider.get_client.return_value = OAuthClientInformationFull(
+        client_id="probe",
+        redirect_uris=[AnyUrl("https://example.invalid/callback")],
+        token_endpoint_auth_method="none",
     )
-    assert field.is_required(), (
-        "mcp now accepts a revocation without client_secret (python-sdk#3508 landed): "
-        "remove PublicClientRevocationRequest but keep the /revoke route swap, "
-        "which is also what revokes access tokens (AuthLoggingOIDCProxy.revoke_client_token)"
+    basic = b"Basic " + base64.b64encode(b"probe:")
+    request = Request(
+        {"type": "http", "method": "POST", "headers": [(b"authorization", basic)]}
     )
+    try:
+        asyncio.run(ClientAuthenticator(provider).authenticate_request(request))
+    except AuthenticationError:
+        return False
+    return True
+
+
+READS_BASIC_ONLY_CLIENT_ID = _authenticator_reads_a_basic_only_client_id()
+
+
+def test_a_revocation_without_a_client_secret_is_a_valid_request():
+    revocation = PublicClientRevocationRequest.model_validate(
+        {"token": "a-token", "client_id": PUBLIC_CLIENT}
+    )
+
+    assert revocation.client_secret is None
+
+
+async def test_the_authenticated_client_revokes_when_the_form_has_no_client_id():
+    basic_client = OAuthClientInformationFull(
+        client_id="confidential-client",
+        client_secret="confidential-secret",
+        redirect_uris=[AnyUrl("https://example.invalid/callback")],
+        token_endpoint_auth_method="client_secret_basic",
+    )
+    authenticator = AsyncMock()
+    authenticator.authenticate_request.return_value = basic_client
+    revoker = AsyncMock()
+    handler = PublicClientRevocationHandler(revoker, authenticator)
+    app = Starlette(routes=[Route("/revoke", handler.handle, methods=["POST"])])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=SERVER
+    ) as client:
+        response = await client.post(
+            "/revoke",
+            data={"token": "a-token"},
+            auth=("confidential-client", "confidential-secret"),
+        )
+
+    assert response.status_code == 200
+    revoker.revoke_client_token.assert_awaited_once_with(basic_client, "a-token")
 
 
 @pytest.fixture
@@ -90,6 +144,24 @@ async def proxy() -> AuthLoggingOIDCProxy:
 def _client_for(proxy: AuthLoggingOIDCProxy) -> httpx.AsyncClient:
     app = Starlette(routes=proxy.get_routes("/mcp"))
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=SERVER)
+
+
+def _stock_client_for(proxy: AuthLoggingOIDCProxy) -> httpx.AsyncClient:
+    handler = RevocationHandler(proxy, ClientAuthenticator(proxy))
+    app = Starlette(routes=[Route("/revoke", handler.handle, methods=["POST"])])
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=SERVER)
+
+
+async def _register_a_client_asking_for_basic(proxy: AuthLoggingOIDCProxy) -> None:
+    """FastMCP stores it as it stores every DCR client: public, with no secret."""
+    await proxy.register_client(
+        OAuthClientInformationFull(
+            client_id=BASIC_CLIENT,
+            client_secret="secret-the-client-asked-for",
+            redirect_uris=[AnyUrl("https://claude.ai/api/mcp/auth_callback")],
+            token_endpoint_auth_method="client_secret_basic",
+        )
+    )
 
 
 async def _issue_access_token(
@@ -141,6 +213,82 @@ async def test_a_public_client_revokes_its_access_token_with_only_token_and_clie
     assert response.headers["cache-control"] == "no-store"
     assert await proxy._jti_mapping_store.get(key="access-jti-1") is None
     assert await proxy.load_access_token(token) is None
+
+
+@pytest.mark.skipif(
+    not READS_BASIC_ONLY_CLIENT_ID,
+    reason="the installed mcp asks for client_id in the form (below 2.4.0)",
+)
+async def test_a_client_revokes_its_access_token_with_its_id_only_in_a_basic_header(
+    proxy,
+):
+    await _register_a_client_asking_for_basic(proxy)
+    token = await _issue_access_token(proxy, BASIC_CLIENT, "access-jti-basic")
+    assert await proxy.load_access_token(token) is not None
+
+    async with _client_for(proxy) as client:
+        response = await client.post(
+            "/revoke",
+            data={"token": token},
+            auth=(BASIC_CLIENT, "secret-the-client-asked-for"),
+        )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert await proxy.load_access_token(token) is None
+
+
+@pytest.mark.skipif(
+    READS_BASIC_ONLY_CLIENT_ID,
+    reason="the installed mcp reads a Basic-only client id (2.4.0 or later)",
+)
+async def test_a_basic_only_revocation_is_refused_when_mcp_wants_the_id_in_the_form(
+    proxy,
+):
+    await _register_a_client_asking_for_basic(proxy)
+    token = await _issue_access_token(proxy, BASIC_CLIENT, "access-jti-basic")
+
+    async with _client_for(proxy) as client:
+        response = await client.post(
+            "/revoke",
+            data={"token": token},
+            auth=(BASIC_CLIENT, "secret-the-client-asked-for"),
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {
+        "error": "unauthorized_client",
+        "error_description": "Missing client_id",
+    }
+    assert await proxy.load_access_token(token) is not None
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        pytest.param(
+            {"data": {"token": "anything"}, "auth": ("nobody", "any-secret")},
+            id="basic-attempt",
+        ),
+        pytest.param(
+            {"data": {"token": "anything", "client_id": "nobody"}},
+            id="form-only",
+        ),
+    ],
+)
+async def test_a_refused_client_gets_the_stock_handlers_answer_and_challenge(
+    proxy, refused
+):
+    async with _client_for(proxy) as client:
+        response = await client.post("/revoke", **refused)
+    async with _stock_client_for(proxy) as client:
+        stock = await client.post("/revoke", **refused)
+
+    assert response.status_code == stock.status_code == 401
+    assert response.json() == stock.json()
+    assert response.headers.get("www-authenticate") == stock.headers.get(
+        "www-authenticate"
+    )
 
 
 async def test_a_public_client_revokes_its_refresh_token(proxy):

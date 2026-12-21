@@ -11,6 +11,8 @@ verb, so its guard asserts the opposite: the partial body is sent as-is and no
 GET is issued to inflate it into a full PUT-style body.
 """
 
+from typing import Any, Dict
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 
@@ -33,6 +35,7 @@ from src.revenium_mcp_server.tools_decomposed.subscriber_credentials_management 
     SubscriberCredentialsManagement,
 )
 from src.revenium_mcp_server.alerts.anomaly_manager import AnomalyManager
+from tests.unit._helpers_subscription_list import serve_subscription_list
 
 
 def _base_client() -> MagicMock:
@@ -130,9 +133,11 @@ class TestCredentialUpdatePayload:
         )
 
         sent = client.update_credential.call_args[0][1]
-        # Unmentioned writable field survives the full-replacement PUT.
+        # The PUT replaces externalId with what it is sent, so the stored one goes back.
         assert sent["externalId"] == "external-keep"
-        assert sent["externalSecret"] == "secret-keep"
+        # The PUT keeps the stored secret unless it is sent a non-empty one ("externalSecret is
+        # replaced when you send a non-empty value and kept otherwise"), so it is left out (BACK-7728).
+        assert "externalSecret" not in sent
         # Caller change wins (and name mirrors label).
         assert sent["label"] == "New Label"
         assert sent["name"] == "New Label"
@@ -244,15 +249,21 @@ class TestSubscriptionUpdatePayload:
     @pytest.mark.asyncio
     async def test_partial_update_preserves_unmentioned_writable_field(self):
         client = _base_client()
-        client.get_subscription_by_id = AsyncMock(
-            return_value={
-                "id": "subn_1",
-                "name": "Old Name",
-                "description": "keep-description",
-                "created": "2020-01-01",
-            }
-        )
-        client.update_subscription = AsyncMock(return_value={"id": "subn_1"})
+        stored = {
+            "id": "subn_1",
+            "name": "Old Name",
+            "description": "keep-description",
+            "created": "2020-01-01",
+        }
+        client.get_subscription_by_id = AsyncMock(return_value=stored)
+        listed = dict(stored)
+        serve_subscription_list(client, [listed])
+
+        async def _store(subscription_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+            listed["name"] = body["name"]
+            return {"id": "subn_1"}
+
+        client.update_subscription = AsyncMock(side_effect=_store)
         manager = SubscriptionManager(client)
 
         await manager.update_subscription(

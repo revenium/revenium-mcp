@@ -59,8 +59,8 @@ def unapplied_in_read_back(
     """Each expected field a read after the write holds a third value for.
 
     The platform's read lags its writes, so a read still showing a value the
-    field held before (the read before the update, or an earlier write of this
-    process) cannot tell a dropped field from a slow read.
+    field held before (a read taken before the update, or an earlier write of
+    this process) cannot tell a dropped field from a slow read.
     """
     return {
         field: description

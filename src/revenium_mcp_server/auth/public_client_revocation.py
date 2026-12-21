@@ -1,12 +1,17 @@
 """RFC 7009 token revocation that public OAuth clients can use.
 
-The mcp SDK's ``RevocationRequest`` declares ``client_secret`` without a
-default, so ``/revoke`` answers 400 to a public client (Claude registers with
-``token_endpoint_auth_method="none"``) even after ``ClientAuthenticator`` has
-accepted it, and the SDK metadata advertises only secret-based revocation.
-Upstream: modelcontextprotocol/python-sdk#3508 (fix in PR #3512). When the
-installed mcp makes the field optional, ``test_public_client_revocation.py``
-fails on purpose: drop ``PublicClientRevocationRequest`` then.
+``with_public_client_revocation`` swaps the SDK ``/revoke`` route for
+``PublicClientRevocationHandler`` on every mcp version: the handler is what
+revokes proxy access tokens (``AuthLoggingOIDCProxy.revoke_client_token``).
+
+Below mcp 2.4.0 the SDK also refused public clients (Claude registers with
+``token_endpoint_auth_method="none"``): ``RevocationRequest`` declared
+``client_secret`` without a default, so ``/revoke`` answered 400 even after
+``ClientAuthenticator`` accepted the client, and the metadata advertised only
+secret-based revocation (modelcontextprotocol/python-sdk#3508).
+``PublicClientRevocationRequest`` and ``PublicRevocationMetadataApp`` cover
+that gap and change nothing on mcp 2.4.0 or later; delete both once the
+lowest supported mcp is 2.4.0.
 """
 
 from __future__ import annotations
@@ -30,6 +35,17 @@ from starlette.responses import Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+try:
+    from mcp.server.auth._challenge import (  # type: ignore[import-not-found,unused-ignore]
+        basic_challenge_headers,
+    )
+except ImportError:
+    # Below mcp 2.4.0 the stock /revoke answers a failed Basic attempt without a
+    # challenge; the swapped route answers exactly as the installed mcp does.
+    def basic_challenge_headers(request: Request) -> dict[str, str]:
+        return {}
+
+
 PUBLIC_CLIENT_AUTH_METHOD = "none"
 AUTHORIZATION_SERVER_METADATA_PATH = "/.well-known/oauth-authorization-server"
 REVOCATION_AUTH_METHODS_FIELD = "revocation_endpoint_auth_methods_supported"
@@ -37,6 +53,8 @@ NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 
 class PublicClientRevocationRequest(RevocationRequest):
+    """Needed below mcp 2.4.0, whose ``client_secret`` has no default."""
+
     client_secret: str | None = None
 
 
@@ -55,10 +73,16 @@ class PublicClientRevocationHandler:
         try:
             client = await self.client_authenticator.authenticate_request(request)
         except AuthenticationError as exc:
-            return _revocation_error(401, "unauthorized_client", exc.message)
+            return _revocation_error(
+                401,
+                "unauthorized_client",
+                exc.message,
+                headers=basic_challenge_headers(request),
+            )
         try:
+            form = await request.form()
             revocation = PublicClientRevocationRequest.model_validate(
-                dict(await request.form())
+                {**form, "client_id": client.client_id}
             )
         except ValidationError as exc:
             return _revocation_error(
@@ -72,15 +96,17 @@ def _revocation_error(
     status_code: int,
     error: Literal["invalid_request", "unauthorized_client"],
     description: str,
+    headers: dict[str, str] | None = None,
 ) -> Response:
     return PydanticJSONResponse(
         status_code=status_code,
         content=RevocationErrorResponse(error=error, error_description=description),
+        headers=headers,
     )
 
 
 class PublicRevocationMetadataApp:
-    """Adds ``none`` to the revocation auth methods of the wrapped metadata response."""
+    """Adds ``none`` to the revocation auth methods; mcp 2.4.0 and later list it already."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app

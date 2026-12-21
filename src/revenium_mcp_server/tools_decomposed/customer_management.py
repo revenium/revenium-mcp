@@ -14,6 +14,7 @@ from loguru import logger
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
 from ..agent_friendly import UnifiedResponseFormatter
+from ..auth.api_key_validator import key_state_refusal
 from ..client import (
     PrHealthDigestSettingsPayload,
     PrHealthSettingsPayload,
@@ -2466,12 +2467,9 @@ class OrganizationManager(BaseManager):
         """Send an organization create whose data ``checked_customer_create`` returned."""
         organization_data = arguments["organization_data"]
 
-        # Add required API fields from client environment
-        # The organization API requires these specific fields in the request body
-        if "tenantId" not in organization_data:
-            organization_data["tenantId"] = (
-                self.client.auth_config.tenant_id or self.client.auth_config.team_id
-            )
+        organization_data["tenantId"] = owning_account(
+            organization_data, self.client.auth_config, "organizations"
+        )
 
         if organization_data.get("metadata") is None:
             # API requires metadata field, even if empty
@@ -2550,6 +2548,122 @@ class OrganizationManager(BaseManager):
 
         result = await self.client.delete_organization(organization_id)
         return result
+
+
+ACCOUNT_OWNED_CREATES = {"organizations": "organization", "teams": "team"}
+
+
+def owning_account(customer_data: Dict[str, Any], auth_config: Any, resource_type: str) -> str:
+    """The account (tenantId) an organization or team create names: the data's, else this server's.
+
+    The platform authorizes these creates against that account, so a team id is never sent in its place.
+    """
+    account = customer_data.get("tenantId") or auth_config.tenant_id
+    if account:
+        return str(account)
+    noun = ACCOUNT_OWNED_CREATES[resource_type]
+    raise ToolError(
+        message=(
+            f"Cannot create the {noun}: this server does not know the ID of the account that "
+            "owns it (tenantId). REVENIUM_TENANT_ID is not set and was not discovered from the "
+            "API key. Set resource_data.tenantId to the account's ID, or set REVENIUM_TENANT_ID, "
+            "and retry. Nothing was sent."
+        ),
+        error_code=ErrorCodes.MISSING_PARAMETER,
+        field="tenantId",
+        value=None,
+    )
+
+
+TEAM_CREATE_AUTHORITY = (
+    "The platform creates a team only for a login that can manage the account the team "
+    "belongs to: `ROLE_TENANT_ADMIN`, or `ROLE_ORG_ADMIN` on a team in that account. "
+    "A read-only login cannot create one, and the account named must be the login's own."
+)
+CODELESS_REFUSAL_KEY_NOTE = (
+    " A 403 that names no code can also be the platform refusing the API key itself "
+    "(revoked or unknown): if other calls with this key are refused too, check the key."
+)
+
+
+def _named_platform_code(error: ReveniumAPIError) -> Optional[str]:
+    code = error.platform_code
+    return code if isinstance(code, str) and code else None
+
+
+def _platform_answer(error: ReveniumAPIError) -> str:
+    code = _named_platform_code(error)
+    named_code = f", code {code}" if code else ""
+    return f"HTTP {error.status_code}{named_code}: {error.platform_message}"
+
+
+def _team_create_refusal(
+    error: ReveniumAPIError, account_id: str, caller_named_account: bool
+) -> ToolError:
+    answer = _platform_answer(error)
+    if key_state_refusal(error.platform_message) is not None:
+        return ToolError(
+            message=(
+                f"The platform refused to create the team because of the API key ({answer}). "
+                "The key itself is refused, not this account's roles: reactivate or replace "
+                "the key, then retry. Nothing was created."
+            ),
+            error_code=ErrorCodes.API_AUTHENTICATION,
+            field="resource_type",
+            value="teams",
+        )
+    key_note = "" if _named_platform_code(error) else CODELESS_REFUSAL_KEY_NOTE
+    suggestions = [
+        "Ask someone with ROLE_TENANT_ADMIN on this account to create the team, "
+        "or run the call with their API key or sign-in",
+    ]
+    if caller_named_account:
+        suggestions.append(
+            f"resource_data set tenantId to '{account_id}': if that is not this login's own "
+            "account, leave tenantId out so the create names this server's account"
+        )
+    return ToolError(
+        message=(
+            f"The platform refused to create the team ({answer}). Nothing was created. "
+            f"This create named account '{account_id}' (tenantId, the ID of the account "
+            f"that owns this team). {TEAM_CREATE_AUTHORITY}{key_note}"
+        ),
+        error_code=ErrorCodes.API_AUTHORIZATION,
+        field="resource_type",
+        value="teams",
+        suggestions=suggestions,
+    )
+
+
+def _customer_create_preview(
+    resource_data: Dict[str, Any], auto_generate: bool, headline: str, note: str = ""
+) -> str:
+    """The dry-run answer of a customer create: ``headline`` says what would be sent, ``note`` adds to it."""
+    return (
+        "🧪 **DRY RUN MODE - Customer Creation**\n\n"
+        f"{headline}\n"
+        f"**Auto-Generate Mode:** {auto_generate}\n"
+        f"**Resource Data:** {json.dumps(resource_data, indent=2)}\n\n"
+        f"{note}"
+        "**Dry Run:** True (no actual creation performed)\n\n"
+        "**Tip:** Remove dry_run parameter to perform actual creation"
+    )
+
+
+def _create_preview(
+    resource_type: str, resource_data: Dict[str, Any], auto_generate: bool, account_id: Optional[str]
+) -> str:
+    if resource_type != "teams":
+        return _customer_create_preview(
+            resource_data, auto_generate, f"✅ **Would create {resource_type.rstrip('s')}:**"
+        )
+    return _customer_create_preview(
+        resource_data,
+        auto_generate,
+        f"**Would send a create for this team in account '{account_id}' (tenantId):**",
+        f"**The platform decides whether the team is created.** {TEAM_CREATE_AUTHORITY} "
+        "Any other login gets 403, which this preview cannot check in advance.\n\n",
+    )
 
 
 class TeamManager(BaseManager):
@@ -2655,7 +2769,8 @@ class TeamManager(BaseManager):
         """Send a team create whose data ``checked_customer_create`` returned."""
         team_data = arguments["team_data"]
 
-        # Add required fields from client environment
+        caller_named_account = bool(team_data.get("tenantId"))
+        team_data["tenantId"] = owning_account(team_data, self.client.auth_config, "teams")
         if "teamId" not in team_data:
             team_data["teamId"] = self.client.team_id
         if "ownerId" not in team_data:
@@ -2668,7 +2783,14 @@ class TeamManager(BaseManager):
                     "REVENIUM_OWNER_ID not available from configuration store, API will use default owner"
                 )
 
-        result = await self.client.create_team(team_data)
+        try:
+            result = await self.client.create_team(team_data)
+        except ReveniumAPIError as error:
+            if error.status_code == 403:
+                raise _team_create_refusal(
+                    error, team_data["tenantId"], caller_named_account
+                ) from error
+            raise
         # Fix undefined values in callCountElementDefinition structure
         self._populate_call_count_element_definition(result)
         return result
@@ -4072,16 +4194,16 @@ class CustomerManagement(ToolBase):
                     resource_type, resource_data, auto_generate=auto_generate
                 )
 
+                account = (
+                    owning_account(resource_data, client.auth_config, resource_type)
+                    if resource_type in ACCOUNT_OWNED_CREATES
+                    else None
+                )
                 if dry_run:
                     return [
                         TextContent(
                             type="text",
-                            text="🧪 **DRY RUN MODE - Customer Creation**\n\n"
-                            f"✅ **Would create {resource_type.rstrip('s')}:**\n"
-                            f"**Auto-Generate Mode:** {auto_generate}\n"
-                            f"**Resource Data:** {json.dumps(resource_data, indent=2)}\n\n"
-                            "**Dry Run:** True (no actual creation performed)\n\n"
-                            f"**Tip:** Remove dry_run parameter to perform actual creation",
+                            text=_create_preview(resource_type, resource_data, auto_generate, account),
                         )
                     ]
 

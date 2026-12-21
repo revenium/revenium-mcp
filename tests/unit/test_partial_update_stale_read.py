@@ -21,6 +21,7 @@ from src.revenium_mcp_server.common.recent_writes import (
     writer_scope,
 )
 from src.revenium_mcp_server.common.update_configs import UpdateConfigs
+from tests.unit._helpers_subscription_list import subscription_list_page
 
 LAGGING_READS = 5
 
@@ -66,6 +67,13 @@ class LaggingClient:
         stored = {field: value for field, value in body.items() if field not in self._ignored_fields}
         self.committed = {**self.committed, **stored, **self._stores_instead}
         return dict(self.committed) if self._echoes_record else {"id": resource_id}
+
+    async def get_subscriptions(
+        self, page: int = 0, size: int = 20, **filters: Any
+    ) -> Dict[str, Any]:
+        """The platform's list reads the stored records, so it never lags."""
+        await asyncio.sleep(0)
+        return subscription_list_page([self.committed], filters.get("query"))
 
     def serve(self, **fields: Any) -> None:
         """Let the lagging reads catch up to some of the writes, as the platform's do over time."""
@@ -333,6 +341,25 @@ def test_a_read_that_caught_up_retires_every_earlier_value():
     assert memory.unseen_fields(scope, record, {"name": "First"}) == {}
 
 
+def test_a_stored_object_holding_every_written_key_is_not_kept_as_an_earlier_value():
+    memory = RecentWrites()
+    scope = _scope("team_a")
+    record = "product:prod_1"
+    stored_plan = {"charge": 2, "period": "MONTH"}
+
+    memory.remember(
+        scope,
+        record,
+        {"plan": {"charge": 2}},
+        read_before={"plan": {"charge": 1}},
+        stored_record={"plan": stored_plan},
+    )
+
+    assert memory.known_values(scope, record, "plan") == ({"charge": 1}, {"charge": 2})
+    memory.observe_read(scope, record, {"plan": stored_plan})
+    assert memory.known_values(scope, record, "plan") == ({"charge": 2},)
+
+
 @pytest.mark.asyncio
 async def test_a_preview_never_retires_earlier_values_but_a_locked_update_does():
     memory = RecentWrites()
@@ -412,7 +439,7 @@ SUBSCRIPTION_NAMING_EMAIL = {**STORED["subscription"], "clientEmailAddress": "bu
 
 
 @pytest.mark.asyncio
-async def test_a_remembered_email_is_dropped_when_the_caller_changes_the_subscriber():
+async def test_the_listed_email_is_dropped_when_the_caller_changes_the_subscriber():
     client = LaggingClient(SUBSCRIPTION_NAMING_EMAIL)
     config = _config("subscription", client)
     handler = PartialUpdateHandler()
@@ -426,8 +453,11 @@ async def test_a_remembered_email_is_dropped_when_the_caller_changes_the_subscri
 
 
 @pytest.mark.asyncio
-async def test_a_remembered_email_is_kept_on_a_name_only_update():
-    client = LaggingClient(SUBSCRIPTION_NAMING_EMAIL)
+async def test_the_listed_email_is_kept_on_a_name_only_update():
+    client = LaggingClient(
+        SUBSCRIPTION_NAMING_EMAIL,
+        stores_instead={"client": {"id": "subr_1", "label": "new@example.com"}},
+    )
     config = _config("subscription", client)
     handler = PartialUpdateHandler()
 

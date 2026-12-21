@@ -1077,6 +1077,34 @@ class TestOrganizationManagerCreate:
         assert "parentId" not in create_data
         assert create_data["metadata"] == ""
 
+    @pytest.mark.asyncio
+    async def test_create_org_without_a_known_account_is_refused_before_sending(
+        self, org_manager, mock_client
+    ):
+        mock_client.auth_config.tenant_id = None
+
+        with pytest.raises(ToolError) as refusal:
+            await org_manager.create_organization({"organization_data": {"name": "New Org"}})
+
+        assert refusal.value.error_code == ErrorCodes.MISSING_PARAMETER
+        assert "resource_data.tenantId" in refusal.value.message
+        assert "REVENIUM_TENANT_ID" in refusal.value.message
+        assert "test_team_id_456" not in refusal.value.message
+        mock_client.create_organization.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_org_without_a_known_account_sends_the_one_the_data_names(
+        self, org_manager, mock_client
+    ):
+        mock_client.auth_config.tenant_id = None
+        mock_client.create_organization.return_value = {"id": "o_new"}
+
+        await org_manager.create_organization(
+            {"organization_data": {"name": "New Org", "tenantId": "named_tenant"}}
+        )
+
+        assert mock_client.create_organization.call_args[0][0]["tenantId"] == "named_tenant"
+
 
 class TestOrganizationManagerUpdate:
 
@@ -1205,6 +1233,291 @@ class TestTeamManagerCreate:
         create_data = mock_client.create_team.call_args[0][0]
         assert create_data["teamId"] == "test_team_id_456"
         assert create_data["ownerId"] == "owner_1"
+
+    @pytest.mark.asyncio
+    async def test_create_team_names_the_servers_account(self, team_manager, mock_client):
+        mock_client.create_team.return_value = {"id": "t_new"}
+
+        await team_manager.create_team({"team_data": {"name": "Dev Team"}})
+
+        assert mock_client.create_team.call_args[0][0]["tenantId"] == "test_tenant_id"
+
+    @pytest.mark.asyncio
+    async def test_create_team_keeps_an_account_the_data_names(self, team_manager, mock_client):
+        mock_client.create_team.return_value = {"id": "t_new"}
+
+        await team_manager.create_team(
+            {"team_data": {"name": "Dev Team", "tenantId": "other_tenant"}}
+        )
+
+        assert mock_client.create_team.call_args[0][0]["tenantId"] == "other_tenant"
+
+    @pytest.mark.asyncio
+    async def test_create_team_without_a_known_account_is_refused_before_sending(
+        self, team_manager, mock_client
+    ):
+        mock_client.auth_config.tenant_id = None
+
+        with pytest.raises(ToolError) as refusal:
+            await team_manager.create_team({"team_data": {"name": "Dev Team"}})
+
+        message = refusal.value.message
+        assert refusal.value.error_code == ErrorCodes.MISSING_PARAMETER
+        assert "resource_data.tenantId" in message
+        assert "REVENIUM_TENANT_ID" in message
+        assert "Nothing was sent." in message
+        assert "test_team_id_456" not in message
+        mock_client.create_team.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_team_without_a_known_account_sends_the_one_the_data_names(
+        self, team_manager, mock_client
+    ):
+        mock_client.auth_config.tenant_id = None
+        mock_client.create_team.return_value = {"id": "t_new"}
+
+        await team_manager.create_team(
+            {"team_data": {"name": "Dev Team", "tenantId": "named_tenant"}}
+        )
+
+        assert mock_client.create_team.call_args[0][0]["tenantId"] == "named_tenant"
+
+    @pytest.mark.asyncio
+    async def test_a_refused_team_create_keeps_the_platform_answer_and_says_who_may_create_one(
+        self, team_manager, mock_client
+    ):
+        mock_client.create_team.side_effect = ReveniumAPIError(
+            "HTTP 403: Access Denied", status_code=403
+        )
+
+        with pytest.raises(ToolError) as refusal:
+            await team_manager.create_team({"team_data": {"name": "Dev Team"}})
+
+        message = refusal.value.message
+        assert message.startswith("The platform refused to create the team (HTTP 403: Access Denied)")
+        assert "Insufficient permissions" not in message
+        assert "ROLE_TENANT_ADMIN" in message
+        assert "ROLE_ORG_ADMIN" in message
+        assert "read-only login cannot create one" in message
+        assert "account 'test_tenant_id'" in message
+        assert "Nothing was created." in message
+        assert "refusing the API key itself" in message
+        assert refusal.value.error_code == ErrorCodes.API_AUTHORIZATION
+        assert any("ROLE_TENANT_ADMIN" in step for step in refusal.value.suggestions)
+        assert not any("tenantId" in step for step in refusal.value.suggestions)
+
+    @pytest.mark.asyncio
+    async def test_a_coded_team_create_refusal_names_its_code_and_not_the_key(
+        self, team_manager, mock_client
+    ):
+        mock_client.create_team.side_effect = ReveniumAPIError(
+            "HTTP 403: Access Denied",
+            status_code=403,
+            response_data={"error_data": {"code": "FORBIDDEN", "message": "Access Denied"}},
+        )
+
+        with pytest.raises(ToolError) as refusal:
+            await team_manager.create_team({"team_data": {"name": "Dev Team"}})
+
+        message = refusal.value.message
+        assert message.startswith(
+            "The platform refused to create the team (HTTP 403, code FORBIDDEN: Access Denied)"
+        )
+        assert "ROLE_TENANT_ADMIN" in message
+        assert "API key itself" not in message
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_of_a_named_account_suggests_leaving_it_out(
+        self, team_manager, mock_client
+    ):
+        mock_client.create_team.side_effect = ReveniumAPIError(
+            "HTTP 403: Access Denied", status_code=403
+        )
+
+        with pytest.raises(ToolError) as refusal:
+            await team_manager.create_team(
+                {"team_data": {"name": "Dev Team", "tenantId": "other_tenant"}}
+            )
+
+        assert "account 'other_tenant'" in refusal.value.message
+        assert any(
+            "'other_tenant'" in step and "leave tenantId out" in step
+            for step in refusal.value.suggestions
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("team_data", [{"name": "Dev"}, {"name": "Dev", "tenantId": "other"}])
+    @pytest.mark.parametrize(
+        "platform_text", ["API key is suspended", "API key has expired", "Insufficient API key scope"]
+    )
+    async def test_a_key_refusal_is_told_as_a_key_refusal(
+        self, team_manager, mock_client, platform_text, team_data
+    ):
+        mock_client.create_team.side_effect = ReveniumAPIError(
+            f"HTTP 403: {platform_text}",
+            status_code=403,
+            response_data={"error_data": {"message": platform_text}},
+        )
+
+        with pytest.raises(ToolError) as refusal:
+            await team_manager.create_team({"team_data": dict(team_data)})
+
+        message = refusal.value.message
+        assert message.startswith(
+            f"The platform refused to create the team because of the API key (HTTP 403: {platform_text})"
+        )
+        assert "Nothing was created." in message
+        assert "ROLE_TENANT_ADMIN" not in message
+        assert not any("tenantId" in step for step in refusal.value.suggestions)
+        assert refusal.value.error_code == ErrorCodes.API_AUTHENTICATION
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "platform_text",
+        [
+            "Creating a team is outside the scope of your role",
+            "Your role assignment has expired",
+            "Your access to this account is suspended",
+        ],
+    )
+    async def test_a_role_refusal_that_shares_a_word_with_a_key_refusal_stays_a_role_refusal(
+        self, team_manager, mock_client, platform_text
+    ):
+        mock_client.create_team.side_effect = ReveniumAPIError(
+            f"HTTP 403: {platform_text}",
+            status_code=403,
+            response_data={"error_data": {"message": platform_text}},
+        )
+
+        with pytest.raises(ToolError) as refusal:
+            await team_manager.create_team({"team_data": {"name": "Dev Team"}})
+
+        message = refusal.value.message
+        assert message.startswith(f"The platform refused to create the team (HTTP 403: {platform_text})")
+        assert "ROLE_TENANT_ADMIN" in message
+        assert "because of the API key" not in message
+        assert refusal.value.error_code == ErrorCodes.API_AUTHORIZATION
+
+    @pytest.mark.asyncio
+    async def test_a_team_create_server_error_is_not_read_as_a_refusal(
+        self, team_manager, mock_client
+    ):
+        mock_client.create_team.side_effect = ReveniumAPIError("Boom", status_code=500)
+
+        with pytest.raises(ReveniumAPIError):
+            await team_manager.create_team({"team_data": {"name": "Dev Team"}})
+
+
+class TestTeamCreatePreview:
+
+    @pytest.mark.asyncio
+    async def test_the_preview_says_the_platform_decides_and_on_what(
+        self, customer_mgmt, mock_client
+    ):
+        with patch.object(
+            customer_mgmt, "get_client", new_callable=AsyncMock, return_value=mock_client
+        ):
+            result = await customer_mgmt.handle_action(
+                "create",
+                {"resource_type": "teams", "resource_data": {"name": "Dev"}, "dry_run": True},
+            )
+
+        text = result[0].text
+        assert "Would create team" not in text
+        assert "Would send a create for this team in account 'test_tenant_id'" in text
+        assert "The platform decides whether the team is created." in text
+        assert "ROLE_TENANT_ADMIN" in text
+        assert "Any other login gets 403" in text
+        assert '"name": "Dev"' in text
+        mock_client.create_team.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_organization_preview_is_unchanged(self, customer_mgmt, mock_client):
+        with patch.object(
+            customer_mgmt, "get_client", new_callable=AsyncMock, return_value=mock_client
+        ):
+            result = await customer_mgmt.handle_action(
+                "create",
+                {"resource_type": "organizations", "resource_data": {"name": "Acme"}, "dry_run": True},
+            )
+
+        assert "Would create organization:" in result[0].text
+        assert "The platform decides" not in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_team_preview_shares_the_frame_of_every_other_preview(
+        self, customer_mgmt, mock_client
+    ):
+        async def preview(resource_type):
+            with patch.object(
+                customer_mgmt, "get_client", new_callable=AsyncMock, return_value=mock_client
+            ):
+                result = await customer_mgmt.handle_action(
+                    "create",
+                    {"resource_type": resource_type, "resource_data": {"name": "Acme"}, "dry_run": True},
+                )
+            return result[0].text.split("\n")
+
+        def frame(lines):
+            shared = ("**Auto-Generate Mode:**", "**Dry Run:**", "**Tip:**")
+            return [lines[0]] + [line for line in lines if line.startswith(shared)]
+
+        team, organization = await preview("teams"), await preview("organizations")
+
+        assert frame(team) == frame(organization)
+        assert len(frame(team)) == 4
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("resource_type", ["teams", "organizations"])
+    async def test_a_preview_without_a_known_account_is_refused(
+        self, customer_mgmt, mock_client, resource_type
+    ):
+        mock_client.auth_config.tenant_id = None
+        with patch.object(
+            customer_mgmt, "get_client", new_callable=AsyncMock, return_value=mock_client
+        ):
+            with pytest.raises(ToolError) as refusal:
+                await customer_mgmt.handle_action(
+                    "create",
+                    {"resource_type": resource_type, "resource_data": {"name": "Dev"}, "dry_run": True},
+                )
+
+        assert refusal.value.error_code == ErrorCodes.MISSING_PARAMETER
+        assert "resource_data.tenantId" in refusal.value.message
+
+
+class TestTeamCreateRefusalThroughTheTool:
+
+    async def _refusal_text(self, mock_client, resource_data):
+        mock_client.create_team.side_effect = ReveniumAPIError(
+            "HTTP 403: Access Denied", status_code=403
+        )
+        with patch.object(
+            CustomerManagement, "get_client", new_callable=AsyncMock, return_value=mock_client
+        ):
+            with pytest.raises(ToolError) as refusal:
+                await standardized_tool_execution(
+                    "manage_customers",
+                    "create",
+                    {"resource_type": "teams", "resource_data": resource_data},
+                    CustomerManagement,
+                )
+        return refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_the_caller_reads_the_platform_answer_and_the_recovery_step(self, mock_client):
+        text = await self._refusal_text(mock_client, {"name": "Dev"})
+
+        assert text.startswith("The platform refused to create the team (HTTP 403: Access Denied)")
+        assert "**Suggestions**:\n1. Ask someone with ROLE_TENANT_ADMIN" in text
+        assert "leave tenantId out" not in text
+
+    @pytest.mark.asyncio
+    async def test_the_caller_who_named_an_account_reads_how_to_correct_it(self, mock_client):
+        text = await self._refusal_text(mock_client, {"name": "Dev", "tenantId": "other_tenant"})
+
+        assert "2. resource_data set tenantId to 'other_tenant'" in text
+        assert "leave tenantId out" in text
 
 
 class TestTeamManagerUpdate:

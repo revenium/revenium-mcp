@@ -31,6 +31,26 @@ from .update_readback import (
     unapplied_in_read_back,
 )
 
+UPDATE_CALL_TIMEOUT_SECONDS = 30.0
+
+
+class StoredRecord(Dict[str, Any]):
+    """A read showing every field as the platform stores it now, with the read that can lag kept beside it.
+
+    A get_method returns one only when it knows that of the whole record. An
+    update merges onto it with no recent write laid over it, while this
+    process's memory of recent writes follows ``lagging_read``, the read a later
+    update may be given instead.
+    """
+
+    def __init__(self, stored: Mapping[str, Any], lagging_read: Mapping[str, Any]) -> None:
+        super().__init__(stored)
+        self.lagging_read = lagging_read
+
+
+def _lagging_read_of(read: Mapping[str, Any]) -> Mapping[str, Any]:
+    return read.lagging_read if isinstance(read, StoredRecord) else read
+
 
 class FieldTransformers:
     """Utility class containing common field transformation functions."""
@@ -213,6 +233,18 @@ class _UpdatePlan:
     caller_fields: Dict[str, Any]
     payload: Dict[str, Any]
 
+    @property
+    def lagging_read(self) -> Mapping[str, Any]:
+        return _lagging_read_of(self.stored_before)
+
+    @property
+    def stored_record(self) -> Optional[StoredRecord]:
+        return self.stored_before if isinstance(self.stored_before, StoredRecord) else None
+
+    def values_read_before(self, field: str) -> Tuple[Any, ...]:
+        """The field's value in each read taken before the write: the stored record's and the lagging read's."""
+        return (self.stored_before.get(field), self.lagging_read.get(field))
+
     def sent_values(self) -> Dict[str, Any]:
         """Each caller field the body carries, as the body sent it, so a partial nested value is kept whole."""
         return {field: self.payload[field] for field in self.caller_fields if field in self.payload}
@@ -232,7 +264,6 @@ class PartialUpdateHandler:
             recent_writes: Memory of this process's recent updates; the process-wide
                 one unless a caller isolates its own
         """
-        self._operation_timeout = 30.0  # 30 second timeout for operations
         self._recent_writes = RECENT_WRITES if recent_writes is None else recent_writes
 
     async def update_with_merge(
@@ -244,10 +275,10 @@ class PartialUpdateHandler:
     ) -> Dict[str, Any]:
         """Perform partial update using read-modify-write pattern.
 
-        Updates of one record run one at a time. Fields this process stored
-        recently that the read does not show yet are sent again, so an update
-        never writes the stale copy's values over them. The fields sent are
-        checked against the platform's answer.
+        Updates of one record run one at a time. Unless the read is a
+        ``StoredRecord``, fields this process stored recently that the read does
+        not show yet are sent again, so an update never writes the stale copy's
+        values over them. The fields sent are checked against the platform's answer.
 
         Args:
             resource_id: ID of the resource to update
@@ -274,7 +305,7 @@ class PartialUpdateHandler:
                 logger.debug(f"Updating {config.resource_type} {resource_id} with final payload")
                 result = await asyncio.wait_for(
                     config.update_method(resource_id, plan.payload),
-                    timeout=self._operation_timeout,
+                    timeout=UPDATE_CALL_TIMEOUT_SECONDS,
                 )
                 unapplied = self._unapplied_in_answer(plan, result)
                 self._recent_writes.remember(
@@ -285,7 +316,8 @@ class PartialUpdateHandler:
                         **stored_values(unapplied, result),
                         **self._aliased_fields_in_answer(config, result),
                     },
-                    read_before=plan.stored_before,
+                    read_before=plan.lagging_read,
+                    stored_record=plan.stored_record,
                 )
                 unapplied_after_read_back, read_back = await self._unapplied_in_read_back(
                     resource_id, plan, result, config, scope
@@ -294,7 +326,8 @@ class PartialUpdateHandler:
                     scope,
                     record,
                     stored_values(unapplied_after_read_back, read_back),
-                    read_before=plan.stored_before,
+                    read_before=plan.lagging_read,
+                    stored_record=plan.stored_record,
                 )
                 unapplied.update(unapplied_after_read_back)
             if unapplied:
@@ -351,10 +384,14 @@ class PartialUpdateHandler:
         stored_before = await self._read_current(resource_id, config)
         record = record_name(config.resource_type, resource_id)
         if holds_lock:
-            self._recent_writes.observe_read(scope, record, stored_before)
+            self._recent_writes.observe_read(scope, record, _lagging_read_of(stored_before))
 
         mapped_partial_data = self._apply_field_mappings(partial_data, config)
-        unseen = self._recent_writes.unseen_fields(scope, record, stored_before)
+        unseen = (
+            {}
+            if isinstance(stored_before, StoredRecord)
+            else self._recent_writes.unseen_fields(scope, record, stored_before)
+        )
         if unseen:
             logger.info(
                 f"The {config.resource_type} {resource_id} read lacks recent writes to "
@@ -388,7 +425,7 @@ class PartialUpdateHandler:
         logger.debug(f"Fetching current {config.resource_type} data for ID: {resource_id}")
         try:
             current_data = await asyncio.wait_for(
-                config.get_method(resource_id), timeout=self._operation_timeout
+                config.get_method(resource_id), timeout=UPDATE_CALL_TIMEOUT_SECONDS
             )
         except asyncio.TimeoutError:
             raise self._timeout_error()
@@ -448,9 +485,11 @@ class PartialUpdateHandler:
                 f"back to verify {sorted(not_echoed)}: {error}"
             )
             return {}, {}
+        if isinstance(read_back, StoredRecord):
+            return unapplied_fields(not_echoed, read_back), read_back
         record = record_name(config.resource_type, resource_id)
         known_values = {
-            field: (plan.stored_before.get(field),)
+            field: plan.values_read_before(field)
             + self._recent_writes.known_values(scope, record, field)
             for field in not_echoed
         }
@@ -491,7 +530,7 @@ class PartialUpdateHandler:
 
     def _timeout_error(self) -> ToolError:
         return ToolError(
-            message=f"Update operation timed out after {self._operation_timeout} seconds",
+            message=f"Update operation timed out after {UPDATE_CALL_TIMEOUT_SECONDS} seconds",
             error_code=ErrorCodes.API_TIMEOUT,
             suggestions=[
                 "Try the operation again",

@@ -334,3 +334,16 @@ class TestMeteringHelpStatesTheRealPageSize:
             == metering_management._LOOKUP_DEFAULT_PAGE_SIZE
             == PLATFORM_MAXIMUM
         )
+
+
+@pytest.mark.parametrize(
+    "requested_size, is_last",
+    [(20, False), (50, True)],
+    ids=["a-full-page-of-the-size-asked-for", "fewer-rows-than-asked-for"],
+)
+def test_a_page_without_total_pages_is_the_last_only_when_shorter_than_the_size_asked_for(
+    requested_size, is_last
+):
+    twenty_rows = {"data": [{"id": str(n)} for n in range(20)]}
+
+    assert platform_paging.is_last_page(twenty_rows, 0, 20, requested_size) is is_last

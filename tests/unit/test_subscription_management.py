@@ -4,7 +4,10 @@ Tests the SubscriptionManager and SubscriptionManagement classes from the decomp
 Focuses on CRUD operations, product discovery/validation, search filtering, and error handling.
 """
 
+import asyncio
 import json
+from contextlib import contextmanager
+from typing import Any, Dict, FrozenSet, Iterator, List, Tuple
 from pathlib import Path
 
 import pytest
@@ -20,6 +23,10 @@ from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from mcp.types import TextContent
 from tests.unit._helpers_recording_client import recording_client
 from tests.unit._helpers_list_heading import LIST_HEADING_CASES, heading_and_body, rows
+from tests.unit._helpers_subscription_list import (
+    serve_subscription_list,
+    subscription_list_page,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -2041,9 +2048,9 @@ class TestSubscriptionCreateTeamAndBodyShape:
         from src.revenium_mcp_server.common.partial_update_handler import PartialUpdateHandler
         from src.revenium_mcp_server.common.update_configs import UpdateConfigs
 
-        mock_client.get_subscription_by_id = AsyncMock(
-            return_value={"id": "s1", "name": "Old", "team": stored_team}
-        )
+        stored = {"id": "s1", "name": "Old", "team": stored_team}
+        mock_client.get_subscription_by_id = AsyncMock(return_value=stored)
+        serve_subscription_list(mock_client, [stored])
         mock_client.update_subscription = AsyncMock()
         body = await PartialUpdateHandler().build_update_payload(
             resource_id="s1",
@@ -2350,3 +2357,782 @@ class TestAdvertisedCreateFieldsAreStored:
         schema = JSONSchemaValidator()._build_subscriptions_schema()
         properties = schema["properties"]["subscription_data"]["properties"]
         assert set(properties) <= _stored_create_fields()
+
+
+# ===========================================================================
+# BACK-7678 - an update merges onto the stored record, not the lagging single read
+# ===========================================================================
+
+
+class _LaggingSingleReadPlatform:
+    """The platform as dev showed it: the single read keeps the record from before the
+    last writes, the list and the PUT answer show what is stored.
+
+    ``listed_as`` overrides keys of the list row only, for a list that shows the
+    record differently from what is stored and answered.
+    """
+
+    team_id = "JMwaj9y"
+
+    def __init__(
+        self,
+        stored: Dict[str, Any],
+        listed: bool = True,
+        listed_without: Tuple[str, ...] = (),
+        drops: FrozenSet[str] = frozenset(),
+        answers_without: FrozenSet[str] = frozenset(),
+    ):
+        self.single_read = dict(stored)
+        self.committed = dict(stored)
+        self.listed = listed
+        self.listed_without = listed_without
+        self.listed_as: Dict[str, Any] = {}
+        self.drops = drops
+        self._answers_without = answers_without
+        self.put_bodies: List[Dict[str, Any]] = []
+        self.list_queries: List[Any] = []
+        self.calls: List[str] = []
+
+    async def get_subscription_by_id(self, subscription_id: str) -> Dict[str, Any]:
+        self.calls.append("get")
+        return dict(self.single_read)
+
+    async def get_subscriptions(
+        self, page: int = 0, size: int = 20, **filters: Any
+    ) -> Dict[str, Any]:
+        self.list_queries.append(filters.get("query"))
+        return subscription_list_page(
+            [{**self.committed, **self.listed_as}] if self.listed else [],
+            filters.get("query"),
+            without=self.listed_without,
+        )
+
+    async def update_subscription(
+        self, subscription_id: str, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        self.calls.append("put")
+        self.put_bodies.append(body)
+        stored = {
+            field: body[field]
+            for field in ("name", "expiration")
+            if field in body and field not in self.drops
+        }
+        self.committed = {**self.committed, **stored}
+        left_out = self.drops | self._answers_without
+        return {field: value for field, value in self.committed.items() if field not in left_out}
+
+
+_LAGGING_STORED = {
+    "id": "jM7ZM42",
+    "name": "alpha",
+    "clientEmailAddress": "buyer@example.com",
+    "client": {"id": "1kOky78", "label": "buyer@example.com"},
+    "organization": {"id": "OQNBA6J", "label": "UNCLASSIFIED"},
+    "product": {"id": "jM7kn72", "label": "mcp-test-prod"},
+    "team": {"id": "T3amOwn", "label": "Billing"},
+    "credentials": [],
+    "namedOrganizations": [],
+    "expiration": "2028-06-30T23:59:59Z",
+}
+
+_OWN_REFERENCE_IDS = {"teamId": "T3amOwn", "productId": "jM7kn72", "subscriberId": "1kOky78"}
+
+_LINKED_STORED = {
+    **_LAGGING_STORED,
+    "credentials": [{"id": "Cr3d1Ab", "label": "Existing credential"}],
+    "namedOrganizations": [{"id": "Org9xYz", "label": "Partner org"}],
+}
+
+_JULY = "2028-07-31T23:59:59Z"
+_AUGUST = "2028-08-31T23:59:59Z"
+_SEPTEMBER = "2028-09-30T23:59:59Z"
+
+
+def _new_process_manager(platform: _LaggingSingleReadPlatform) -> SubscriptionManager:
+    """A manager with no memory of earlier writes, as each stdio process and each hosted task has."""
+    from src.revenium_mcp_server.common.partial_update_handler import PartialUpdateHandler
+    from src.revenium_mcp_server.common.recent_writes import RecentWrites
+
+    manager = SubscriptionManager(platform)
+    manager.update_handler = PartialUpdateHandler(RecentWrites())
+    return manager
+
+
+@contextmanager
+def _warnings_logged() -> Iterator[List[str]]:
+    from loguru import logger
+
+    warnings: List[str] = []
+    sink = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        yield warnings
+    finally:
+        logger.remove(sink)
+
+
+def _fell_back(warnings: List[str]) -> bool:
+    return any("update builds on the single read" in warning for warning in warnings)
+
+
+async def _update_in_new_process(
+    platform: _LaggingSingleReadPlatform, subscription_data: Dict[str, Any]
+) -> Dict[str, Any]:
+    return await _new_process_manager(platform).update_subscription(
+        {"subscription_id": "jM7ZM42", "subscription_data": subscription_data}
+    )
+
+
+async def _preview_then_update(
+    platform: _LaggingSingleReadPlatform, subscription_data: Dict[str, Any]
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    preview = await _new_process_manager(platform).preview_update(
+        {"subscription_id": "jM7ZM42", "subscription_data": subscription_data}
+    )
+    await _update_in_new_process(platform, subscription_data)
+    return preview["body"], platform.put_bodies[-1]
+
+
+class TestUpdateMergesOntoTheStoredRecord:
+    @pytest.mark.asyncio
+    async def test_two_quick_updates_of_different_fields_both_hold(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+
+        await _update_in_new_process(platform, {"expiration": _JULY})
+        answer = await _update_in_new_process(platform, {"name": "alpha-v3"})
+
+        assert platform.single_read["expiration"] == "2028-06-30T23:59:59Z"
+        assert platform.put_bodies[1]["expiration"] == _JULY
+        assert platform.put_bodies[1].items() >= _OWN_REFERENCE_IDS.items()
+        assert answer["expiration"] == _JULY
+        assert answer["name"] == "alpha-v3"
+
+    @pytest.mark.asyncio
+    async def test_a_team_the_row_gives_as_a_bare_id_is_taken_as_the_config_reads_it(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        platform.committed["expiration"] = _JULY
+        platform.listed_as = {"team": "T3amOwn"}
+
+        await _update_in_new_process(platform, {"name": "alpha-v3"})
+
+        assert platform.put_bodies[0]["expiration"] == _JULY
+        assert platform.put_bodies[0]["teamId"] == "T3amOwn"
+
+    @pytest.mark.asyncio
+    async def test_the_preview_shows_the_stored_value_not_the_lagging_one(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        await _update_in_new_process(platform, {"expiration": _JULY})
+
+        preview = await _new_process_manager(platform).preview_update(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"name": "alpha-v3"}}
+        )
+
+        assert preview["body"]["expiration"] == _JULY
+        assert preview["body"]["name"] == "alpha-v3"
+        assert len(platform.put_bodies) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_rename_the_single_read_lags_is_found_through_the_subscriber_email(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        await _update_in_new_process(platform, {"name": "beta"})
+
+        await _update_in_new_process(platform, {"expiration": _JULY})
+
+        assert platform.put_bodies[1]["name"] == "beta"
+        assert platform.list_queries[-2:] == ["alpha", "buyer@example.com"]
+
+    @pytest.mark.asyncio
+    async def test_a_match_past_the_first_list_page_is_found(self):
+        others = [
+            {**_LAGGING_STORED, "id": f"other{n}", "name": f"alpha {n}"} for n in range(100)
+        ]
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        platform.committed["expiration"] = _JULY
+
+        async def _paged(page: int = 0, size: int = 20, **filters: Any) -> Dict[str, Any]:
+            rows = others if page == 0 else [platform.committed]
+            return {
+                "_embedded": {"subscriptionResourceList": rows},
+                "page": {"size": 100, "totalElements": 101, "totalPages": 2, "number": page},
+            }
+
+        platform.get_subscriptions = _paged
+        with _warnings_logged() as warnings:
+            await _update_in_new_process(platform, {"name": "alpha-v3"})
+
+        assert platform.put_bodies[0]["expiration"] == _JULY
+        assert platform.put_bodies[0]["name"] == "alpha-v3"
+        assert not _fell_back(warnings)
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_that_does_not_exist_fails_as_get_does_without_a_search(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        platform.single_read = {}
+
+        with pytest.raises(ToolError) as refusal:
+            await _update_in_new_process(platform, {"name": "alpha-v3"})
+
+        assert "not found" in refusal.value.message.lower()
+        assert platform.list_queries == []
+        assert platform.put_bodies == []
+
+    @pytest.mark.asyncio
+    async def test_a_name_set_back_by_another_process_is_not_undone_by_this_ones_memory(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        this_process = _new_process_manager(platform)
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"name": "beta"}}
+        )
+        await _update_in_new_process(platform, {"name": "alpha"})
+
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": _JULY}}
+        )
+
+        assert platform.put_bodies[2]["name"] == "alpha"
+        assert platform.committed["name"] == "alpha"
+
+    @pytest.mark.asyncio
+    async def test_the_preview_shows_the_stored_name_over_this_processs_memory(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        this_process = _new_process_manager(platform)
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"name": "beta"}}
+        )
+        await _update_in_new_process(platform, {"name": "alpha"})
+
+        preview = await this_process.preview_update(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": _JULY}}
+        )
+
+        assert preview["body"]["name"] == "alpha"
+
+    @pytest.mark.asyncio
+    async def test_links_the_row_shows_with_ids_win_over_a_lagging_single_read(self):
+        platform = _LaggingSingleReadPlatform(_LINKED_STORED)
+        platform.committed["credentials"] = [{"id": "N3wCred", "label": "Linked since"}]
+        platform.committed["namedOrganizations"] = []
+
+        preview_body, sent = await _preview_then_update(platform, {"name": "alpha-v3"})
+
+        assert sent["credentialIds"] == ["N3wCred"]
+        assert sent["namedOrganizationIds"] == []
+        assert preview_body == sent
+
+
+class TestTheReadBackReportsAFieldThePlatformDidNotStore:
+    @pytest.mark.asyncio
+    async def test_a_field_the_list_still_shows_at_its_old_value_was_not_applied(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED, drops=frozenset({"expiration"}))
+
+        with pytest.raises(ToolError) as refusal:
+            await _update_in_new_process(platform, {"expiration": _JULY})
+
+        assert (
+            "expiration (sent '2028-07-31T23:59:59Z', stored '2028-06-30T23:59:59Z')"
+            in refusal.value.message
+        )
+        assert len(platform.put_bodies) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_field_the_list_shows_at_this_processs_earlier_write_was_not_applied(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        this_process = _new_process_manager(platform)
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": _JULY}}
+        )
+        platform.drops = frozenset({"expiration"})
+
+        with pytest.raises(ToolError) as refusal:
+            await this_process.update_subscription(
+                {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": _AUGUST}}
+            )
+
+        assert (
+            "expiration (sent '2028-08-31T23:59:59Z', stored '2028-07-31T23:59:59Z')"
+            in refusal.value.message
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_fallback_read_back_showing_what_the_list_showed_before_the_write_is_no_failure(
+        self,
+    ):
+        platform = _LaggingSingleReadPlatform(
+            _LAGGING_STORED, answers_without=frozenset({"expiration"})
+        )
+        platform.committed["expiration"] = _JULY
+        put = platform.update_subscription
+
+        async def _put_after_the_single_read_caught_up_and_before_the_list_fails(
+            subscription_id: str, body: Dict[str, Any]
+        ) -> Dict[str, Any]:
+            platform.single_read = {**platform.single_read, "expiration": _JULY}
+            platform.listed = False
+            return await put(subscription_id, body)
+
+        platform.update_subscription = (
+            _put_after_the_single_read_caught_up_and_before_the_list_fails
+        )
+
+        answer = await _update_in_new_process(platform, {"expiration": _AUGUST})
+
+        assert platform.committed["expiration"] == _AUGUST
+        assert answer["name"] == "alpha"
+        assert platform.calls == ["get", "put", "get"]
+
+
+def _not_listed(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    platform.listed = False
+
+
+def _past_the_page_cap(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    others = [{**_LAGGING_STORED, "id": f"other{n}"} for n in range(100)]
+
+    async def _crowded(page: int = 0, size: int = 20, **filters: Any) -> Dict[str, Any]:
+        platform.list_queries.append(filters.get("query"))
+        return {
+            "_embedded": {"subscriptionResourceList": others},
+            "page": {"size": 100, "totalElements": 1001, "totalPages": 11, "number": page},
+        }
+
+    platform.get_subscriptions = _crowded
+
+
+def _unreadable_list(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    async def _unreadable(page: int = 0, size: int = 20, **filters: Any) -> Any:
+        return {"content": []}
+
+    platform.get_subscriptions = _unreadable
+
+
+def _list_call_raises(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    async def _failing(page: int = 0, size: int = 20, **filters: Any) -> Any:
+        raise ReveniumAPIError("Internal server error", status_code=500)
+
+    platform.get_subscriptions = _failing
+
+
+def _slow_list(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    from src.revenium_mcp_server.common import current_subscription
+
+    monkeypatch.setattr(current_subscription, "SEARCH_TIME_LIMIT_SECONDS", 0.1)
+
+    async def _slow(page: int = 0, size: int = 20, **filters: Any) -> Any:
+        await asyncio.sleep(5)
+        return subscription_list_page([platform.committed], filters.get("query"))
+
+    platform.get_subscriptions = _slow
+
+
+def _row_missing_a_key(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    platform.listed_without = ("expiration",)
+
+
+def _link_entry_without_an_id(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    platform.listed_as = {
+        "namedOrganizations": [
+            {"id": "Org9xYz", "label": "Partner org"},
+            {"label": "Projected without its id"},
+        ]
+    }
+
+
+def _credential_listed_with_id(credential_id: Any) -> Any:
+    def _projected(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+        platform.listed_as = {
+            "credentials": [{"id": credential_id, "label": "Existing credential"}]
+        }
+
+    return _projected
+
+
+def _team_listed_as(team: Any) -> Any:
+    def _projected(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+        platform.listed_as = {"team": team}
+
+    return _projected
+
+
+def _null_link_list(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+    platform.listed_as = {"credentials": None}
+
+
+def _reference_without_an_id(field: str) -> Any:
+    def _projected(platform: _LaggingSingleReadPlatform, monkeypatch: Any) -> None:
+        platform.listed_as = {field: {"label": _LINKED_STORED[field]["label"]}}
+
+    return _projected
+
+
+_FALLBACK_CAUSES = [
+    pytest.param(_not_listed, "the subscription list did not show it", id="row-not-found"),
+    pytest.param(
+        _past_the_page_cap,
+        "the list search reached its page limit without finding it",
+        id="page-cap",
+    ),
+    pytest.param(
+        _unreadable_list,
+        "the list answered in a shape this server does not read",
+        id="unreadable-list",
+    ),
+    pytest.param(
+        _list_call_raises, "a list call failed (ReveniumAPIError)", id="list-call-raises"
+    ),
+    pytest.param(
+        _slow_list,
+        "the list search did not finish within its 0.1 second limit",
+        id="over-the-time-limit",
+    ),
+    pytest.param(_row_missing_a_key, "its list row lacks ['expiration']", id="row-missing-a-key"),
+    pytest.param(
+        _link_entry_without_an_id,
+        "its list row does not give the namedOrganizationIds the update derives from "
+        "namedOrganizations",
+        id="link-entry-without-an-id",
+    ),
+    *(
+        pytest.param(
+            _credential_listed_with_id(credential_id),
+            "its list row does not give the credentialIds the update derives from credentials",
+            id=f"link-entry-with-id-{label}",
+        )
+        for credential_id, label in (
+            ("", "empty"),
+            ("  ", "whitespace"),
+            (123, "numeric"),
+            (True, "boolean"),
+            ({"id": "Cr3d1Ab"}, "object"),
+        )
+    ),
+    *(
+        pytest.param(
+            _team_listed_as(team),
+            "its list row does not give the teamId the update derives from team",
+            id=f"team-{label}",
+        )
+        for team, label in (
+            ({"id": "", "label": "Billing"}, "with-an-empty-id"),
+            ({"id": "  ", "label": "Billing"}, "with-a-whitespace-id"),
+            ("  ", "as-a-whitespace-bare-id"),
+            ({"id": 123, "label": "Billing"}, "with-a-numeric-id"),
+            ({"id": True, "label": "Billing"}, "with-a-boolean-id"),
+            ({"id": {"id": "T3amOwn"}, "label": "Billing"}, "with-an-object-id"),
+            (123, "as-a-numeric-bare-id"),
+        )
+    ),
+    pytest.param(
+        _null_link_list,
+        "its list row does not give the credentialIds the update derives from credentials",
+        id="null-link-list",
+    ),
+    *(
+        pytest.param(
+            _reference_without_an_id(field),
+            f"its list row does not give the {target} the update derives from {field}",
+            id=f"{field}-without-an-id",
+        )
+        for field, target in (
+            ("team", "teamId"),
+            ("product", "productId"),
+            ("client", "subscriberId"),
+        )
+    ),
+]
+
+
+def _main_config(platform: _LaggingSingleReadPlatform) -> Any:
+    """The subscriptions config as main builds it: the update merges onto the single read."""
+    from src.revenium_mcp_server.common.update_configs import UpdateConfigs
+
+    config = UpdateConfigs.create_subscriptions_config(platform)
+    config.get_method = platform.get_subscription_by_id
+    return config
+
+
+def _remembered(memory: Any) -> Dict[str, Any]:
+    from src.revenium_mcp_server.common.recent_writes import writer_scope
+
+    return {
+        field: memory.known_values(writer_scope(), "subscription:jM7ZM42", field)
+        for field in _LINKED_STORED
+    }
+
+
+class TestAnUpdateTheListCannotServeBuildsOnTheSingleReadAsBefore:
+    """Wherever the list gives no whole row, the update is exactly the one main sends."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cause, reason", _FALLBACK_CAUSES)
+    async def test_the_update_is_sent_as_main_sends_it(self, cause, reason, monkeypatch):
+        from src.revenium_mcp_server.common.partial_update_handler import PartialUpdateHandler
+        from src.revenium_mcp_server.common.recent_writes import RecentWrites
+        from src.revenium_mcp_server.common.update_configs import UpdateConfigs
+
+        platform = _LaggingSingleReadPlatform(_LINKED_STORED)
+        on_main = _LaggingSingleReadPlatform(_LINKED_STORED)
+        cause(platform, monkeypatch)
+        config = UpdateConfigs.create_subscriptions_config(platform)
+        memory, memory_on_main = RecentWrites(), RecentWrites()
+        with _warnings_logged() as warnings:
+            for subscription_data in ({"expiration": _JULY}, {"name": "alpha-v3"}):
+                await PartialUpdateHandler(memory).update_with_merge(
+                    "jM7ZM42", subscription_data, config
+                )
+                await PartialUpdateHandler(memory_on_main).update_with_merge(
+                    "jM7ZM42", subscription_data, _main_config(on_main)
+                )
+
+        assert platform.put_bodies == on_main.put_bodies
+        assert platform.put_bodies[1]["expiration"] == _JULY
+        assert platform.put_bodies[1]["credentialIds"] == ["Cr3d1Ab"]
+        assert platform.put_bodies[1]["namedOrganizationIds"] == ["Org9xYz"]
+        assert platform.put_bodies[1].items() >= _OWN_REFERENCE_IDS.items()
+        assert platform.calls == on_main.calls == ["get", "put", "get", "put"]
+        assert _remembered(memory) == _remembered(memory_on_main)
+        assert len(warnings) == 2
+        assert all(
+            "Subscription jM7ZM42 update builds on the single read" in warning
+            and reason in warning
+            and "buyer@example.com" not in warning
+            for warning in warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_single_read_that_used_most_of_the_time_leaves_the_search_none(
+        self, monkeypatch
+    ):
+        from src.revenium_mcp_server.common import current_subscription, partial_update_handler
+
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        _slow_list(platform, monkeypatch)
+        monkeypatch.setattr(current_subscription, "SEARCH_TIME_LIMIT_SECONDS", 10.0)
+        monkeypatch.setattr(current_subscription, "SEARCH_DEADLINE_MARGIN_SECONDS", 0.3)
+        monkeypatch.setattr(partial_update_handler, "UPDATE_CALL_TIMEOUT_SECONDS", 1.0)
+        lagging_read = platform.get_subscription_by_id
+
+        async def _slow_single_read(subscription_id: str) -> Dict[str, Any]:
+            await asyncio.sleep(0.75)
+            return await lagging_read(subscription_id)
+
+        platform.get_subscription_by_id = _slow_single_read
+        with _warnings_logged() as warnings:
+            await _update_in_new_process(platform, {"name": "alpha-v3"})
+
+        assert platform.put_bodies[0]["name"] == "alpha-v3"
+        assert any("did not finish within its 0.0 second limit" in w for w in warnings)
+
+    @pytest.mark.asyncio
+    async def test_a_row_lacking_one_field_gives_way_to_the_single_read_whole(self):
+        platform = _LaggingSingleReadPlatform(_LINKED_STORED, listed_without=("credentials",))
+        platform.committed["expiration"] = _JULY
+
+        await _update_in_new_process(platform, {"name": "alpha-v3"})
+
+        assert platform.put_bodies[0]["expiration"] == "2028-06-30T23:59:59Z"
+        assert platform.put_bodies[0]["credentialIds"] == ["Cr3d1Ab"]
+
+    @pytest.mark.asyncio
+    async def test_a_stored_change_the_answer_and_the_row_leave_out_is_not_reported_unapplied(
+        self,
+    ):
+        platform = _LaggingSingleReadPlatform(
+            _LAGGING_STORED,
+            listed_without=("expiration",),
+            answers_without=frozenset({"expiration"}),
+        )
+
+        answer = await _update_in_new_process(platform, {"expiration": _JULY})
+
+        assert platform.committed["expiration"] == _JULY
+        assert answer["name"] == "alpha"
+        assert len(platform.put_bodies) == 1
+
+
+class TestAnUpdateFromTheStoredRecordLeavesALaterFallbackItsHistory:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored_record_updates",
+        [[_JULY], [_JULY, _AUGUST]],
+        ids=["one-write", "a-second-write-of-the-same-field"],
+    )
+    async def test_a_later_update_on_the_single_read_does_not_undo_them(
+        self, stored_record_updates
+    ):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        this_process = _new_process_manager(platform)
+        for expiration in stored_record_updates:
+            await this_process.update_subscription(
+                {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": expiration}}
+            )
+        platform.listed = False
+
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"name": "alpha-v3"}}
+        )
+
+        assert platform.single_read["expiration"] == "2028-06-30T23:59:59Z"
+        assert platform.put_bodies[-1]["expiration"] == stored_record_updates[-1]
+        assert platform.committed["expiration"] == stored_record_updates[-1]
+
+    @pytest.mark.asyncio
+    async def test_a_value_another_process_stored_before_the_write_is_not_sent_back_over_it(self):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        platform.committed["expiration"] = _JULY
+        this_process = _new_process_manager(platform)
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": _AUGUST}}
+        )
+        platform.listed = False
+        platform.single_read["expiration"] = _JULY
+
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"name": "alpha-v3"}}
+        )
+
+        assert platform.put_bodies[-1]["expiration"] == _AUGUST
+        assert platform.committed["expiration"] == _AUGUST
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stored_record_updates",
+        [[_AUGUST], [_AUGUST, _SEPTEMBER]],
+        ids=["one-write", "a-second-write-of-the-same-field"],
+    )
+    async def test_a_field_only_the_row_shows_is_not_sent_back_once_the_single_read_shows_it(
+        self, stored_record_updates
+    ):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        del platform.single_read["expiration"]
+        platform.committed["expiration"] = _JULY
+        this_process = _new_process_manager(platform)
+        for expiration in stored_record_updates:
+            await this_process.update_subscription(
+                {"subscription_id": "jM7ZM42", "subscription_data": {"expiration": expiration}}
+            )
+        platform.listed = False
+        platform.single_read["expiration"] = _JULY
+
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {"name": "alpha-v3"}}
+        )
+
+        assert platform.put_bodies[-1]["expiration"] == stored_record_updates[-1]
+        assert platform.committed["expiration"] == stored_record_updates[-1]
+
+
+def _stores_links_it_is_sent(platform: _LaggingSingleReadPlatform) -> None:
+    from src.revenium_mcp_server.common.update_configs import SUBSCRIPTION_LINK_IDS
+
+    put = platform.update_subscription
+
+    async def _put(subscription_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        for read_field, write_field in SUBSCRIPTION_LINK_IDS.items():
+            if write_field in body:
+                platform.committed[read_field] = [
+                    {"id": link_id, "label": f"Linked {link_id}"} for link_id in body[write_field]
+                ]
+        return await put(subscription_id, body)
+
+    platform.update_subscription = _put
+
+
+class TestALinkListTheRowDoesNotGiveAsAnArray:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "read_field, write_field, link_id",
+        [
+            ("credentials", "credentialIds", "Cr3d1Ab"),
+            ("namedOrganizations", "namedOrganizationIds", "Org9xYz"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "listed_as",
+        [{"id": "Cr3d1Ab", "label": "Existing credential"}, "Cr3d1Ab", 1, None],
+        ids=["object", "string", "number", "null"],
+    )
+    async def test_falls_back_and_keeps_the_link_this_process_made(
+        self, read_field, write_field, link_id, listed_as
+    ):
+        platform = _LaggingSingleReadPlatform(_LAGGING_STORED)
+        _stores_links_it_is_sent(platform)
+        this_process = _new_process_manager(platform)
+        await this_process.update_subscription(
+            {"subscription_id": "jM7ZM42", "subscription_data": {write_field: [link_id]}}
+        )
+        platform.listed_as = {read_field: listed_as}
+
+        with _warnings_logged() as warnings:
+            await this_process.update_subscription(
+                {"subscription_id": "jM7ZM42", "subscription_data": {"name": "alpha-v3"}}
+            )
+
+        assert platform.single_read[read_field] == []
+        assert platform.put_bodies[-1][write_field] == [link_id]
+        assert any(
+            f"its list row does not give the {write_field} the update derives from {read_field}"
+            in warning
+            for warning in warnings
+        )
+
+
+class TestThePreviewShowsTheBodyTheUpdateSends:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("listed", [True, False], ids=["stored-record", "single-read"])
+    async def test_in_both_paths(self, listed):
+        platform = _LaggingSingleReadPlatform(_LINKED_STORED, listed=listed)
+        platform.committed["expiration"] = _JULY
+
+        preview_body, sent = await _preview_then_update(platform, {"name": "alpha-v3"})
+
+        assert preview_body == sent
+        assert sent["expiration"] == (_JULY if listed else "2028-06-30T23:59:59Z")
+        assert sent["credentialIds"] == ["Cr3d1Ab"]
+
+
+class TestAListCallMeetingARateLimit:
+    """A 429 with a stated wait holds the whole host for that key, the update's own PUT included."""
+
+    @staticmethod
+    def _platform_answering_the_list_with_a_wait(sent: List[str]) -> ReveniumClient:
+        import httpx
+
+        from src.revenium_mcp_server.auth import AuthConfig
+
+        client = ReveniumClient(
+            auth_config=AuthConfig(
+                api_key="subscription-list-lockout-key-7678",
+                team_id="JMwaj9y",
+                base_url="https://api.lockout.invalid",
+                timeout=5.0,
+                max_retries=3,
+            )
+        )
+
+        async def _answer(method: str, url: str, **_: Any) -> httpx.Response:
+            sent.append(f"{method} {url}")
+            request = httpx.Request(method, url)
+            if method == "GET" and url.endswith("/subscriptions"):
+                return httpx.Response(
+                    429, text="Too many requests, retry after 42 seconds.", request=request
+                )
+            return httpx.Response(200, json=_LAGGING_STORED, request=request)
+
+        client.client.request = AsyncMock(side_effect=_answer)
+        return client
+
+    @pytest.mark.asyncio
+    async def test_the_update_is_refused_with_the_wait_and_nothing_is_sent(self, lockout_clock):
+        sent: List[str] = []
+        manager = _new_process_manager(self._platform_answering_the_list_with_a_wait(sent))
+
+        with patch("src.revenium_mcp_server.client.asyncio.sleep", new_callable=AsyncMock):
+            with pytest.raises(ToolError) as refusal:
+                await manager.update_subscription(
+                    {"subscription_id": "jM7ZM42", "subscription_data": {"name": "alpha-v3"}}
+                )
+
+        assert refusal.value.message == (
+            "Failed to update subscription: The Revenium platform asked this API key to wait "
+            "42 seconds before its next request (HTTP 429). Wait 42 seconds, then try again."
+        )
+        assert [call.split(" ")[0] for call in sent] == ["GET", "GET"]

@@ -1770,7 +1770,7 @@ TOOL_WRITES_ACCEPTED = [
         "create",
         "teams",
         {"resource_data": {"name": "Platform"}},
-        ({"name": "Platform", "teamId": "team_1"},),
+        ({"name": "Platform", "tenantId": "tenant_1", "teamId": "team_1"},),
         'Teams created successfully:\n\n{\n  "id": "r1"\n}',
     ),
     (

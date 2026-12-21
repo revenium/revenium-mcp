@@ -52,6 +52,13 @@ from ..introspection.metadata import ToolCapability, ToolType
 from ..log_context import redact_secret_fields
 from ..nlp.credential_nlp_processor import CredentialIntent, CredentialNLPProcessor
 from ..common.security_utils import obfuscate_credentials_list, obfuscate_credential_data
+from ..common.credential_external_fields import (
+    EXTERNAL_FIELDS_ON_UPDATE,
+    PLATFORM_MASK_PREFIX,
+    refuse_masked_create_values,
+    stored_fields_to_resend,
+    without_unchanged_external_fields,
+)
 from .credential_business_handler import CredentialBusinessHandler
 from .credential_documentation_handler import CredentialDocumentationHandler
 from .unified_tool_base import ToolBase
@@ -78,7 +85,6 @@ _CREDENTIAL_BY_ORGANIZATION_FILTER_MAP: Dict[str, str] = {
     "sort": "sort",
 }
 
-_MASKED_VALUE_PREFIX = "..."
 _CREATE_CONFIRMED_KEY = "create_confirmed"
 
 
@@ -150,7 +156,7 @@ def _shown_secret(sent_secret: Any, returned: Dict[str, Any]) -> Optional[str]:
     secret = returned.get("externalSecret")
     if not isinstance(secret, str) or not secret:
         return None
-    if secret != sent_secret and secret.startswith(_MASKED_VALUE_PREFIX):
+    if secret != sent_secret and secret.startswith(PLATFORM_MASK_PREFIX):
         return None
     return secret
 
@@ -419,11 +425,11 @@ class SubscriberCredentialsManagement(ToolBase):
                 },
                 "externalId": {
                     "type": "string",
-                    "description": "External credential identifier - required for create",
+                    "description": f"External credential identifier - required for create. {EXTERNAL_FIELDS_ON_UPDATE}",
                 },
                 "externalSecret": {
                     "type": "string",
-                    "description": "Secret/password for the credential - required for create",
+                    "description": f"Secret/password for the credential - required for create. {EXTERNAL_FIELDS_ON_UPDATE}",
                 },
                 # Optional credential fields
                 "name": {
@@ -1066,6 +1072,7 @@ class SubscriberCredentialsManagement(ToolBase):
 
         # The execution path may run a failed call again with these same arguments.
         credential_data = dict(credential_data)
+        refuse_masked_create_values(credential_data)
 
         if "subscriber_email" in credential_data:
             credential_data["subscriberId"] = await self._resolve_for_create(
@@ -1233,6 +1240,7 @@ class SubscriberCredentialsManagement(ToolBase):
                     ],
                     "example_partial": {"label": "New Label"},
                     "example_multiple": {"label": "New Label", "externalId": "new_key_123"},
+                    "external_fields": EXTERNAL_FIELDS_ON_UPDATE,
                 },
             )
 
@@ -1255,8 +1263,10 @@ class SubscriberCredentialsManagement(ToolBase):
                     ],
                 )
 
+            credential_data = without_unchanged_external_fields(credential_data, current_credential)
+
             # Step 2: Start with current data and apply updates (merge pattern)
-            merged_data = current_credential.copy()
+            merged_data = stored_fields_to_resend(current_credential)
 
             # Step 3: Apply field transformations for user-friendly field names
             converted_updates = {}
@@ -1293,7 +1303,7 @@ class SubscriberCredentialsManagement(ToolBase):
 
             # Ensure critical fields are present for UPDATE operations
             # These fields are required by the API even for partial updates
-            required_for_api = ["subscriberId", "organizationId", "externalId", "externalSecret"]
+            required_for_api = ["subscriberId", "organizationId", "externalId"]
             for field in required_for_api:
                 if field not in merged_data or merged_data[field] is None:
                     logger.warning(f"Required field '{field}' is missing or null in merged data")
@@ -1498,7 +1508,7 @@ class SubscriberCredentialsManagement(ToolBase):
                     "create": {"credential_data": "dict", "dry_run": "bool"},
                     "update": {
                         "credential_id": "str",
-                        "credential_data": "dict",
+                        "credential_data": f"dict. {EXTERNAL_FIELDS_ON_UPDATE}",
                     },
                     "delete": {"credential_id": "str"},
                 },

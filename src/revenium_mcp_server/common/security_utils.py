@@ -95,10 +95,14 @@ def sanitize_text_for_logging(text: str) -> str:
 # CORE OBFUSCATION FUNCTIONS
 # =============================================================================
 
+OBFUSCATION_VISIBLE_CHARS = 5
+OBFUSCATION_MASK_CHAR = "*"
+
+
 def obfuscate_sensitive_string(
     value: Union[str, None],
-    visible_chars: int = 5,
-    mask_char: str = "*"
+    visible_chars: int = OBFUSCATION_VISIBLE_CHARS,
+    mask_char: str = OBFUSCATION_MASK_CHAR
 ) -> str:
     """Obfuscate a sensitive string by showing only the last N characters.
 
@@ -152,6 +156,23 @@ def obfuscate_sensitive_string(
     visible_portion = value_str[-visible_chars:]
 
     return masked_portion + visible_portion
+
+
+def has_obfuscated_shape(
+    value: Any, visible_chars: int = OBFUSCATION_VISIBLE_CHARS, mask_char: str = OBFUSCATION_MASK_CHAR
+) -> bool:
+    """Whether ``value`` is a non-empty output ``obfuscate_sensitive_string`` can give with these arguments.
+
+    That function masks the whole of an input no longer than ``visible_chars``, and keeps
+    the last ``visible_chars`` characters of a longer one as they are. So its outputs are
+    exactly: ``mask_char`` alone, repeated at most ``visible_chars`` times; or ``mask_char``
+    repeated at least once followed by exactly ``visible_chars`` characters of any kind,
+    ``mask_char`` included.
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    masked_length = len(value) - visible_chars if len(value) > visible_chars else len(value)
+    return value[:masked_length] == mask_char * masked_length
 
 
 def obfuscate_credential_data(credential: dict, fields_to_obfuscate: Optional[list] = None) -> dict:

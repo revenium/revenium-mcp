@@ -14,6 +14,7 @@ from src.revenium_mcp_server.client import ReveniumClient
 from src.revenium_mcp_server.common.error_handling import ToolError
 from src.revenium_mcp_server.common.partial_update_handler import PartialUpdateHandler
 from src.revenium_mcp_server.common.update_configs import UpdateConfigs
+from tests.unit._helpers_subscription_list import subscription_list_page
 
 
 class RecordingClient:
@@ -37,6 +38,11 @@ class RecordingClient:
     async def _put(self, resource_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         self.put_bodies.append((resource_id, body))
         return {"id": resource_id, **body}
+
+    async def get_subscriptions(
+        self, page: int = 0, size: int = 20, **filters: Any
+    ) -> Dict[str, Any]:
+        return subscription_list_page([self._stored], filters.get("query"))
 
     def __getattr__(self, name: str):
         if name.startswith("get_") and name.endswith("_by_id"):
