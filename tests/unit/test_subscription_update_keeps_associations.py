@@ -20,6 +20,7 @@ from src.revenium_mcp_server.tools_decomposed.subscription_management import (
     SubscriptionManager,
 )
 from tests.unit.test_partial_update_stale_read import LaggingClient
+from tests.unit._helpers_subscription_list import serve_subscription_list
 
 SUBSCRIPTION_ID = "jM7wnmB"
 CREDENTIAL_ID = "3ByzZRb"
@@ -62,6 +63,7 @@ def _client(stored: Dict[str, Any]) -> MagicMock:
     client = MagicMock()
     client.team_id = "JMwaj9y"
     client.get_subscription_by_id = AsyncMock(return_value=stored)
+    serve_subscription_list(client, [stored])
 
     async def _answer(subscription_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         return {
@@ -234,6 +236,37 @@ class TestALinkChangeSurvivesALaggingRead:
         self, new_links
     ):
         client = _LinkingClient(_stored_subscription())
+        config = UpdateConfigs.create_subscriptions_config(client)
+        handler = PartialUpdateHandler()
+
+        await handler.update_with_merge(
+            SUBSCRIPTION_ID, {"credentialIds": new_links}, config
+        )
+        await handler.update_with_merge(SUBSCRIPTION_ID, {"name": "renamed"}, config)
+
+        assert client.sent_bodies[1]["credentialIds"] == new_links
+        assert [c["id"] for c in client.committed["credentials"]] == new_links
+
+
+class _IdlessListLinkingClient(_LinkingClient):
+    """Its subscription list shows each credential without the id the update needs."""
+
+    async def get_subscriptions(
+        self, page: int = 0, size: int = 20, **filters: Any
+    ) -> Dict[str, Any]:
+        answer = await super().get_subscriptions(page, size, **filters)
+        for row in answer["_embedded"]["subscriptionResourceList"]:
+            row["credentials"] = [
+                {"label": link["label"]} for link in row.get("credentials") or []
+            ]
+        return answer
+
+
+class TestALinkChangeSurvivesAListWithoutLinkIds:
+    @pytest.mark.asyncio
+    async def test_a_rename_right_after_a_link_change_keeps_that_change(self):
+        new_links = [CREDENTIAL_ID, "o41Yn0r"]
+        client = _IdlessListLinkingClient(_stored_subscription())
         config = UpdateConfigs.create_subscriptions_config(client)
         handler = PartialUpdateHandler()
 

@@ -4,11 +4,13 @@ This module defines the configuration objects used by PartialUpdateHandler
 for each resource type in the Revenium Platform API.
 """
 
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping
 
 from ..api_field_mapper import APIFieldMapper
 from ..client import ReveniumClient
+from .current_subscription import read_current_subscription
 from .error_handling import create_structured_validation_error
 from .partial_update_handler import FieldTransformers, UpdateConfig
 
@@ -234,27 +236,30 @@ class UpdateConfigs:
         if owner_id:
             default_fields["ownerId"] = owner_id
 
+        field_transformations: Dict[str, Dict[str, Any]] = {
+            "owner": {"ownerId": FieldTransformers.extract_owner_id},
+            "team": {"teamId": FieldTransformers.reference_to_id},
+            "client": {
+                "subscriberId": FieldTransformers.object_to_id,
+                "clientEmailAddress": FieldTransformers.extract_label,
+            },
+            "organization": {"organizationId": FieldTransformers.object_to_id},
+            "product": {"productId": FieldTransformers.object_to_id},
+            **{
+                read_field: {write_field: FieldTransformers.objects_array_to_ids}
+                for read_field, write_field in SUBSCRIPTION_LINK_IDS.items()
+            },
+        }
         return UpdateConfig(
             resource_type="subscription",
-            get_method=client.get_subscription_by_id,
+            get_method=partial(
+                read_current_subscription, client, field_transformations=field_transformations
+            ),
             update_method=client.update_subscription,
             id_field="id",
             required_fields=["name"],
             default_fields=default_fields,
-            field_transformations={
-                "owner": {"ownerId": FieldTransformers.extract_owner_id},
-                "team": {"teamId": FieldTransformers.reference_to_id},
-                "client": {
-                    "subscriberId": FieldTransformers.object_to_id,
-                    "clientEmailAddress": FieldTransformers.extract_label,
-                },
-                "organization": {"organizationId": FieldTransformers.object_to_id},
-                "product": {"productId": FieldTransformers.object_to_id},
-                **{
-                    read_field: {write_field: FieldTransformers.objects_array_to_ids}
-                    for read_field, write_field in SUBSCRIPTION_LINK_IDS.items()
-                },
-            },
+            field_transformations=field_transformations,
             derived_field_dependencies={"clientEmailAddress": "subscriberId"},
             written_through_aliases=list(SUBSCRIPTION_LINK_IDS),
         )

@@ -11,7 +11,12 @@ from typing import Any, Dict, List, Optional
 
 from ..client import ReveniumClient
 from ..common.error_handling import ErrorCodes, ToolError
-from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
+from ..common.platform_paging import (
+    PLATFORM_MAX_PAGE_SIZE,
+    is_last_page,
+    listed_rows,
+    page_info,
+)
 from ..common.tool_surface import tool_call
 
 _TOOL = "manage_usage_meters"
@@ -46,38 +51,19 @@ def _lookup_failed(reason: str) -> ToolError:
     )
 
 
-def _page_info(response: Dict[str, Any]) -> Dict[str, Any]:
-    page_info = response.get("page")
-    return page_info if isinstance(page_info, dict) else {}
-
-
 def _rows(response: Dict[str, Any]) -> List[Dict[str, Any]]:
-    embedded = response.get("_embedded")
-    if isinstance(embedded, dict):
-        listed = [rows for rows in embedded.values() if isinstance(rows, list)]
-        if listed:
-            return listed[0]
-    data = response.get("data")
-    if isinstance(data, list):
-        return data
-    if _page_info(response).get("totalElements") == 0:
-        return []
-    raise _lookup_failed(
-        "the usage meter list came back in a shape this server does not read"
-    )
-
-
-def _is_last_page(response: Dict[str, Any], page: int, row_count: int) -> bool:
-    total_pages = _page_info(response).get("totalPages")
-    if isinstance(total_pages, int):
-        return page + 1 >= total_pages
-    return row_count < PLATFORM_MAX_PAGE_SIZE
+    rows = listed_rows(response)
+    if rows is None:
+        raise _lookup_failed(
+            "the usage meter list came back in a shape this server does not read"
+        )
+    return rows
 
 
 def _refuse_rows_missed(
     by_id: Dict[str, Dict[str, Any]], last_response: Dict[str, Any]
 ) -> None:
-    total = _page_info(last_response).get("totalElements")
+    total = page_info(last_response).get("totalElements")
     if isinstance(total, int) and len(by_id) < total:
         raise _lookup_failed(
             f"the list reported {total} usage meters but {len(by_id)} were read, "
@@ -93,7 +79,7 @@ async def read_existing_usage_meters(client: ReveniumClient) -> ExistingUsageMet
         )
         rows = _rows(response)
         by_id.update({row["id"]: row for row in rows if isinstance(row.get("id"), str)})
-        if _is_last_page(response, page, len(rows)):
+        if is_last_page(response, page, len(rows), PLATFORM_MAX_PAGE_SIZE):
             _refuse_rows_missed(by_id, response)
             return ExistingUsageMeters(by_id)
     checked = _LOOKUP_MAX_PAGES * PLATFORM_MAX_PAGE_SIZE

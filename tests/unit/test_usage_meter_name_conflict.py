@@ -251,6 +251,22 @@ class TestCreateOfAnExistingName:
         assert "shape this server does not read" in refused.message
         client.create_metering_element_definition.assert_not_awaited()
 
+    @pytest.mark.parametrize("malformed_row", ["ByMEyoB", None], ids=["string", "null"])
+    async def test_a_list_with_a_row_that_is_not_an_object_refuses_instead_of_creating(
+        self, malformed_row
+    ):
+        client = _platform([], answer=EXISTING_ELEMENT)
+        client.get_metering_element_definitions = AsyncMock(
+            return_value=_page([_copy(TEMPLATE_ELEMENT), malformed_row])
+        )
+
+        refused = await _refusal(client, "create", DUPLICATE_CREATE)
+
+        assert "the usage meter list came back in a shape this server does not read" in (
+            refused.message
+        )
+        client.create_metering_element_definition.assert_not_awaited()
+
     async def test_a_list_that_shifted_while_paged_refuses_instead_of_creating(self):
         client = _platform([], answer=EXISTING_ELEMENT)
         shifted = _page([_copy(TEMPLATE_ELEMENT)], number=0, total_pages=1)

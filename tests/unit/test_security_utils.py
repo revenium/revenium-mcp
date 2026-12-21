@@ -1,9 +1,15 @@
 """Tests for common/security_utils.py — sensitive data obfuscation and sanitization."""
 
+from itertools import product
+
+import pytest
 
 from src.revenium_mcp_server.common.security_utils import (
+    OBFUSCATION_MASK_CHAR,
+    OBFUSCATION_VISIBLE_CHARS,
     get_sensitive_field_patterns,
     get_sensitive_text_patterns,
+    has_obfuscated_shape,
     obfuscate_sensitive_string,
     obfuscate_credential_data,
     obfuscate_credentials_list,
@@ -11,6 +17,45 @@ from src.revenium_mcp_server.common.security_utils import (
     sanitize_for_logging,
     _get_default_sensitive_fields,
 )
+
+
+class TestHasObfuscatedShape:
+    """BACK-7728: tell an obfuscated display form from a real value a caller sends."""
+
+    def test_every_obfuscated_output_has_the_shape(self):
+        for value in ["a", "abcde", "abcdef", "...9c2e", "s3cr3t-ACME-0042", "ends-with***", "*"]:
+            assert has_obfuscated_shape(obfuscate_sensitive_string(value)), value
+
+    def test_asterisks_not_leading_do_not_have_the_shape(self):
+        assert not has_obfuscated_shape("pa**word-0042")
+        assert not has_obfuscated_shape("trailing***")
+
+    def test_a_leading_asterisk_run_followed_by_more_than_five_characters_does_not_have_the_shape(self):
+        assert not has_obfuscated_shape("*abcdef")
+        assert not has_obfuscated_shape("***YOUR_API_KEY***")
+
+    def test_non_strings_and_empty_values_do_not_have_the_shape(self):
+        assert not has_obfuscated_shape(None)
+        assert not has_obfuscated_shape("")
+        assert not has_obfuscated_shape(12345)
+
+    def test_the_shape_is_exactly_the_set_of_display_outputs(self):
+        alphabet = ("a", ".", OBFUSCATION_MASK_CHAR)
+        strings = [
+            "".join(chars)
+            for length in range(1, OBFUSCATION_VISIBLE_CHARS + 4)
+            for chars in product(alphabet, repeat=length)
+        ]
+        outputs = {obfuscate_sensitive_string(value) for value in strings}
+
+        for candidate in strings:
+            assert has_obfuscated_shape(candidate) == (candidate in outputs), candidate
+
+    @pytest.mark.parametrize(
+        "real_value", ["**A9!", "*x", "a*b", "pa**word-0042", "***YOUR_API_KEY***"]
+    )
+    def test_a_real_value_the_display_cannot_produce_does_not_have_the_shape(self, real_value):
+        assert not has_obfuscated_shape(real_value)
 
 
 # ---------------------------------------------------------------------------

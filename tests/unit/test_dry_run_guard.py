@@ -52,12 +52,6 @@ REFUSAL_PHRASE = "the dry_run request was refused and nothing was sent or change
 assert DRY_RUN_REFUSED == REFUSAL_PHRASE
 WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-EMPTY_LISTS: Dict[str, Any] = {
-    "/profitstream/v2/api/metering-element-definitions": {
-        "page": {"number": 0, "size": 100, "totalPages": 0, "totalElements": 0}
-    },
-}
-
 RECORD: Dict[str, Any] = {
     "id": "x1",
     "name": "n",
@@ -73,6 +67,17 @@ RECORD: Dict[str, Any] = {
     "domains": [],
     "verifiedDomains": [],
     "marketplaceNames": [],
+}
+
+
+LIST_ANSWERS: Dict[str, Any] = {
+    "/profitstream/v2/api/metering-element-definitions": {
+        "page": {"number": 0, "size": 100, "totalPages": 0, "totalElements": 0}
+    },
+    "/profitstream/v2/api/subscriptions": {
+        "_embedded": {"subscriptionResourceList": [{**RECORD, "id": "sub1"}]},
+        "page": {"number": 0, "size": 100, "totalPages": 1, "totalElements": 1},
+    },
 }
 
 
@@ -111,7 +116,7 @@ def platform(monkeypatch) -> PlatformRecorder:
         if threading.get_ident() != test_thread:
             return await real_request(self, method, url, *args, **kwargs)
         recorder.calls.append((method.upper(), str(url)))
-        body = EMPTY_LISTS.get(httpx.URL(str(url)).path, RECORD)
+        body = LIST_ANSWERS.get(httpx.URL(str(url)).path, RECORD)
         return httpx.Response(200, json=body, request=httpx.Request(method, url))
 
     monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)

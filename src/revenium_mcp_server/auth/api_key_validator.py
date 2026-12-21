@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from typing import Literal
+from typing import Literal, Optional
 
 import httpx
 from cachetools import TTLCache
@@ -79,6 +79,35 @@ class ApiKeyIdentity(BaseModel):
     email: str
     roles: list[str]
     scope_from_prefix: Literal["WRITE", "READ", "METERING", "UNKNOWN"]
+
+
+_KEY_STATE_REFUSALS: tuple[tuple[str, str, type[ApiKeyValidationError]], ...] = (
+    ("suspended", "api key is suspended", KeySuspendedError),
+    ("expired", "api key has expired", KeyExpiredError),
+    ("scope", "insufficient api key scope", InsufficientScopeError),
+)
+
+
+def _users_me_key_refusal(platform_text: str) -> Optional[type[ApiKeyValidationError]]:
+    """The key failure a /users/me 403 names, matched by one bare word.
+
+    Valid only for /users/me, where every 403 is about the key, so the word alone
+    tells the key's state.
+    """
+    text = platform_text.lower()
+    return next((error for word, _, error in _KEY_STATE_REFUSALS if word in text), None)
+
+
+def key_state_refusal(platform_text: str) -> Optional[type[ApiKeyValidationError]]:
+    """The key failure a 403 from any other endpoint names, or None.
+
+    Matches only the platform's own key-state texts ('API key is suspended',
+    'API key has expired', 'Insufficient API key scope'), case-insensitively, so a
+    role refusal that merely contains 'scope', 'expired' or 'suspended' (such as
+    "outside the scope of your role") is not read as a key failure.
+    """
+    text = platform_text.lower()
+    return next((error for _, phrase, error in _KEY_STATE_REFUSALS if phrase in text), None)
 
 
 def _strip_bearer(token: str) -> str:
@@ -263,17 +292,13 @@ class ApiKeyValidator:
             logger.info("API-key validation 401 for key_fingerprint={}", fp)
             raise InvalidTokenError(_INVALID_KEY_MESSAGE)
         if status == 403:
-            body = resp.text.lower()
             # Cap the reflected body so an oversized or sensitive 403 payload
             # cannot bloat exception messages or crash dumps.
             detail = resp.text[:512]
             logger.info("API-key validation 403 for key_fingerprint={}", fp)
-            if "suspended" in body:
-                raise KeySuspendedError(detail)
-            if "expired" in body:
-                raise KeyExpiredError(detail)
-            if "scope" in body:
-                raise InsufficientScopeError(detail)
+            key_refusal = _users_me_key_refusal(resp.text)
+            if key_refusal is not None:
+                raise key_refusal(detail)
             # Live-pinned semantics: the platform answers malformed,
             # well-formed-but-unknown, metering-format and empty keys alike with
             # a generic 403 "Forbidden" envelope. A 403 carrying none of the

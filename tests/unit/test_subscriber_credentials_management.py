@@ -4,11 +4,16 @@ Tests handle_action routing, unknown action error, API error mapping,
 and the CredentialsHierarchyManager validation logic.
 """
 
+from functools import partial
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 from mcp.types import TextContent
 
+from src.revenium_mcp_server.common import security_utils
+from src.revenium_mcp_server.common.credential_external_fields import without_unchanged_external_fields
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
+from src.revenium_mcp_server.common.security_utils import OBFUSCATION_VISIBLE_CHARS
 
 
 @pytest.fixture
@@ -791,3 +796,292 @@ class TestCreatePreviewHeading:
             "**Credential create preview (dry run): not valid; nothing was created**"
         )
         assert "completed successfully" not in text
+
+
+_STORED_EXTERNAL_ID_MASK = "...9c2e"
+_STORED_SECRET = "s3cr3t-ACME-0042"
+_MASK_REFUSAL = "looks like the masked form this server shows instead of the real value"
+
+
+def _credential_as_the_platform_answers() -> dict:
+    """A credential as GET /v2/api/credentials/{id} answers: external ID masked, secret in full."""
+    return {
+        "id": "cred_A",
+        "label": "Key A",
+        "name": "Key A",
+        "externalId": _STORED_EXTERNAL_ID_MASK,
+        "externalSecret": _STORED_SECRET,
+        "subscriber": {"id": "sub_1"},
+        "organization": {"id": "org_1"},
+        "teamId": "team_1",
+        "subscriptions": [{"id": "subn_1"}],
+        "resourceType": "credential",
+        "created": "2026-12-18T10:00:00Z",
+        "updated": "2026-12-18T10:00:00Z",
+        "_links": {"self": {"href": "/v2/api/credentials/cred_A"}},
+    }
+
+
+class TestUpdateWithTheExternalFieldsTheServerShows:
+    """BACK-7728: values copied from a read must not replace the real external ID or secret."""
+
+    @staticmethod
+    def _client(cred_tool):
+        client = cred_tool.client
+        client.team_id = "team_1"
+        client.get_credential_by_id = AsyncMock(return_value=_credential_as_the_platform_answers())
+        client.update_credential = AsyncMock(
+            side_effect=lambda _id, payload: {**_credential_as_the_platform_answers(), **payload}
+        )
+        return client
+
+    @staticmethod
+    async def _shown_record(cred_tool, client) -> dict:
+        return await cred_tool._get_credential({"credential_id": "cred_A"}, client=client)
+
+    @staticmethod
+    async def _update(cred_tool, credential_data: dict):
+        return await cred_tool.handle_action(
+            "update", {"credential_id": "cred_A", "credential_data": credential_data}
+        )
+
+    @staticmethod
+    def _sent(client) -> dict:
+        return client.update_credential.call_args[0][1]
+
+    @pytest.mark.asyncio
+    async def test_the_shown_record_sent_back_whole_keeps_the_external_id_and_sends_no_secret(
+        self, cred_tool
+    ):
+        client = self._client(cred_tool)
+        shown = await self._shown_record(cred_tool, client)
+        assert shown["externalId"] == "**.9c2e"
+        assert shown["externalSecret"] == "***********-0042"
+
+        result = await self._update(cred_tool, {**shown, "name": "Key A renamed"})
+
+        sent = self._sent(client)
+        assert sent["externalId"] == _STORED_EXTERNAL_ID_MASK
+        assert "externalSecret" not in sent
+        assert sent["name"] == "Key A renamed"
+        assert "completed successfully" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_only_the_shown_external_id_keeps_the_stored_one(self, cred_tool):
+        client = self._client(cred_tool)
+        shown = await self._shown_record(cred_tool, client)
+
+        await self._update(cred_tool, {"externalId": shown["externalId"]})
+
+        sent = self._sent(client)
+        assert sent["externalId"] == _STORED_EXTERNAL_ID_MASK
+        assert "externalSecret" not in sent
+
+    @pytest.mark.asyncio
+    async def test_only_the_shown_secret_is_not_sent(self, cred_tool):
+        client = self._client(cred_tool)
+        shown = await self._shown_record(cred_tool, client)
+
+        await self._update(cred_tool, {"externalSecret": shown["externalSecret"]})
+
+        assert "externalSecret" not in self._sent(client)
+
+    @pytest.mark.asyncio
+    async def test_the_platform_mask_of_the_stored_external_id_keeps_it(self, cred_tool):
+        client = self._client(cred_tool)
+
+        await self._update(cred_tool, {"externalId": _STORED_EXTERNAL_ID_MASK, "name": "B"})
+
+        assert self._sent(client)["externalId"] == _STORED_EXTERNAL_ID_MASK
+
+    @pytest.mark.parametrize(
+        "field, masked_looking",
+        [
+            ("externalId", "**.ffff"),
+            ("externalId", "...ffff"),
+            ("externalSecret", "***********-9999"),
+            ("externalSecret", "*****"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_leading_asterisk_run_with_at_most_five_after_or_three_dots_with_at_most_four_after_that_does_not_match_is_refused_and_nothing_sent(
+        self, cred_tool, field, masked_looking
+    ):
+        client = self._client(cred_tool)
+
+        with pytest.raises(ToolError) as exc:
+            await self._update(cred_tool, {field: masked_looking})
+
+        refusal = exc.value
+        assert refusal.error_code == ErrorCodes.INVALID_VALUE
+        assert refusal.field == f"credential_data.{field}"
+        assert _MASK_REFUSAL in refusal.message
+        assert "could replace the real" in refusal.message
+        assert "Nothing was sent." in refusal.message
+        assert any(f"leave {field} out to keep the stored one" in s for s in refusal.suggestions)
+        assert masked_looking not in _rendered(refusal)
+        client.update_credential.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_real_new_external_id_and_secret_are_sent(self, cred_tool):
+        client = self._client(cred_tool)
+
+        await self._update(
+            cred_tool, {"externalId": "ak_live_new_7f3a", "externalSecret": "new-secret-0099"}
+        )
+
+        sent = self._sent(client)
+        assert sent["externalId"] == "ak_live_new_7f3a"
+        assert sent["externalSecret"] == "new-secret-0099"
+
+    @pytest.mark.asyncio
+    async def test_a_name_only_update_sends_no_secret(self, cred_tool):
+        client = self._client(cred_tool)
+
+        await self._update(cred_tool, {"name": "Key A renamed"})
+
+        sent = self._sent(client)
+        assert "externalSecret" not in sent
+        assert sent["externalId"] == _STORED_EXTERNAL_ID_MASK
+
+    @pytest.mark.parametrize(
+        "real_secret",
+        [
+            "pa**word-with-stars-0042",
+            "*leading-star-then-more-than-five",
+            "trailing-stars***",
+            "**A9!",
+            "...abcd",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_real_secret_the_display_cannot_produce_is_sent(self, cred_tool, real_secret):
+        client = self._client(cred_tool)
+
+        await self._update(cred_tool, {"externalSecret": real_secret})
+
+        assert self._sent(client)["externalSecret"] == real_secret
+
+
+class TestCreateWithAMaskedLookingExternalField:
+    """BACK-7728: a create would store the masked text as the real value."""
+
+    SENT = {
+        "label": "New Key",
+        "subscriberId": "sub_1",
+        "organizationId": "org_1",
+        "externalId": "ak_live_7f3a9c2e",
+        "externalSecret": "s3cr3t-ACME-0042",
+    }
+
+    @pytest.mark.parametrize(
+        "field, masked_looking",
+        [("externalId", "**.9c2e"), ("externalId", "...9c2e"), ("externalSecret", "***********-0042")],
+    )
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @pytest.mark.asyncio
+    async def test_a_masked_looking_value_is_refused_before_anything_is_sent(
+        self, cred_tool, field, masked_looking, dry_run
+    ):
+        cred_tool.client.team_id = "team_1"
+        cred_tool.client.create_credential = AsyncMock()
+
+        with pytest.raises(ToolError) as exc:
+            await cred_tool.handle_action(
+                "create",
+                {"credential_data": {**self.SENT, field: masked_looking}, "dry_run": dry_run},
+            )
+
+        assert exc.value.field == f"credential_data.{field}"
+        assert _MASK_REFUSAL in exc.value.message
+        assert "would store the masked text" in exc.value.message
+        cred_tool.client.create_credential.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_real_values_still_create(self, cred_tool):
+        cred_tool.client.team_id = "team_1"
+        cred_tool.client.create_credential = AsyncMock(
+            return_value={
+                "id": "new_1",
+                "label": "New Key",
+                "subscriber": {"id": "sub_1"},
+                "organization": {"id": "org_1"},
+                "externalSecret": "s3cr3t-ACME-0042",
+            }
+        )
+
+        result = await cred_tool.handle_action("create", {"credential_data": dict(self.SENT)})
+
+        assert "Credential create completed successfully" in result[0].text
+        assert cred_tool.client.create_credential.call_args[0][0]["externalId"] == "ak_live_7f3a9c2e"
+
+    @pytest.mark.asyncio
+    async def test_a_real_secret_starting_with_three_dots_still_creates(self, cred_tool):
+        cred_tool.client.team_id = "team_1"
+        cred_tool.client.create_credential = AsyncMock(
+            return_value={
+                "id": "new_1",
+                "label": "New Key",
+                "subscriber": {"id": "sub_1"},
+                "organization": {"id": "org_1"},
+                "externalSecret": "...abcd",
+            }
+        )
+
+        result = await cred_tool.handle_action(
+            "create", {"credential_data": {**self.SENT, "externalSecret": "...abcd"}}
+        )
+
+        assert "Credential create completed successfully" in result[0].text
+        assert cred_tool.client.create_credential.call_args[0][0]["externalSecret"] == "...abcd"
+
+
+class TestValidateWithAMaskedLookingExternalField:
+    @pytest.mark.asyncio
+    async def test_create_validation_reports_it_as_an_error(self, cred_tool):
+        result = await cred_tool.documentation_handler.validate_credential_data(
+            {
+                "credential_data": {**TestCreateWithAMaskedLookingExternalField.SENT, "externalId": "**.9c2e"},
+                "operation_type": "create",
+            }
+        )
+
+        assert result["valid"] is False
+        assert any(_MASK_REFUSAL in error for error in result["errors"])
+
+    @pytest.mark.asyncio
+    async def test_update_validation_warns_that_only_the_shown_form_is_kept(self, cred_tool):
+        result = await cred_tool.documentation_handler.validate_credential_data(
+            {"credential_data": {"externalSecret": "***********-0042"}, "operation_type": "update"}
+        )
+
+        assert result["valid"] is True
+        assert any(
+            "keeps the stored value when this is the form shown for it" in warning
+            for warning in result["warnings"]
+        )
+
+
+class TestTheUpdateKeepsWhatTheReadPathShows:
+    """BACK-7728: the update recognises whatever form the read path's obfuscation gives a stored value."""
+
+    STORED_RECORDS = [
+        _credential_as_the_platform_answers(),
+        {"externalId": "...9", "externalSecret": "abc"},
+        {"externalId": "...*x*y", "externalSecret": "pa**word-0042"},
+        {"externalId": "ak_live_7f3a9c2e", "externalSecret": "...abcd"},
+    ]
+
+    @pytest.mark.parametrize("stored", STORED_RECORDS)
+    @pytest.mark.parametrize("visible_chars", [OBFUSCATION_VISIBLE_CHARS, 4, 8])
+    def test_every_obfuscated_field_of_the_read_is_unchanged(self, monkeypatch, stored, visible_chars):
+        monkeypatch.setattr(
+            security_utils,
+            "obfuscate_sensitive_string",
+            partial(security_utils.obfuscate_sensitive_string, visible_chars=visible_chars),
+        )
+        shown = security_utils.obfuscate_credential_data(stored)
+        obfuscated = {field: shown[field] for field in shown if shown[field] != stored[field]}
+        assert obfuscated
+
+        assert without_unchanged_external_fields(obfuscated, stored) == {}

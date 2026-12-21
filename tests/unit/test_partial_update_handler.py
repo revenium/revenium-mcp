@@ -4,6 +4,7 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock
 
+from src.revenium_mcp_server.common import partial_update_handler
 from src.revenium_mcp_server.common.partial_update_handler import (
     FieldTransformers,
     UpdateConfig,
@@ -309,12 +310,12 @@ class TestUpdateWithMerge:
         assert "id" not in update_args[0][1]
 
     @pytest.mark.asyncio
-    async def test_timeout_raises_tool_error(self):
+    async def test_timeout_raises_tool_error(self, monkeypatch):
         async def slow_get(resource_id):
             await asyncio.sleep(100)
 
         handler = PartialUpdateHandler()
-        handler._operation_timeout = 0.01  # Very short timeout
+        monkeypatch.setattr(partial_update_handler, "UPDATE_CALL_TIMEOUT_SECONDS", 0.01)
 
         config = UpdateConfig(
             resource_type="product",
@@ -322,7 +323,7 @@ class TestUpdateWithMerge:
             update_method=AsyncMock(),
         )
 
-        with pytest.raises(ToolError, match="timed out"):
+        with pytest.raises(ToolError, match="timed out after 0.01 seconds"):
             await handler.update_with_merge("123", {"name": "x"}, config)
 
     @pytest.mark.asyncio

@@ -41,6 +41,7 @@ from tests.unit._helpers_product_hierarchy import (
     valid_product_data,
     valid_subscription_data,
 )
+from tests.unit._helpers_subscription_list import serve_subscription_list
 
 DRY_RUN_AND_LIVE = (True, False)
 
@@ -304,6 +305,7 @@ def _subscription_platform() -> MagicMock:
     client = MagicMock()
     client.team_id = "JMwaj9y"
     client.get_subscription_by_id = AsyncMock(return_value=dict(STORED_SUBSCRIPTION))
+    serve_subscription_list(client, [STORED_SUBSCRIPTION])
     client.create_subscription = AsyncMock(return_value={"id": "new"})
     client.get_product_by_id = AsyncMock(return_value={"id": "jM7k9yK"})
 

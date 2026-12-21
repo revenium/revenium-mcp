@@ -30,9 +30,10 @@ assert RECENT_WRITE_MAX_CHAIN >= 2
 class _Write(NamedTuple):
     """A baseline read value of a field, then each value the platform is known to have stored for it.
 
-    A known stored value is one this process sent, or one the platform's answer
-    or a read back showed instead. After a collapse the baseline is the last
-    value a read was seen to catch up to.
+    A known stored value is one this process sent, one the platform's answer
+    or a read back showed instead, or one the stored record read before the
+    write showed. After a collapse the baseline is the last value a read was
+    seen to catch up to.
     """
 
     values: Tuple[Any, ...]
@@ -67,8 +68,18 @@ class _Write(NamedTuple):
         if self.caught_up(read_value):
             return _Write((self.latest, value), written_at)
         if any(shows_written_value(read_value, known) for known in self.values):
-            return _Write(capped(self.values + (value,)), written_at)
+            return self.followed_by(value, written_at)
         return _Write((read_value, value), written_at)
+
+    def followed_by(self, value: Any, written_at: float) -> "_Write":
+        """This chain with a new write and no read to judge it by, so nothing it holds is dropped."""
+        return _Write(capped(self.values + (value,)), written_at)
+
+    def preceded_by(self, stored_earlier: Any) -> "_Write":
+        """This chain with a value the platform stored before its latest one, unless it holds it already."""
+        if any(shows_written_value(stored_earlier, known) for known in self.values):
+            return self
+        return _Write(capped(self.values[:-1] + (stored_earlier, self.latest)), self.written_at)
 
 
 def capped(values: Tuple[Any, ...]) -> Tuple[Any, ...]:
@@ -76,6 +87,23 @@ def capped(values: Tuple[Any, ...]) -> Tuple[Any, ...]:
     if len(values) <= RECENT_WRITE_MAX_CHAIN:
         return values
     return values[:1] + values[-(RECENT_WRITE_MAX_CHAIN - 1):]
+
+
+def _chain_with_write(
+    earlier: Optional[_Write],
+    field: str,
+    value: Any,
+    read_before: Mapping[str, Any],
+    stored: Mapping[str, Any],
+    written_at: float,
+) -> _Write:
+    if field in read_before:
+        if earlier is None:
+            return _Write((read_before[field], value), written_at)
+        return earlier.extended(read_before[field], value, written_at)
+    if earlier is None:
+        return _Write((stored[field], value), written_at)
+    return earlier.followed_by(value, written_at)
 
 
 WrittenFields = Dict[str, _Write]
@@ -194,28 +222,41 @@ class RecentWrites:
         record: str,
         fields: Mapping[str, Any],
         read_before: Mapping[str, Any],
+        stored_record: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        """Record the values the platform stored for fields the read an update merged onto names.
+        """Record the values the platform stored for fields either read taken before the write names.
 
         The latest value of a field's chain is what the platform stored, whether
         that is the value sent or another one its answer or a read back showed,
         so a later stale read is overlaid with what is stored, never a value it replaced.
 
-        A field sent under a request-only name (``parentId`` beside the stored
-        ``parent``) cannot be told stale from changed elsewhere, so it is not kept.
+        ``read_before`` is the read a later update may be given again, so it
+        stays the baseline of every field it names, and only it can show a
+        chain caught up. ``stored_record``, the stored record read before the
+        write when there is one, can show a value stored after that read; it is
+        kept as an earlier stored value, so a lagging read catching up to it is
+        still stale. For a field only the stored record names, its value there is
+        the baseline of a new chain, and an existing chain keeps every value.
+
+        A field sent under a request-only name that neither read shows
+        (``parentId`` beside the stored ``parent``) cannot be told stale from
+        changed elsewhere, so it is not kept.
         """
-        named = {field: value for field, value in fields.items() if field in read_before}
+        stored = stored_record if stored_record is not None else {}
+        named = {
+            field: value
+            for field, value in fields.items()
+            if field in read_before or field in stored
+        }
         if scope is None or not named:
             return
         written_at = self._clock()
         entry = self._live_entry(scope, record)
         for field, value in named.items():
-            earlier = entry.get(field)
-            entry[field] = (
-                earlier.extended(read_before[field], value, written_at)
-                if earlier is not None
-                else _Write((read_before[field], value), written_at)
-            )
+            write = _chain_with_write(entry.get(field), field, value, read_before, stored, written_at)
+            if field in stored:
+                write = write.preceded_by(stored[field])
+            entry[field] = write
         self._written.put(scope, record, entry)
 
     def known_values(
