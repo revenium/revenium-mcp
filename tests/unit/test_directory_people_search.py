@@ -206,8 +206,9 @@ class TestRefusals:
 
         assert refused.value.error_code == ErrorCodes.API_AUTHORIZATION
         guidance = " ".join([refused.value.message, *refused.value.suggestions])
-        assert "administrator and Read Only logins" in guidance
-        assert "Department Admin or Member login is refused" in guidance
+        assert "Administrator and Read Only logins search the whole team" in guidance
+        assert "a Department Admin finds only people whose primary department is one they administer" in guidance
+        assert "a Member login is refused" in guidance
 
     @pytest.mark.asyncio
     async def test_a_team_not_found_points_at_the_team(self, search, client):

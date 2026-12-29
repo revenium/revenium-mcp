@@ -429,10 +429,10 @@ class TierValidator:
 
                 if unit_amount is None and flat_amount is None:
                     raise ValidationError(
-                        message="Tier must have either unit_amount or flat_amount (or both). Use unit_amount for per-unit pricing (e.g., per API call) or flat_amount for one-time fees (e.g., setup costs).",
+                        message="Tier must have either unit_amount or flat_amount (or both).",
                         field=f"tier[{i}]",
                         value="Missing both unit_amount and flat_amount",
-                        expected="At least one pricing field: unit_amount (per-unit price) or flat_amount (one-time fee)",
+                        expected="At least one pricing field: unit_amount or flat_amount",
                     )
 
                 # Validate amounts if provided
@@ -804,136 +804,3 @@ class RatingAggregationValidator:
                 )
 
         return validated_aggs
-
-
-class ProductValidationEngine:
-    """Main validation engine for complete product validation."""
-
-    @staticmethod
-    def validate_complete_product(product_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate complete product structure with all nested components."""
-        errors = []
-
-        # Validate basic product fields
-        try:
-            ProductValidator.validate_product_name(product_data.get("name"))
-        except ValidationError as e:
-            errors.append(e)
-
-        try:
-            ProductValidator.validate_product_version(product_data.get("version"))
-        except ValidationError as e:
-            errors.append(e)
-
-        # Validate email notifications
-        try:
-            ProductValidator.validate_email_list(
-                product_data.get("notification_addresses_on_invoice", []),
-                "notification_addresses_on_invoice",
-            )
-        except ValidationError as e:
-            errors.append(e)
-
-        # Validate ID lists
-        for field in ["source_ids", "sla_ids", "custom_pricing_rule_ids", "metering_models"]:
-            try:
-                ProductValidator.validate_id_list(product_data.get(field, []), field)
-            except ValidationError as e:
-                errors.append(e)
-
-        # Validate tags
-        try:
-            ProductValidator.validate_tags(product_data.get("tags", []))
-        except ValidationError as e:
-            errors.append(e)
-
-        # Validate plan structure
-        plan_data = product_data.get("plan")
-        if not plan_data:
-            errors.append(
-                ValidationError(
-                    message="Product plan is required",
-                    field="plan",
-                    expected="Valid plan object",
-                    suggestion="Add a plan configuration with type, name, and currency",
-                    example={
-                        "plan": {
-                            "type": "SUBSCRIPTION",
-                            "name": "Basic Plan",
-                            "currency": "USD",
-                            "period": "MONTH",
-                            "tiers": [
-                                {"name": "Standard Tier", "up_to": None, "unit_amount": "0.01"}
-                            ],
-                        }
-                    },
-                )
-            )
-        else:
-            try:
-                PlanValidator.validate_plan_structure(plan_data)
-
-                # Validate nested components
-                if "tiers" in plan_data:
-                    TierValidator.validate_tiers_list(plan_data["tiers"])
-
-                if "elements" in plan_data and plan_data["elements"]:
-                    ElementValidator.validate_elements_list(plan_data["elements"])
-
-                if "setup_fees" in plan_data and plan_data["setup_fees"]:
-                    SetupFeeValidator.validate_setup_fees_list(plan_data["setup_fees"])
-
-                if "rating_aggregations" in plan_data and plan_data["rating_aggregations"]:
-                    RatingAggregationValidator.validate_rating_aggregations_list(
-                        plan_data["rating_aggregations"]
-                    )
-
-            except ValidationError as e:
-                errors.append(e)
-
-        # If there are validation errors, combine them
-        if errors:
-            error_messages = [f"{e.details.get('field', 'unknown')}: {e.message}" for e in errors]
-            raise ValidationError(
-                message=f"Product validation failed with {len(errors)} errors: {'; '.join(error_messages)}",
-                field="product",
-                expected="Valid product structure",
-            )
-
-        return product_data
-
-    @staticmethod
-    def validate_product_for_api(product_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate product data specifically for API submission."""
-        # First run complete validation
-        validated_data = ProductValidationEngine.validate_complete_product(product_data)
-
-        # Additional API-specific validations
-        plan = validated_data["plan"]
-
-        # Ensure subscription plans have required fields
-        if plan.get("type") == "SUBSCRIPTION":
-            if not plan.get("period"):
-                raise ValidationError(
-                    message="Subscription plans must specify a billing period",
-                    field="plan.period",
-                    expected=f"One of: {', '.join([p.value for p in BillingPeriod])}",
-                )
-
-        # Ensure at least one tier exists (either in plan.tiers or in rating aggregations)
-        plan_tiers = plan.get("tiers", [])
-        rating_aggregations = plan.get("rating_aggregations", [])
-
-        has_plan_tiers = plan_tiers and len(plan_tiers) > 0
-        has_rating_agg_tiers = any(
-            ra.get("tiers") and len(ra.get("tiers", [])) > 0 for ra in rating_aggregations
-        )
-
-        if not has_plan_tiers and not has_rating_agg_tiers:
-            raise ValidationError(
-                message="Plan must have at least one pricing tier (either in plan.tiers or in rating aggregations)",
-                field="plan.tiers",
-                expected="List with at least one tier, or rating aggregations with tiers",
-            )
-
-        return validated_data

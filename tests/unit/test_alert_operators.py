@@ -217,20 +217,24 @@ class TestAdvertisedLists:
         for alternative in COMPARISON_OPERATORS:
             assert alternative in operators_section
 
-    def test_alert_schema_capabilities_mirror_the_platform(self):
-        from revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
+    @pytest.mark.asyncio
+    async def test_the_alerts_tool_text_names_the_windows_of_each_kind(self):
+        from revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 
-        capabilities = AlertSchemaDiscovery.__new__(
-            AlertSchemaDiscovery
-        ).get_capabilities()
-        operators = capabilities["operators"]
+        text = await AlertManagement()._build_enhanced_capabilities_text(None)
 
-        assert operators["threshold_operators"] == list(COMPARISON_OPERATORS)
-        assert operators["relative_change_operators"] == list(CHANGE_OPERATORS)
-        # "all" also carries filter operators, which are a separate vocabulary;
-        # what matters is that no refused operatorType appears in it.
-        assert set(ACCEPTED_OPERATORS) <= set(operators["all"])
-        assert not set(REJECTED_OPERATORS) & set(operators["all"])
+        assert (
+            "## **Available Windows** (periodDuration)\n"
+            "- **THRESHOLD**, dataSource SDK: FIFTEEN_MINUTES, THIRTY_MINUTES, ONE_HOUR, "
+            "TWELVE_HOURS, DAILY, WEEKLY, MONTHLY, THIRTY_DAYS, QUARTERLY\n"
+            "- **THRESHOLD**, dataSource PROVIDER: DAILY, WEEKLY, MONTHLY\n"
+            "- **CUMULATIVE_USAGE**, dataSource SDK: DAILY, WEEKLY, MONTHLY, QUARTERLY\n"
+            "- **CUMULATIVE_USAGE**, dataSource PROVIDER: DAILY, WEEKLY, MONTHLY, QUARTERLY\n"
+            "- **RELATIVE_CHANGE**, dataSource SDK: FIFTEEN_MINUTES, THIRTY_MINUTES, ONE_HOUR, "
+            "TWELVE_HOURS, DAILY, WEEKLY, MONTHLY, THIRTY_DAYS, QUARTERLY\n"
+            "\n"
+            "With periodDuration, a new alert that leaves dataSource out takes the SDK windows.\n"
+        ) in text
 
     def test_detection_rule_operators_exclude_the_symbolic_exact_match(self):
         """"==" / "!=" are the symbolic spelling of the refused operators."""

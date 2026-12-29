@@ -3,7 +3,7 @@
 This module consolidates enhanced_product_tools.py + product_tools.py into a single
 tool with internal composition, following the proven alert/customer/source management template.
 
-Given the complexity of product tools (1400+ lines with extensive validation, NLP,
+Given the complexity of product tools (1400+ lines with extensive validation,
 templates, etc.), this consolidation preserves all functionality while eliminating
 the dual-layer delegation pattern.
 """
@@ -12,6 +12,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
@@ -46,8 +47,11 @@ from ..common.error_handling import (
 )
 from ..common.pagination_performance import validate_pagination_with_performance
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
+from ..common.money import render_exact_dollars
+from ..common.one_line import stored_name
 from ..common.partial_update_handler import PartialUpdateHandler
 from ..common.dry_run_guard import dry_run_requested
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
 from ..common.subscription_dates import refuse_unsendable_create_dates
 from ..common.team_reference import with_team_reference_as_team_id
 from ..common.validation import SAFE_INT_MAX
@@ -55,6 +59,11 @@ from ..common.ucm_config import log_ucm_status
 from ..common.update_configs import UpdateConfigFactory
 from ..config_store import get_config_value
 from ..models import BillingPeriod
+from ..product_validation_engine import (
+    charges_a_recurring_fee,
+    plan_charge_amount,
+    plan_charge_exemption,
+)
 from ..plan_contract import platform_plan_currencies
 from ..hierarchy import (
     get_cross_tier_validator,
@@ -92,6 +101,23 @@ SUPPORTED_PRODUCT_FILTER_KEYS = ("name",)
 # with pages still outstanding, the result is flagged rather than presented as
 # complete.
 _NAME_FILTER_SCAN_MAX_PAGES = 10
+
+# ProductResource on hypercurrent develop marks subscriptionCount and
+# subscriptionAllowMidPeriodCancellation hidden, so no published contract lists them,
+# yet every product read from dev carries both and every create and update body
+# carries subscriptionAllowMidPeriodCancellation (APIFieldMapper.map_product_fields).
+PRODUCT_FIELDS = ResourceFields(
+    "a product",
+    "ProductResource",
+    contract_omits=("subscriptionAllowMidPeriodCancellation", "subscriptionCount"),
+    tool_aliases=APIFieldMapper.PRODUCT_FIELD_MAPPING,
+)
+
+_PLAN_LEVEL_FIELDS_NOTE = (
+    "Setup fees, rating aggregations and metering elements belong inside `plan`, as "
+    "`plan.setupFees`, `plan.ratingAggregations` and `plan.elements`; a product has none "
+    "of them at its top level."
+)
 
 _PRODUCT_SEARCH_EXAMPLES = {
     "server_side_search": "list(query='API')",
@@ -404,10 +430,8 @@ def _refuse_dry_run_on_quick_creates(action: str, arguments: Dict[str, Any]) -> 
 def _create_input_mode(arguments: Dict[str, Any]) -> str:
     """Name the create input mode a preview was built from."""
     has_data = bool(arguments.get("product_data") or arguments.get("resource_data"))
-    if arguments.get("description"):
-        return "hybrid (description plus product_data)" if has_data else "natural language"
     if has_data:
-        return "structured"
+        return "structured, with a description" if arguments.get("description") else "structured"
     return "name only (auto-generated)"
 
 
@@ -418,14 +442,6 @@ def _subscription_organization(subscription: Dict[str, Any]) -> str:
         label = organization.get("label") or organization.get("name")
         return f"{label} ({organization['id']})" if label else str(organization["id"])
     return str(subscription.get("organizationId") or "N/A")
-
-
-@dataclass(frozen=True)
-class CreatePayload:
-    """The body a products create sends, and what the answer must tell the caller about it."""
-
-    body: Dict[str, Any]
-    notes: Tuple[str, ...] = ()
 
 
 def _plan_with_one_aggregation_key(product_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -461,6 +477,19 @@ def _raise_if_validation_failed(
     )
 
 
+def _create_product_data(arguments: Dict[str, Any]) -> Tuple[str, Any]:
+    """The container a product create reads, `product_data` unless it is empty, and its data."""
+    container = "product_data" if arguments.get("product_data") else "resource_data"
+    return container, arguments.get(container) or {}
+
+
+def _refuse_unknown_create_fields(arguments: Dict[str, Any]) -> Any:
+    """Return a create's product data, refusing it when it names a field a product does not have."""
+    container, product_data = _create_product_data(arguments)
+    PRODUCT_FIELDS.refuse_unknown(product_data, container=container)
+    return product_data
+
+
 def _refuse_invalid_update_fields(product_data: Dict[str, Any]) -> None:
     """Refuse an update field the platform would reject, before the product is read."""
     from ..product_validation_engine import ProductValidationEngine
@@ -474,49 +503,96 @@ def _refuse_invalid_update_fields(product_data: Dict[str, Any]) -> None:
     )
 
 
-def _refuse_unsupported_plan_period(product_data: Dict[str, Any]) -> None:
-    """Refuse a plan period the platform would reject, before any lookup or request."""
+def _refuse_invalid_sent_plan(
+    product_data: Dict[str, Any], fix: str = "Fix each plan field listed above as its Fix line says"
+) -> None:
+    """Refuse a plan period or charge the platform would reject or misbill, before any lookup or request."""
     from ..product_validation_engine import ProductValidationEngine
 
     _raise_if_validation_failed(
-        ProductValidationEngine.validate_plan_period_for_mcp(product_data),
-        suggestions=["Set plan.period to one of the periods listed above"],
+        ProductValidationEngine.validate_sent_plan_for_mcp(product_data), suggestions=[fix]
     )
 
 
-def _drop_aggregations_without_an_element(parsed_data: Dict[str, Any]) -> Optional[str]:
-    """Remove description-derived usage aggregations the platform refuses.
+_DESCRIPTION_IS_TEXT_ONLY = (
+    "A description is stored as the product's description text; it never sets a price or a name."
+)
 
-    The description parser turns phrases such as "per call" into rating
-    aggregations with no elementDefinitionId, and the platform refuses those
-    with "Invalid JSON format - plan.ratingAggregations[0].elementDefinitionId".
-    Returns the note the answer carries when any were removed.
-    """
-    plan = parsed_data.get("plan")
-    if not isinstance(plan, dict):
-        return None
-    dropped: List[str] = []
-    for key in APIFieldMapper.RATING_AGGREGATION_KEYS:
-        aggregations = plan.get(key)
-        if not isinstance(aggregations, list):
-            continue
-        kept = [a for a in aggregations if isinstance(a, dict) and a.get("elementDefinitionId")]
-        dropped += [
-            str(a.get("name", "usage")) if isinstance(a, dict) else "usage"
-            for a in aggregations
-            if a not in kept
-        ]
-        plan[key] = kept
-    if not dropped:
-        return None
-    return (
-        f"Usage billing was not set up: the description asks for per-use billing "
-        f"({', '.join(dropped)}) but names no metering element, so the product bills "
-        f"only its plan tiers. To bill per use, add plan.ratingAggregations entries that "
-        f'each carry an elementDefinitionId from get_usage_meters(action="list"), '
-        f'using manage_products(action="update").'
+_CREATE_FROM_FIELDS_STEP = (
+    "To create the product, send the amounts as fields: the recurring fee as "
+    "product_data.plan.charge with plan.period, and a setup fee in plan.setupFees as "
+    "{name, type, flatAmount}. " + _DESCRIPTION_IS_TEXT_ONLY
+)
+
+_PRICED_PRODUCT_EXAMPLE = json.dumps(
+    {
+        "name": "Premium API",
+        "description": "Premium API access",
+        "version": "1.0.0",
+        "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+        "plan": {
+            "type": "SUBSCRIPTION",
+            "name": "Premium API Plan",
+            "currency": "USD",
+            "period": "MONTH",
+            "charge": 99,
+            "tiers": [],
+        },
+    }
+)
+
+
+def _refuse_description_as_price_or_name(product: Dict[str, Any], description: str) -> None:
+    if not isinstance(product.get("plan"), dict):
+        message = (
+            "A description does not set a price or a name, so nothing was sent: it is stored as "
+            "the product's description text. Send the price as product_data.plan, with type, "
+            "name, currency, period, charge (the recurring fee billed each period) and tiers: []"
+        )
+    elif not product.get("name"):
+        message = (
+            "A description does not name the product, so nothing was sent: it is stored as "
+            "the product's description text. Send the name as product_data.name or name"
+        )
+    else:
+        return
+    raise create_structured_validation_error(
+        message=message,
+        field="description",
+        value=description,
+        suggestions=[
+            f"product_data={_PRICED_PRODUCT_EXAMPLE}",
+            'A setup fee goes in plan.setupFees, for example [{"name": "Setup Fee", '
+            '"type": "SUBSCRIPTION", "flatAmount": 100}]',
+            "A per-use price goes in plan.ratingAggregations entries that each carry a name and "
+            'an elementDefinitionId from get_usage_meters(action="list")',
+        ],
+        examples={
+            "description_with_a_priced_plan": 'manage_products(action="create", name="Premium API", description="Premium API access", product_data={"version": "1.0.0", "paymentSource": "INVOICE_ONLY_NO_PAYMENT", "plan": {"type": "SUBSCRIPTION", "name": "Premium API Plan", "currency": "USD", "period": "MONTH", "charge": 99, "tiers": []}})',
+        },
     )
 
+
+def _product_data_with_top_level_fields(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """The product data a create and validate read: the top-level name and description folded into it."""
+    product_data = dict(_refuse_unknown_create_fields(arguments))
+    name = arguments.get("name")
+    if product_data and name and not product_data.get("name"):
+        product_data["name"] = name
+    description = arguments.get("description")
+    if description:
+        product_data = _described_product(description, product_data)
+    return product_data
+
+
+def _described_product(description: str, product_data: Dict[str, Any]) -> Dict[str, Any]:
+    """The product a create with a description sends: the description is its text, never its price or name."""
+    product = {**product_data, "description": product_data.get("description") or description}
+    _refuse_description_as_price_or_name(product, description)
+    return product
+
+
+_FREE_BASE_TIER = {"name": "Base Tier", "up_to": None, "unit_amount": "0.00"}
 
 _PRICING_MODELS =("subscription", "usage_based")
 _SETUP_FEE_TYPES = ("per_subscription", "per_customer")
@@ -614,6 +690,97 @@ def _apply_draft_defaults(product_data: Dict[str, Any]) -> None:
     _fold_source_id_spellings(product_data)
     if product_data.get("published") is None:
         product_data["published"] = False
+
+
+_CURRENCY_SYMBOLS = {"USD": "$", "EUR": "€", "GBP": "£"}
+
+
+def _money_in_words(amount: Decimal, currency: Any) -> str:
+    whole = amount == amount.to_integral_value()
+    shown = f"{amount:.{0 if whole else 2}f}"
+    symbol = _CURRENCY_SYMBOLS.get(str(currency))
+    return f"{symbol}{shown}" if symbol else f"{shown} {currency}"
+
+
+def _detected_price(amount: float) -> str:
+    return render_exact_dollars(amount, min_decimals=0 if amount == int(amount) else 2)
+
+
+def _charge_in_words(plan: Dict[str, Any], money: str) -> Optional[str]:
+    """The sentence stating the plan's charge, or None when its period count is not a positive whole number."""
+    period = str(plan.get("period"))
+    if period.startswith("TEST_"):
+        return f"Charge: {money} on the test period {period}."
+    count = plan.get("periodCount")
+    count = 1 if count is None else count
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        return None
+    unit = period.lower()
+    cadence = f"per {unit}" if count == 1 else f"every {count} {unit}s"
+    return f"Billed price: {money} {cadence}, the plan's recurring charge."
+
+
+def _lists_no_source(product: Dict[str, Any]) -> bool:
+    """True only when the product lists its sources, as sourceIds or sources, and the list is empty."""
+    listed = [product[key] for key in ("sourceIds", "sources") if isinstance(product.get(key), list)]
+    return bool(listed) and not any(listed)
+
+
+_TIER_FLAT_AMOUNT_IS_NO_FEE = (
+    "The plan has no positive charge, so the platform bills no recurring fee for it: a flat "
+    "amount in plan.tiers is not billed as one. A recurring price goes in plan.charge."
+)
+
+
+def _has_a_flat_amount(tier: Any) -> bool:
+    if not isinstance(tier, dict):
+        return False
+    try:
+        return Decimal(str(APIFieldMapper.map_tier_fields(tier).get("flatAmount") or 0)) != 0
+    except InvalidOperation:
+        return False
+
+
+def _tier_fee_notes(product: Any) -> Tuple[str, ...]:
+    """The note for a plan whose tiers carry a flat amount while no positive charge prices it, in either spelling."""
+    plan = product.get("plan") if isinstance(product, dict) else None
+    if not isinstance(plan, dict) or plan_charge_amount(plan.get("charge")):
+        return ()
+    tiers = plan.get("tiers")
+    if isinstance(tiers, list) and any(_has_a_flat_amount(tier) for tier in tiers):
+        return (_TIER_FLAT_AMOUNT_IS_NO_FEE,)
+    return ()
+
+
+def _billing_notes(product: Dict[str, Any]) -> Tuple[str, ...]:
+    """The recurring price a product's plan.charge bills, in words, or the tier note when it has none; product is in the platform's field names."""
+    plan = product.get("plan")
+    if not isinstance(plan, dict):
+        return ()
+    amount = plan_charge_amount(plan.get("charge"))
+    if not amount:
+        return _tier_fee_notes(product)
+    money = _money_in_words(amount, plan.get("currency"))
+    if not charges_a_recurring_fee(plan):
+        return (
+            f"The charge of {money} is not invoiced on a schedule: the plan's period is "
+            f"{plan.get('period')}.",
+        )
+    charge = _charge_in_words(plan, money)
+    notes = [charge] if charge else []
+    if _lists_no_source(product):
+        notes.append(
+            "The platform bills a subscription period only for a product with at least one "
+            "source, and this product has none: pass sourceIds in product_data, or after the "
+            f"create run {public_tool_for('manage_products', 'update')}(action=\"update\", "
+            'product_id=..., product_data={"sourceIds": ["<source id>"]}) with a source id '
+            'from get_sources(action="list").'
+        )
+    return tuple(notes)
+
+
+def _notes_text(notes: Sequence[str]) -> str:
+    return "".join(f"**Note:** {note}\n\n" for note in notes)
 
 
 def _describe_source(source: Dict[str, Any]) -> str:
@@ -850,201 +1017,28 @@ class ProductManager:
             },
         }
 
-    async def create_product(
-        self, arguments: Dict[str, Any], enhancement_processor: Any = None
-    ) -> Dict[str, Any]:
-        """Enhanced create with unified progressive complexity + NLP support."""
-        payload = await self.prepare_create_payload(arguments, enhancement_processor)
+    async def create_product(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Create a product from structured data, its description stored as text."""
+        body = await self.prepare_create_payload(arguments)
 
         # Create product using validated data
-        logger.info(f"Creating product via API: {payload.body.get('name')}")
-        result = await self.client.create_product(payload.body)
+        logger.info(f"Creating product via API: {body.get('name')}")
+        result = await self.client.create_product(body)
         logger.info(f"Product created successfully with ID: {result.get('id', 'unknown')}")
 
         return {
             "action": "create",
             "data": result,
-            "notes": list(payload.notes),
+            "notes": list(_billing_notes(result)),
             "metadata": {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             },
         }
 
-    async def prepare_create_payload(
-        self, arguments: Dict[str, Any], enhancement_processor: Any = None
-    ) -> CreatePayload:
+    async def prepare_create_payload(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Build and validate the body create would send; reads, never writes."""
-        # Handle both field names for backward compatibility
-        product_data = dict(arguments.get("product_data") or arguments.get("resource_data") or {})
-        description = arguments.get("description")
-        name = arguments.get("name")
-        auto_generate = arguments.get("auto_generate", True)
-        notes: List[str] = []
+        product_data = self.build_create_body(arguments)
 
-        # UNIFIED PROGRESSIVE COMPLEXITY: Handle multiple input modes
-        if description:
-            # Mode 2: Natural Language - Use existing NLP parsing logic
-            if enhancement_processor and enhancement_processor.nlp_processor:
-                parsed_data = enhancement_processor.nlp_processor.parse_product_request(description)
-            else:
-                # Fallback: simple parsing without NLP processor
-                import re
-
-                description_lower = description.lower()
-                if "api" in description_lower:
-                    name = "API Service"
-                elif "subscription" in description_lower or "plan" in description_lower:
-                    name = "Subscription Plan"
-                else:
-                    words = re.findall(r"\b[A-Za-z][A-Za-z]+\b", description)
-                    if len(words) >= 2:
-                        name = " ".join(words[:3]).title()
-                    else:
-                        name = "Custom Product"
-
-                parsed_data = {
-                    "name": name,
-                    "description": f"Product for {name}",
-                    "version": "1.0.0",
-                    "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
-                    "plan": {
-                        "type": "SUBSCRIPTION",
-                        "name": f"{name} Plan",
-                        "currency": "USD",
-                        "period": "MONTH",
-                        "tiers": [{"name": "Base Tier", "up_to": None, "unit_amount": "0.00"}],
-                    },
-                }
-
-            # Handle empty name from NLP processor
-            name = parsed_data.get("name")
-            if not name or name.strip() == "":
-                import re
-
-                description_lower = description.lower()
-                if "chatbot" in description_lower:
-                    parsed_data["name"] = "Phase 1B validation chatbot"
-                elif "api" in description_lower:
-                    parsed_data["name"] = "API Service"
-                elif "subscription" in description_lower or "plan" in description_lower:
-                    parsed_data["name"] = "Subscription Plan"
-                else:
-                    words = re.findall(r"\b[A-Za-z][A-Za-z]+\b", description)
-                    if len(words) >= 2:
-                        parsed_data["name"] = " ".join(words[:3]).title()
-                    else:
-                        parsed_data["name"] = "Custom Product"
-
-            # Ensure plan name is populated
-            if "plan" in parsed_data and (
-                not parsed_data["plan"].get("name") or parsed_data["plan"]["name"].strip() == ""
-            ):
-                parsed_data["plan"]["name"] = f"{parsed_data['name']} Plan"
-
-            usage_note = _drop_aggregations_without_an_element(parsed_data)
-            if usage_note and "plan" not in product_data:
-                notes.append(usage_note)
-
-            # Mode 3: Hybrid - Merge with any provided resource_data (user override)
-            product_data = {**parsed_data, **product_data}
-
-            # Enhanced setup fee validation and processing
-            if "setupFees" in product_data and product_data["setupFees"]:
-                setup_fee_data = product_data["setupFees"][0]
-                validation_result = (
-                    enhancement_processor._validate_setup_fee_configuration(setup_fee_data)
-                    if enhancement_processor
-                    else None
-                )
-
-                if validation_result and not validation_result["valid"]:
-                    suggestions = (
-                        enhancement_processor._generate_setup_fee_suggestions(description)
-                        if enhancement_processor
-                        else []
-                    )
-                    error_message = (
-                        f"Setup fee validation failed: {'; '.join(validation_result['errors'])}"
-                    )
-                    if validation_result["warnings"]:
-                        error_message += f" Warnings: {'; '.join(validation_result['warnings'])}"
-
-                    raise create_structured_validation_error(
-                        message=error_message,
-                        field="setupFees",
-                        value=setup_fee_data,
-                        suggestions=suggestions[:3]
-                        + [
-                            "Use get_examples() to see valid setup fee configurations",
-                            "Check setup fee type and amount formatting",
-                            "Verify setup fee business logic requirements",
-                        ],
-                        examples={
-                            "valid_setup_fees": [
-                                {"name": "Setup Fee", "type": "SUBSCRIPTION", "flatAmount": 50.00},
-                                {
-                                    "name": "Customer Setup",
-                                    "type": "ORGANIZATION",
-                                    "flatAmount": 100.00,
-                                },
-                            ],
-                            "setup_fee_types": [
-                                "SUBSCRIPTION (per subscription)",
-                                "ORGANIZATION (per customer)",
-                            ],
-                            "business_logic": "Setup fees are charged once based on type",
-                            "product_lifecycle": "PRODUCT LIFECYCLE: Setup fees affect initial billing and customer onboarding",
-                            "migration_notice": "UPDATED: Use 'flatAmount' instead of 'amount', 'currency' field no longer used",
-                        },
-                    )
-
-                # Use enhanced setup fee data
-                if validation_result:
-                    product_data["setupFees"][0] = validation_result["enhanced_data"]
-
-            # Remove internal guidance fields from NLP processing
-            product_data = {k: v for k, v in product_data.items() if not k.startswith("_")}
-
-        elif not product_data and name and auto_generate:
-            # Mode 1: Simple auto-generation from name only
-            product_data = {
-                "name": name,
-                "description": f"Product for {name}",
-                "version": "1.0.0",
-                "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
-                "plan": {
-                    "type": "SUBSCRIPTION",
-                    "name": f"{name} Plan",
-                    "currency": "USD",
-                    "period": "MONTH",
-                    "tiers": [{"name": "Base Tier", "up_to": None, "unit_amount": "0.00"}],
-                },
-            }
-
-        elif not product_data:
-            raise create_structured_missing_parameter_error(
-                parameter_name="product_data or description",
-                action="create product",
-                examples={
-                    "structured_mode": "create(resource_data={'name': 'API Access Plan', 'description': 'Premium API access'})",
-                    "natural_language_mode": "create(description='Premium API access plan with 10000 requests per month for $99')",
-                    "hybrid_mode": "create(resource_data={'name': 'Custom'}, description='Enterprise features')",
-                    "required_fields": ["name", "description"],
-                    "product_lifecycle": "PRODUCT LIFECYCLE: Product creation establishes the foundation for billing and subscriptions",
-                },
-            )
-
-        _apply_draft_defaults(product_data)
-
-        # Add system-managed fields
-        if "teamId" not in product_data:
-            product_data["teamId"] = self.client.team_id
-        if "ownerId" not in product_data:
-            owner_id = get_config_value("REVENIUM_OWNER_ID")
-            if owner_id:
-                product_data["ownerId"] = owner_id
-
-        # Validate product data before API call
         from ..product_validation_engine import ProductValidationEngine
 
         logger.info(f"Validating product data for creation: {product_data.get('name', 'Unknown')}")
@@ -1067,7 +1061,52 @@ class ProductManager:
         )
 
         logger.info("Product data validation successful - ready for API call")
-        return CreatePayload(body=product_data, notes=tuple(notes))
+        return product_data
+
+    def build_create_body(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """The body create would send, before its validation; the validate action checks this same body."""
+        product_data = _product_data_with_top_level_fields(arguments)
+        name = arguments.get("name")
+        auto_generate = arguments.get("auto_generate", True)
+
+        if not product_data and name and auto_generate:
+            # Auto-generate a product from its name only
+            product_data = {
+                "name": name,
+                "description": f"Product for {name}",
+                "version": "1.0.0",
+                "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+                "plan": {
+                    "type": "SUBSCRIPTION",
+                    "name": f"{name} Plan",
+                    "currency": "USD",
+                    "period": "MONTH",
+                    "tiers": [dict(_FREE_BASE_TIER)],
+                },
+            }
+
+        elif not product_data:
+            raise create_structured_missing_parameter_error(
+                parameter_name="product_data",
+                action="create product",
+                examples={
+                    "structured_mode": "create(product_data={'name': 'Premium API', 'description': 'Premium API access', 'version': '1.0.0', 'paymentSource': 'INVOICE_ONLY_NO_PAYMENT', 'plan': {'type': 'SUBSCRIPTION', 'name': 'Premium API Plan', 'currency': 'USD', 'period': 'MONTH', 'charge': 99, 'tiers': []}})",
+                    "description": _DESCRIPTION_IS_TEXT_ONLY,
+                    "required_fields": ["name", "description", "version", "paymentSource", "plan"],
+                    "product_lifecycle": "PRODUCT LIFECYCLE: Product creation establishes the foundation for billing and subscriptions",
+                },
+            )
+
+        _apply_draft_defaults(product_data)
+
+        # Add system-managed fields
+        if "teamId" not in product_data:
+            product_data["teamId"] = self.client.team_id
+        if "ownerId" not in product_data:
+            owner_id = get_config_value("REVENIUM_OWNER_ID")
+            if owner_id:
+                product_data["ownerId"] = owner_id
+        return product_data
 
     @staticmethod
     def _require_update_arguments(arguments: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
@@ -1099,7 +1138,7 @@ class ProductManager:
                         "is merged field by field into the stored plan, so tiers, period, "
                         "elements and setup fees you leave out are kept; a list you send, "
                         "such as 'tiers', replaces the stored one. An update that would "
-                        "leave the plan with no tiers is refused, and so is a plan change "
+                        "leave the plan with no tiers and no positive charge is refused, and so is a plan change "
                         "while a tier has neither unitAmount nor upTo (send unitAmount 0 to "
                         "keep it flat). An update without 'plan' leaves the stored plan as it is."
                     ),
@@ -1115,6 +1154,7 @@ class ProductManager:
                 },
             )
 
+        PRODUCT_FIELDS.refuse_unknown(product_data, container="product_data")
         _refuse_invalid_update_fields(product_data)
         return product_id, _plan_with_one_aggregation_key(product_data)
 
@@ -1164,9 +1204,9 @@ class ProductManager:
             },
         }
 
-    async def delete_product(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Delete product."""
-        product_id = arguments.get("product_id")
+    @staticmethod
+    def _require_delete_id(arguments: Dict[str, Any]) -> str:
+        product_id: Optional[str] = arguments.get("product_id")
         if not product_id:
             raise create_structured_missing_parameter_error(
                 parameter_name="product_id",
@@ -1178,7 +1218,17 @@ class ProductManager:
                     "product_lifecycle": "PRODUCT LIFECYCLE: Product deletion permanently removes configuration and affects existing subscriptions",
                 },
             )
+        return product_id
 
+    async def preview_delete(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Read the product delete_product would delete, deleting nothing."""
+        return await self.update_handler.read_current(
+            self._require_delete_id(arguments), self.update_config_factory.get_config("products")
+        )
+
+    async def delete_product(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete product."""
+        product_id = self._require_delete_id(arguments)
         result = await self.client.delete_product(product_id)
 
         return {
@@ -1201,15 +1251,6 @@ class ProductValidator:
             ucm_integration_helper: UCM integration helper for capability management
         """
         self.ucm_helper = ucm_integration_helper
-
-        self.schema_discovery: Optional[Any] = None
-        try:
-            from ..schema_discovery import ProductSchemaDiscovery
-
-            self.schema_discovery = ProductSchemaDiscovery()
-        except ImportError:
-            logger.warning("ProductSchemaDiscovery not available, using fallback")
-            self.schema_discovery = None
 
     async def get_capabilities(self) -> Dict[str, Any]:
         """Get product capabilities using UCM - no fallbacks to ensure API accuracy."""
@@ -1309,13 +1350,8 @@ class ProductValidator:
                                 "name": "AI Analytics Plan",
                                 "currency": "USD",
                                 "period": "MONTH",
-                                "tiers": [
-                                    {
-                                        "name": "Base Subscription",
-                                        "up_to": 1000000,
-                                        "flat_amount": "29.99",
-                                    }
-                                ],
+                                "charge": 29.99,
+                                "tiers": [],
                             },
                         },
                         "subscription_data": {
@@ -1402,13 +1438,8 @@ class ProductValidator:
                             "name": "Pro Monthly Plan",
                             "currency": "USD",  # All pricing in US Dollars
                             "period": "MONTH",  # Monthly billing cycle
-                            "tiers": [
-                                {
-                                    "name": "Pro Unlimited Access",
-                                    "up_to": None,  # Unlimited usage
-                                    "flat_amount": "79.99",  # $79.99 USD per month (flat fee)
-                                }
-                            ],
+                            "charge": 79.99,
+                            "tiers": [],
                         },
                     },
                 },
@@ -1435,9 +1466,9 @@ class ProductValidator:
                                     "name": "Enterprise Access",
                                     "up_to": None,  # Unlimited usage
                                     "unit_amount": "0.01",  # $0.01 USD per API call
-                                    "flat_amount": "199.00",  # $199 USD setup fee (charged once when tier is first used)
                                 }
                             ],
+                            "setupFees": [{"name": "Setup Fee", "type": "SUBSCRIPTION", "flatAmount": 199}],
                         },
                     },
                 },
@@ -1492,17 +1523,14 @@ class ProductEnhancementProcessor:
         self.client = client
         self.ucm_helper = ucm_helper
         # Initialize specialized processors
-        self.nlp_processor: Optional[Any] = None
         self.template_library: Optional[Any] = None
         self.error_handler: Optional[Any] = None
         self.clarification_engine: Optional[Any] = None
         try:
             from ..intelligent_clarification_engine import IntelligentClarificationEngine
-            from ..nlp_processor import ProductNLPProcessor
             from ..product_error_handler import ProductErrorHandler
             from ..product_templates import ProductTemplateLibrary
 
-            self.nlp_processor = ProductNLPProcessor()
             self.template_library = ProductTemplateLibrary()
             self.error_handler = ProductErrorHandler()
             self.clarification_engine = IntelligentClarificationEngine()
@@ -1551,13 +1579,13 @@ class ProductEnhancementProcessor:
             "notifyClientTrialAboutToExpire": False,
         }
 
-        product_config["plan"]["tiers"] = [
-            {
-                "name": "Monthly Subscription",
-                "up_to": None,  # Unlimited usage
-                "flat_amount": str(pricing.monthly_price),
-            }
-        ]
+        if pricing.monthly_price:
+            product_config["plan"]["charge"] = pricing.monthly_price
+        else:
+            product_config["plan"]["tiers"] = [dict(_FREE_BASE_TIER)]
+        _refuse_invalid_sent_plan(
+            product_config, fix="create_simple sends monthly_price as plan.charge: fix it as the line above says"
+        )
 
         if pricing.setup_fee is not None:
             per_subscription = pricing.setup_fee_type == "per_subscription"
@@ -1674,36 +1702,22 @@ class ProductEnhancementProcessor:
             return await self._fallback_pricing_clarification(text, error=repr(e))
 
     async def _get_ucm_pricing_capabilities(self) -> Dict[str, Any]:
-        """Get pricing-related capabilities from UCM."""
+        """Get pricing-related capabilities from UCM, or from the built-in table without it."""
+        # Imported here: the capability table imports the tool registry, which imports this module.
+        from ..capability_manager.static_capabilities import static_capabilities  # noqa: PLC0415
+
         try:
-            if hasattr(self, "ucm_helper") and self.ucm_helper:
+            if self.ucm_helper:
                 capabilities = await self.ucm_helper.ucm.get_capabilities("products")
-                return {
-                    "currencies": capabilities.get("currencies", ["USD"]),
-                    "billing_periods": capabilities.get("billing_periods", ["MONTH"]),
-                    "plan_types": capabilities.get("plan_types", ["SUBSCRIPTION"]),
-                    "trial_periods": capabilities.get("trial_periods", []),
-                    "setup_fee_types": ["SUBSCRIPTION", "ORGANIZATION"],  # Business logic
-                }
             else:
-                # No fallbacks - force proper UCM integration
-                raise ToolError(
-                    message="Product pricing capabilities unavailable - no UCM integration",
-                    error_code=ErrorCodes.UCM_ERROR,
-                    field="ucm_helper",
-                    value="missing",
-                    suggestions=[
-                        "Ensure product management is initialized with UCM integration",
-                        "Check that UCM helper is properly configured",
-                        "Verify UCM integration is enabled in the system",
-                        "Contact system administrator to enable UCM integration",
-                    ],
-                    examples={
-                        "initialization": "ProductManagement should be initialized with ucm_helper",
-                        "configuration": "Check UCM integration configuration",
-                        "product_lifecycle": "PRODUCT LIFECYCLE: UCM integration provides real-time pricing capabilities",
-                    },
-                )
+                capabilities = await static_capabilities("products")
+            return {
+                "currencies": capabilities.get("currencies", ["USD"]),
+                "billing_periods": capabilities.get("billing_periods", ["MONTH"]),
+                "plan_types": capabilities.get("plan_types", ["SUBSCRIPTION"]),
+                "trial_periods": capabilities.get("trial_periods", []),
+                "setup_fee_types": ["SUBSCRIPTION", "ORGANIZATION"],  # Business logic
+            }
         except ToolError:
             # Re-raise ToolError exceptions without modification
             # This preserves helpful error messages with specific suggestions
@@ -1756,121 +1770,13 @@ class ProductEnhancementProcessor:
 
         return response
 
-    # Removed old complex clarification logic - using simplified approach
-
-    # Removed old complex validation logic - using simplified approach
-
-    # Removed old complex formatting logic - using simplified approach
-
-    def _validate_setup_fee_configuration(self, setup_fee_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Validate and enhance setup fee configuration with business rules."""
-        validation_result: Dict[str, Any] = {
-            "valid": True,
-            "warnings": [],
-            "errors": [],
-            "enhanced_data": setup_fee_data.copy(),
-        }
-
-        # Validate setup fee type
-        fee_type = setup_fee_data.get("type")
-        if fee_type not in ["SUBSCRIPTION", "ORGANIZATION"]:
-            validation_result["errors"].append(
-                f"Invalid setup fee type: {fee_type}. Must be SUBSCRIPTION or ORGANIZATION"
-            )
-            validation_result["valid"] = False
-
-        # Validate setup fee amount
-        flat_amount = setup_fee_data.get("flatAmount", 0)
-        try:
-            amount_value = float(flat_amount)
-            if amount_value <= 0:
-                validation_result["errors"].append("Setup fee amount must be greater than 0")
-                validation_result["valid"] = False
-            elif amount_value > 100000:
-                validation_result["warnings"].append(
-                    "Setup fee amount is very high (>$100,000). Please verify this is correct"
-                )
-            elif amount_value < 1:
-                validation_result["warnings"].append(
-                    "Setup fee amount is very low (<$1). Consider if this should be a usage charge instead"
-                )
-        except (ValueError, TypeError):
-            validation_result["errors"].append(
-                f"Invalid setup fee amount: {flat_amount}. Must be a valid number"
-            )
-            validation_result["valid"] = False
-
-        # Add business rule guidance
-        if fee_type == "ORGANIZATION":
-            validation_result["enhanced_data"]["description"] = (
-                validation_result["enhanced_data"].get("description", "")
-                + " (Charged once per customer organization)"
-            ).strip()
-            validation_result["enhanced_data"][
-                "business_rule"
-            ] = "One-time fee per customer organization"
-        elif fee_type == "SUBSCRIPTION":
-            validation_result["enhanced_data"]["description"] = (
-                validation_result["enhanced_data"].get("description", "")
-                + " (Charged per subscription)"
-            ).strip()
-            validation_result["enhanced_data"][
-                "business_rule"
-            ] = "Fee charged for each subscription"
-
-        # Add validation metadata
-        validation_result["enhanced_data"]["validation_timestamp"] = datetime.now(timezone.utc).isoformat()
-        validation_result["enhanced_data"]["validation_status"] = (
-            "valid" if validation_result["valid"] else "invalid"
-        )
-
-        return validation_result
-
-    def _generate_setup_fee_suggestions(
-        self, text: str, detected_amount: Optional[float] = None
-    ) -> List[str]:
-        """Generate helpful suggestions for setup fee configuration."""
-        suggestions = []
-
-        if detected_amount:
-            if detected_amount > 1000:
-                suggestions.append(
-                    f"High setup fee (${detected_amount:.0f}) detected - consider if this should be 'per customer' (ORGANIZATION type)"
-                )
-            elif detected_amount < 50:
-                suggestions.append(
-                    f"Low setup fee (${detected_amount:.0f}) detected - consider if this should be 'per subscription' (SUBSCRIPTION type)"
-                )
-
-        # Analyze text for context clues
-        text_lower = text.lower()
-        if any(word in text_lower for word in ["customer", "organization", "client", "company"]):
-            suggestions.append(
-                "Text mentions customers/organizations - consider ORGANIZATION type setup fee"
-            )
-        elif any(word in text_lower for word in ["subscription", "plan", "service"]):
-            suggestions.append(
-                "Text mentions subscriptions/plans - consider SUBSCRIPTION type setup fee"
-            )
-
-        # Add general guidance
-        suggestions.extend(
-            [
-                "SUBSCRIPTION type: Fee charged per subscription (most common)",
-                "ORGANIZATION type: Fee charged once per customer organization",
-                "Use clarify_pricing action for ambiguous setup fee scenarios",
-            ]
-        )
-
-        return suggestions
-
     async def _handle_ambiguous_pricing(
         self, text: str, detected_values: List[Any], ucm_capabilities: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Handle cases with multiple pricing values that could be ambiguous."""
         # ucm_capabilities parameter reserved for future UCM integration
         _ = ucm_capabilities  # Suppress unused parameter warning
-        amounts = [f"${val.amount:.0f}" for val in detected_values]
+        amounts = [_detected_price(val.amount) for val in detected_values]
 
         return {
             "clarification": "🤔 **Multiple pricing values detected - Please clarify the structure**",
@@ -1915,12 +1821,13 @@ class ProductEnhancementProcessor:
                     },
                 },
             },
-            "ucm_status": "UCM Integration: Active",
+            **({"ucm_status": "UCM Integration: Active"} if self.ucm_helper else {}),
             "next_steps": [
-                "Resubmit with clear structure",
+                "Send the clarified text to clarify_pricing again",
                 "Specify which amount is the recurring subscription fee",
                 "If setup fees exist, specify the amount and type (per subscription/per customer)",
                 "Use the examples above as a guide",
+                _CREATE_FROM_FIELDS_STEP,
             ],
         }
 
@@ -1944,26 +1851,28 @@ class ProductEnhancementProcessor:
             ]
         )
 
+        amount = _detected_price(detected_value.amount)
+
         if setup_mentioned:
             # Single value + setup fee mention = need clarification
             return {
                 "clarification": "🤔 **Setup fee mentioned but structure unclear**",
                 "analysis": {
                     "original_input": text,
-                    "detected_amount": f"${detected_value.amount:.0f}",
+                    "detected_amount": amount,
                     "setup_fee_mentioned": True,
                 },
                 "guidance": {
-                    "message": f"I detected ${detected_value.amount:.0f} and you mentioned setup fees, but the structure isn't clear.",
+                    "message": f"I detected {amount} and you mentioned setup fees, but the structure isn't clear.",
                     "required_clarification": [
-                        f"Is ${detected_value.amount:.0f} the setup fee or the recurring subscription fee?",
+                        f"Is {amount} the setup fee or the recurring subscription fee?",
                         "If it's a setup fee, is it charged 'per subscription' or 'per customer'?",
                         "What is the recurring subscription price?",
                     ],
                     "examples": [
-                        f"Clear: '${detected_value.amount:.0f} per customer setup fee and $29/month subscription'",
-                        f"Clear: '${detected_value.amount:.0f}/month subscription with $100 per subscription setup fee'",
-                        f"Clear: '${detected_value.amount:.0f}/month subscription with no setup fee'",
+                        f"Clear: '{amount} per customer setup fee and $29/month subscription'",
+                        f"Clear: '{amount}/month subscription with $100 per subscription setup fee'",
+                        f"Clear: '{amount}/month subscription with no setup fee'",
                     ],
                 },
                 "setup_fee_options": {
@@ -1979,9 +1888,10 @@ class ProductEnhancementProcessor:
                     "migration_note": "Use 'flatAmount' instead of 'amount', 'currency' field no longer used",
                 },
                 "next_steps": [
-                    "Resubmit with clear structure",
+                    "Send the clarified text to clarify_pricing again",
                     "Specify what each amount represents",
                     "Include both setup fee (if any) and recurring subscription fee",
+                    _CREATE_FROM_FIELDS_STEP,
                 ],
             }
         else:
@@ -1990,19 +1900,19 @@ class ProductEnhancementProcessor:
                 "clarification": "Single subscription fee detected",
                 "analysis": {
                     "original_input": text,
-                    "detected_amount": f"${detected_value.amount:.0f}",
+                    "detected_amount": amount,
                     "interpretation": "Recurring subscription fee",
                 },
                 "guidance": {
-                    "message": f"I interpreted ${detected_value.amount:.0f} as the recurring subscription fee.",
+                    "message": f"I interpreted {amount} as the recurring subscription fee.",
                     "assumptions": [
-                        f"Recurring fee: ${detected_value.amount:.0f} per month",
+                        f"Recurring fee: {amount} per month",
                         "Setup fee: None (not mentioned)",
                     ],
                 },
                 "confirmation_needed": "Is this interpretation correct? If you need setup fees, please specify them clearly.",
                 "next_steps": [
-                    "Proceed with product creation if interpretation is correct",
+                    _CREATE_FROM_FIELDS_STEP,
                     "Add setup fee details if needed (e.g., 'and $100 per customer setup fee')",
                 ],
             }
@@ -2033,9 +1943,10 @@ class ProductEnhancementProcessor:
             "supported_currencies": ucm_capabilities.get("currencies", []),
             "supported_billing_periods": ucm_capabilities.get("billing_periods", []),
             "next_steps": [
-                "**Resubmit with pricing amounts**",
+                "**Send the text to clarify_pricing again with the amounts**",
                 "Include dollar amounts for all fees",
                 "Specify billing periods (monthly, yearly, etc.)",
+                _CREATE_FROM_FIELDS_STEP,
             ],
         }
 
@@ -2359,10 +2270,11 @@ class ProductHierarchyManager:
         product_data, subscription_data = self._validate_create_with_subscription_parameters(
             arguments
         )
+        PRODUCT_FIELDS.refuse_unknown(product_data, container="product_data")
 
         # Validate required fields
         self._validate_required_fields(product_data, subscription_data)
-        _refuse_unsupported_plan_period(product_data)
+        _refuse_invalid_sent_plan(product_data)
         subscription_data = with_team_reference_as_team_id(subscription_data, "subscription_data")
         refuse_unsendable_create_dates(subscription_data)
 
@@ -2633,7 +2545,7 @@ class ProductManagement(ToolBase):
     """Consolidated product management tool with internal composition."""
 
     tool_name = "manage_products"
-    tool_description = "Product management for usage-based billing with unified progressive complexity. Key actions: list, create (supports structured data, natural language, and hybrid modes), update, delete. Use get_examples() for creation templates and get_capabilities() for full details."
+    tool_description = "Product management for usage-based billing. Key actions: list, create (from structured product_data; a description is stored as text and never sets a price), update, delete. Use get_examples() for creation templates and get_capabilities() for full details."
     business_category = "Core Business Management Tools"
     tool_type = ToolType.CRUD
     tool_version = "2.0.0"
@@ -2673,7 +2585,6 @@ class ProductManagement(ToolBase):
         action: str,
         arguments: Dict[str, Any],
         product_manager: ProductManager,
-        ctx: Optional["TenantContext"] = None,
     ) -> Optional[List[Union[TextContent, ImageContent, EmbeddedResource]]]:
         """Handle standard CRUD actions: list, get, create, update, delete."""
         if action == "list":
@@ -2718,12 +2629,7 @@ class ProductManagement(ToolBase):
             )
 
         elif action in ["create", "update", "delete"]:
-            # Get enhancement processor for unified create functionality
-            client = await self.get_client(ctx=ctx)
-            enhancement_processor = ProductEnhancementProcessor(client, self.ucm_helper)
-            return await self._handle_crud_with_dry_run(
-                action, arguments, product_manager, enhancement_processor
-            )
+            return await self._handle_crud_with_dry_run(action, arguments, product_manager)
 
         # Return None for unhandled actions so other handlers can process them
         return None
@@ -2733,17 +2639,14 @@ class ProductManagement(ToolBase):
         action: str,
         arguments: Dict[str, Any],
         product_manager: ProductManager,
-        enhancement_processor: ProductEnhancementProcessor,
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle CRUD actions with dry run support."""
         dry_run = arguments.get("dry_run", False)
 
         if action == "create":
-            # Only pass enhancement processor if description is provided
-            processor = enhancement_processor if arguments.get("description") else None
             if dry_run:
-                return await self._handle_create_dry_run(arguments, product_manager, processor)
-            result = await product_manager.create_product(arguments, processor)
+                return await self._handle_create_dry_run(arguments, product_manager)
+            result = await product_manager.create_product(arguments)
             return self._format_create_success_response(result)
 
         elif action == "update":
@@ -2754,7 +2657,7 @@ class ProductManagement(ToolBase):
 
         elif action == "delete":
             if dry_run:
-                return await self._handle_delete_dry_run(arguments)
+                return await self._handle_delete_dry_run(arguments, product_manager)
             result = await product_manager.delete_product(arguments)
             return self._format_delete_success_response(result)
 
@@ -2765,15 +2668,14 @@ class ProductManagement(ToolBase):
         self,
         arguments: Dict[str, Any],
         product_manager: ProductManager,
-        enhancement_processor: Optional[ProductEnhancementProcessor],
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Preview a create with the real builder; a refusal raises like the real create."""
-        payload = await product_manager.prepare_create_payload(arguments, enhancement_processor)
-        product_data = payload.body
-        notes_text = "".join(f"**Note:** {note}\n\n" for note in payload.notes)
+        product_data = await product_manager.prepare_create_payload(arguments)
         configuration = APIFieldMapper.map_product_fields(
             {k: v for k, v in product_data.items() if not k.startswith("_")}
         )
+        sent = {**configuration, "sourceIds": configuration.get("sourceIds") or []}
+        notes_text = _notes_text(_billing_notes(sent))
         team_id = getattr(product_manager.client, "team_id", None)
         if team_id:
             configuration["teamId"] = team_id
@@ -2812,20 +2714,21 @@ class ProductManagement(ToolBase):
                 f"**Changes:** {json.dumps(preview['changes'], indent=2, default=str)}\n\n"
                 f"**Body the update would send:**\n"
                 f"{json.dumps(body, indent=2, default=str)}\n\n"
+                f"{_notes_text(_tier_fee_notes(body))}"
                 f"**Dry Run:** True (no actual update performed)",
             )
         ]
 
     async def _handle_delete_dry_run(
-        self, arguments: Dict[str, Any]
+        self, arguments: Dict[str, Any], product_manager: ProductManager
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Handle dry run for delete operations."""
-        product_id = arguments.get("product_id")
+        product = await product_manager.preview_delete(arguments)
         return [
             TextContent(
                 type="text",
                 text=f"DRY RUN MODE - Product Deletion\n\n"
-                f"Would delete product: {product_id}\n\n"
+                f"Would delete product: {arguments['product_id']} ({stored_name(product)})\n\n"
                 f"**Dry Run:** True (no actual deletion performed)\n\n"
                 f"**Warning:** This action cannot be undone in real mode",
             )
@@ -2881,6 +2784,7 @@ class ProductManagement(ToolBase):
             message=f"Product '{result['product_id']}' updated successfully",
             data=result["data"],
             next_steps=[
+                *_tier_fee_notes(result["data"]),
                 f"Use 'get' action with product_id='{result['product_id']}' to view updated details",
                 "Use 'list' action to see all products",
                 "Use 'delete' action to remove this product if needed",
@@ -3101,7 +3005,7 @@ class ProductManagement(ToolBase):
                 return result
 
             # Handle standard CRUD actions
-            result = await self._handle_standard_crud_actions(action, arguments, product_manager, ctx=ctx)
+            result = await self._handle_standard_crud_actions(action, arguments, product_manager)
             if result is not None:
                 return result
             # Handle discovery and validation actions
@@ -3112,12 +3016,13 @@ class ProductManagement(ToolBase):
                 examples = self.validator.get_examples(example_type)
                 return self._format_examples_response(examples)
             elif action == "validate":
-                # Support both product_data and resource_data parameters for backward compatibility
-                product_data = arguments.get("product_data") or arguments.get("resource_data") or {}
+                product_data = product_manager.build_create_body(arguments)
                 validation_result = self.validator.validate_configuration(
                     product_data, arguments.get("dry_run", True)
                 )
-                return self._format_validation_response(validation_result)
+                return self._format_validation_response(
+                    validation_result, _tier_fee_notes(product_data)
+                )
 
             # Handle enhanced features
             elif action == "create_simple":
@@ -3126,6 +3031,7 @@ class ProductManagement(ToolBase):
                     f"Simple product '{result.get('name', 'N/A')}' created successfully",
                     result,
                     "create_simple",
+                    notes=_billing_notes(result),
                 )
             elif action == "get_templates":
                 templates = await enhancement_processor.get_templates(arguments)
@@ -3275,18 +3181,13 @@ get_examples()                                 # See working templates
 - Passing both `query` and `filters.name` with different values is rejected as ambiguous; identical values are accepted.
 - Any other `filters` key is rejected. The products endpoint ignores query params it does not recognise, so an unsupported filter would silently return the full catalogue.
 
-### **Create Products - Unified Progressive Complexity**
+### **Create Products**
 ```bash
-# UNIFIED CREATE ACTION - Multiple Input Modes:
+# The plan prices the product: plan.charge is the recurring fee billed each period
+create(product_data={"name": "Premium API", "description": "Premium API access", "version": "1.0.0", "paymentSource": "INVOICE_ONLY_NO_PAYMENT", "plan": {"type": "SUBSCRIPTION", "name": "Premium API Plan", "currency": "USD", "period": "MONTH", "charge": 99, "tiers": []}})
 
-# Mode 1: Natural Language (simplest)
-create(description="Premium API access plan with 10000 requests per month for $99")
-
-# Mode 2: Structured Data (full control)
-create(resource_data={"name": "API", "plan": {...}})
-
-# Mode 3: Hybrid (best of both)
-create(resource_data={"name": "Custom"}, description="Enterprise features")
+# A description is stored as the product's description text; it never sets a price or a name
+create(name="Premium API", description="Premium API access", product_data={"version": "1.0.0", "paymentSource": "INVOICE_ONLY_NO_PAYMENT", "plan": {"type": "SUBSCRIPTION", "name": "Premium API Plan", "currency": "USD", "period": "MONTH", "charge": 99, "tiers": []}})
 
 # Traditional options still available:
 get_capabilities()                            # Understand requirements
@@ -3307,12 +3208,21 @@ get_usage_meters(action="list")       # See available elements: totalCost, input
 # Step 3: Create usage-based product with elementDefinitionId
 create(product_data={
   "name": "AI Usage Product",
+  "description": "AI usage billed per unit",
+  "version": "1.0.0",
+  "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
   "sourceIds": ["<source id from get_sources(action='list')>"],
   "plan": {
+    "type": "SUBSCRIPTION",
+    "name": "AI Usage Plan",
+    "currency": "USD",
+    "period": "MONTH",
+    "tiers": [],
     "ratingAggregations": [{
-      "elementDefinitionId": "COPY_FROM_STEP_1",  # Use actual ID from get_usage_meters list
+      "name": "AI usage",
+      "elementDefinitionId": "<element id from Step 1>",
       "aggregationType": "SUM",
-      "tiers": [{"up_to": null, "unit_amount": "0.01"}]
+      "tiers": [{"name": "Per unit", "up_to": null, "unit_amount": "0.01"}]
     }]
   }
 })
@@ -3350,7 +3260,8 @@ create_with_subscription(
       "name": "AI Analytics Plan",
       "currency": "USD",
       "period": "MONTH",
-      "tiers": [{"name": "Base", "up_to": 1000000, "flat_amount": "29.99"}]
+      "charge": 29.99,
+      "tiers": []
     }
   },
   subscription_data={
@@ -3415,15 +3326,10 @@ create_with_subscription(
             [
                 "description",
                 "source_ids",
-                "sla_ids",
-                "custom_pricing_rule_ids",
                 "notification_addresses_on_invoice",
                 "tags",
                 "terms",
                 "coming_soon",
-                "setup_fees",
-                "rating_aggregations",
-                "elements",
             ],
         )
         for field in optional_fields:
@@ -3431,6 +3337,8 @@ create_with_subscription(
                 text += f"- `{field}` (technically optional, but usage-based billing not possible without defnining the source_ids that will be metered)\n"
             else:
                 text += f"- `{field}` (optional)\n"
+        text += f"\n{_PLAN_LEVEL_FIELDS_NOTE}\n"
+        text += f"\n{UNKNOWN_FIELDS_NOTE} A dry run refuses it the same way.\n"
 
         # Add business rules
         text += """
@@ -3445,7 +3353,7 @@ create_with_subscription(
   - Use `null` for unlimited final tier (handles all usage above previous tiers)
 - **Pricing**: Either `unit_amount` OR `flat_amount` must be provided (both allowed)
   - **unit_amount**: Price in plan currency charged per unit in this tier
-  - **flat_amount**: One-time fee charged when usage first enters this tier
+  - **flat_amount**: Flat amount for this tier. In `plan.tiers` it is not billed as a recurring fee; a recurring price goes in `plan.charge`
 
 **Auto-Generated Fields:**
 - **startingFrom**: Calculated by API based on tier ordering - do NOT include in user input
@@ -3479,11 +3387,15 @@ For 7500 API calls with above tiers at $0.01, $0.008, $0.005:
 - Can optionally include trial period
 
 ### Pricing Validation
-- At least one tier required (in plan.tiers or rating_aggregations)
-- Either `unit_amount` OR `flat_amount` must be provided (both allowed)
+"""
+        text += (
+            "- At least one tier required (in `plan.tiers` or `plan.ratingAggregations`), "
+            f"{plan_charge_exemption()}\n"
+        )
+        text += """- Either `unit_amount` OR `flat_amount` must be provided (both allowed)
 - Unit amounts must be non-negative
 
-### Setup Fee Types
+### Setup Fee Types (the `type` of each fee in `plan.setupFees`)
 - SUBSCRIPTION: Charged for each new subscription (per subscription billing)
 - ORGANIZATION: Charged once per customer organization (multiple subscriptions within one organization= setup fee charged one time only)
 
@@ -3740,7 +3652,7 @@ For 7500 API calls with above tiers at $0.01, $0.008, $0.005:
         return [TextContent(type="text", text=result_text)]
 
     def _format_validation_response(
-        self, validation_result: Dict[str, Any]
+        self, validation_result: Dict[str, Any], notes: Sequence[str] = ()
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Format validation response."""
         result_text = "# Enhanced Product Validation Results\n\n"
@@ -3769,6 +3681,7 @@ For 7500 API calls with above tiers at $0.01, $0.008, $0.005:
                 result_text += f"- **{error.get('field', 'unknown')}**: {error.get('error', 'Unknown error')}\n"
             result_text += "\n"
 
+        result_text += _notes_text(notes)
         result_text += f"**Dry Run**: {validation_result.get('dry_run', True)}\n"
         result_text += "**Validation Engine**: Enhanced (prevents CHARGE vs SUBSCRIPTION errors)\n"
 
@@ -3834,7 +3747,7 @@ Comprehensive product lifecycle management for the Revenium platform. Handle cre
                     "list(query='API')  # server-side search across products",
                     "list(filters={'name': 'My Product'})  # exact, case-sensitive name match",
                     "get(product_id='prod_123')",
-                    "create(product_data={'name': 'My Product', 'plan': {'type': 'SUBSCRIPTION', 'currency': 'USD'}})",
+                    "create(product_data={'name': 'My Product', 'description': 'My product', 'version': '1.0.0', 'paymentSource': 'INVOICE_ONLY_NO_PAYMENT', 'plan': {'type': 'SUBSCRIPTION', 'name': 'My Plan', 'currency': 'USD', 'period': 'MONTH', 'charge': 99, 'tiers': []}})",
                     "VALID plan.type: SUBSCRIPTION (CHARGE is deprecated)",
                     f"VALID currencies: {', '.join(platform_plan_currencies())}",
                 ],
@@ -3861,12 +3774,12 @@ Comprehensive product lifecycle management for the Revenium platform. Handle cre
                 ],
             ),
             ToolCapability(
-                name="Unified Progressive Complexity",
-                description="Create products using structured data, natural language, or hybrid approaches",
+                name="Product Creation",
+                description="Create products from structured data; a description is stored as text and never sets a price or a name",
                 parameters={
                     "create": {
                         "resource_data": "dict (optional: structured product data)",
-                        "description": "str (optional: natural language description)",
+                        "description": "str (optional: the product's description text, never its price or name)",
                         "dry_run": "bool (optional: preview without creating)",
                     },
                     "create_simple": {
@@ -3876,8 +3789,7 @@ Comprehensive product lifecycle management for the Revenium platform. Handle cre
                 },
                 examples=[
                     "create(resource_data={'name': 'API', 'plan': {...}})",
-                    "create(description='Premium API access plan with 10000 requests per month for $99')",
-                    "create(resource_data={'name': 'Custom'}, description='Enterprise features')",
+                    "create(name='Enterprise API', description='Enterprise API access', product_data={'version': '1.0.0', 'paymentSource': 'INVOICE_ONLY_NO_PAYMENT', 'plan': {'type': 'SUBSCRIPTION', 'name': 'Enterprise API Plan', 'currency': 'USD', 'period': 'MONTH', 'charge': 499, 'tiers': []}})",
                     "create_simple(name='My API')",
                     "create_simple(name='My API', description='Premium API access')",
                 ],

@@ -34,10 +34,6 @@ from .workflow_management import WorkflowManagement
 
 # Performance monitoring tools removed - infrastructure monitoring handled externally
 
-# Temporary backward compatibility import during decomposition
-# Note: Removed circular import from ..tools to avoid import issues
-# from ..tools import ReveniumTools
-
 __all__ = [
     # Unified tool base class (recommended)
     "ToolBase",

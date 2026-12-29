@@ -12,10 +12,6 @@ from typing import Any, Dict, Optional
 from loguru import logger
 
 from .client import ReveniumClient
-
-# Import directly from original models.py to avoid circular dependency with decomposed models package
-# This breaks the circular dependency: pagination.py -> models/ -> models.py -> pagination.py
-# Note: We import from the original models.py file in the same directory
 from .models import (
     FilterCondition,
     FilterOperator,

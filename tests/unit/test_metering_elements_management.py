@@ -17,6 +17,7 @@ from src.revenium_mcp_server.tools_decomposed.metering_elements_management impor
     MeteringElementsManagement,
 )
 from src.revenium_mcp_server.auth import AuthConfig
+from src.revenium_mcp_server.capability_manager.discovery import CapabilityDiscovery
 from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from src.revenium_mcp_server.common.error_handling import ToolError
 from src.revenium_mcp_server.tool_configuration.registry import ToolConfigurationRegistry
@@ -640,33 +641,6 @@ class TestSourceAssignmentIsNotOffered:
         assert "<new element id>" in error.examples["link_elements"]
 
 
-class TestSourceAssignmentThroughAnalyticsRegistry:
-    """The analytics registry route answers assign_to_source with the same
-    guidance as the tool, not the generic action rejection."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_context", [{"_tool_name": "manage_usage_meters"}, {}])
-    async def test_registry_route_raises_the_shared_guidance(self, tool_context):
-        from src.revenium_mcp_server.registries.analytics_registry import AnalyticsRegistry
-        from src.revenium_mcp_server.tools_decomposed.metering_elements_management import (
-            source_assignment_unsupported_error,
-        )
-
-        registry = AnalyticsRegistry()
-        with patch.object(
-            registry, "_standardized_tool_execution", new_callable=AsyncMock
-        ) as tool_execution:
-            with pytest.raises(ToolError) as exc_info:
-                await registry.handle_action(
-                    "assign_to_source",
-                    {"source_id": "src_1", "element_ids": ["elem_1"], **tool_context},
-                )
-
-        tool_execution.assert_not_awaited()
-        assert exc_info.value.message == source_assignment_unsupported_error().message
-        assert exc_info.value.error_code == "BUSINESS_RULE_VIOLATION"
-
-
 # ===========================================================================
 # MeteringElementsValidator — validate_element
 # ===========================================================================
@@ -719,7 +693,7 @@ class TestMeteringElementsValidator:
                 "schema": {
                     "element_data": {"required": ["name", "type", "unit"]}
                 },
-                "validation_rules": {},
+                "validation_rules": {"type": {"enum": ["NUMBER", "STRING"]}},
             }
         )
         validator = MeteringElementsValidator(ucm_integration_helper=mock_ucm_helper)
@@ -748,6 +722,116 @@ class TestMeteringElementsValidator:
         )
         assert result["valid"] is False
         assert any("INVALID_TYPE" in err or "type" in err.lower() for err in result["errors"])
+
+
+def _validator_whose_service_answers(answer: dict) -> MeteringElementsValidator:
+    ucm_helper = MagicMock()
+    ucm_helper.ucm.get_capabilities = AsyncMock(return_value=answer)
+    return MeteringElementsValidator(ucm_integration_helper=ucm_helper)
+
+
+class TestAnIncompleteCapabilityAnswerIsFilledPartByPart:
+    """PR #673 review: a missing type list dropped the service's required fields, and an
+    empty field schema beside a type list left the required-field check empty."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "validation_rules",
+        [None, {}, {"type": {}}, {"type": {"enum": []}}],
+        ids=["no_rules", "empty_rules", "no_enum", "empty_enum"],
+    )
+    async def test_the_service_required_fields_survive_a_missing_type_list(
+        self, validation_rules
+    ):
+        answer: dict = {"schema": {"element_data": {"required": ["name", "type", "unit"]}}}
+        if validation_rules is not None:
+            answer["validation_rules"] = validation_rules
+        validator = _validator_whose_service_answers(answer)
+
+        result = await validator.validate_element(
+            {"element_data": {"name": "my_meter", "type": "BOGUS"}}
+        )
+
+        assert result["valid"] is False
+        assert "Missing required field: unit" in result["errors"]
+        assert any("Invalid type 'BOGUS'" in error for error in result["errors"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "element_data_schema", [{}, {"required": []}], ids=["empty", "empty_required"]
+    )
+    async def test_an_empty_field_schema_beside_a_type_list_still_requires_name_and_type(
+        self, element_data_schema
+    ):
+        validator = _validator_whose_service_answers(
+            {
+                "schema": {"element_data": element_data_schema},
+                "validation_rules": {"type": {"enum": ["NUMBER", "STRING", "BOOLEAN"]}},
+            }
+        )
+
+        missing = await validator.validate_element({"element_data": {"description": "x"}})
+        boolean = await validator.validate_element(
+            {"element_data": {"name": "my_meter", "type": "BOOLEAN"}}
+        )
+
+        assert missing["valid"] is False
+        assert "Missing required field: name" in missing["errors"]
+        assert "Missing required field: type" in missing["errors"]
+        assert boolean["valid"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_field_rule_the_service_leaves_null_is_not_a_rule(self):
+        validator = _validator_whose_service_answers(
+            {
+                "schema": {"element_data": {"required": ["name", "type"]}},
+                "validation_rules": {"type": {"enum": ["NUMBER", "STRING"]}, "description": None},
+            }
+        )
+
+        result = await validator.validate_element(
+            {"element_data": {"name": "my_meter", "type": "NUMBER", "description": "x"}}
+        )
+
+        assert result["valid"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "required", [None, []], ids=["no_required_list", "empty_required_list"]
+    )
+    async def test_the_service_optional_fields_survive_a_missing_required_list(self, required):
+        element_data = {"optional": ["description", "unit"]}
+        if required is not None:
+            element_data["required"] = required
+        validator = _validator_whose_service_answers(
+            {
+                "schema": {"element_data": element_data},
+                "validation_rules": {"type": {"enum": ["NUMBER", "STRING"]}},
+            }
+        )
+        built_in = await CapabilityDiscovery().static_capabilities("metering_elements")
+
+        element_schema = (await validator.capabilities())["schema"]["element_data"]
+
+        assert element_schema["optional"] == ["description", "unit"]
+        assert element_schema["required"] == built_in["schema"]["element_data"]["required"]
+
+    @pytest.mark.asyncio
+    async def test_the_optional_fields_come_from_the_built_in_table_when_the_service_gives_none(
+        self,
+    ):
+        validator = _validator_whose_service_answers(
+            {
+                "schema": {"element_data": {"required": ["name", "type", "unit"]}},
+                "validation_rules": {"type": {"enum": ["NUMBER", "STRING"]}},
+            }
+        )
+        built_in = await CapabilityDiscovery().static_capabilities("metering_elements")
+
+        element_schema = (await validator.capabilities())["schema"]["element_data"]
+
+        assert element_schema["required"] == ["name", "type", "unit"]
+        assert element_schema["optional"] == built_in["schema"]["element_data"]["optional"]
 
 
 # ===========================================================================
@@ -1009,9 +1093,27 @@ class TestMeteringElementsCapabilitiesElementTypesFallback:
     def mgmt(self):
         return MeteringElementsManagement()
 
+    @staticmethod
+    async def _capabilities_text(mgmt) -> str:
+        return (await mgmt.handle_action("get_capabilities", {}))[0].text
+
+    @staticmethod
+    async def _mgmt_whose_service_answers(**changes) -> MeteringElementsManagement:
+        capabilities = await CapabilityDiscovery().static_capabilities("metering_elements")
+        ucm_helper = MagicMock()
+        ucm_helper.ucm.get_capabilities = AsyncMock(return_value={**capabilities, **changes})
+        return MeteringElementsManagement(ucm_helper=ucm_helper)
+
+    @classmethod
+    async def _mgmt_whose_service_lists(cls, element_types) -> MeteringElementsManagement:
+        """A service whose create and update checks enforce `element_types`."""
+        return await cls._mgmt_whose_service_answers(
+            validation_rules={"type": {"enum": element_types}}
+        )
+
     @pytest.mark.asyncio
     async def test_element_types_falls_back_when_ucm_absent(self, mgmt):
-        text = await mgmt._build_enhanced_capabilities_text(None)
+        text = await self._capabilities_text(mgmt)
         assert "## **Element Types**" in text
         assert "**NUMBER**" in text
         assert "**STRING**" in text
@@ -1019,25 +1121,39 @@ class TestMeteringElementsCapabilitiesElementTypesFallback:
         assert "Use `get_capabilities` action to see current valid element types" not in text
 
     @pytest.mark.asyncio
-    async def test_element_types_falls_back_when_ucm_list_is_empty(self, mgmt):
-        text = await mgmt._build_enhanced_capabilities_text({"element_types": []})
+    async def test_element_types_falls_back_when_ucm_list_is_empty(self):
+        text = await self._capabilities_text(await self._mgmt_whose_service_lists([]))
         assert "## **Element Types**" in text
         assert "**NUMBER**" in text
         assert "**STRING**" in text
 
     @pytest.mark.asyncio
-    async def test_element_types_uses_ucm_list_when_present(self, mgmt):
-        text = await mgmt._build_enhanced_capabilities_text(
-            {"element_types": ["NUMBER", "STRING", "BOOLEAN"]}
+    async def test_element_types_uses_ucm_list_when_present(self):
+        text = await self._capabilities_text(
+            await self._mgmt_whose_service_lists(["NUMBER", "STRING", "BOOLEAN"])
         )
         assert "**NUMBER**" in text
         assert "**STRING**" in text
         assert "**BOOLEAN**" in text
 
     @pytest.mark.asyncio
+    async def test_a_type_the_checks_refuse_is_not_listed(self):
+        """PR #673 review: the text listed `element_types` while create and update enforce the enum."""
+        mgmt = await self._mgmt_whose_service_answers(
+            element_types=["NUMBER", "STRING", "BOOLEAN"],
+            validation_rules={"type": {"enum": ["NUMBER", "STRING"]}},
+        )
+
+        text = await self._capabilities_text(mgmt)
+
+        assert "**NUMBER**" in text
+        assert "**STRING**" in text
+        assert "BOOLEAN" not in text
+
+    @pytest.mark.asyncio
     async def test_overview_names_only_registered_templates(self, mgmt):
         """BACK-4796: the overview names the templates get_templates holds."""
-        text = await mgmt._build_enhanced_capabilities_text(None)
+        text = await self._capabilities_text(mgmt)
         line = next(
             line for line in text.splitlines() if line.startswith("- **Configuration templates**")
         )
@@ -1056,7 +1172,7 @@ class TestMeteringElementsCapabilitiesElementTypesFallback:
             return {**registered(self), "apiCalls": {"name": "apiCalls", "description": "API calls", "type": "NUMBER"}}
 
         monkeypatch.setattr(MeteringElementsManager, "_build_element_templates", with_one_more)
-        text = await mgmt._build_enhanced_capabilities_text(None)
+        text = await self._capabilities_text(mgmt)
         line = next(
             line for line in text.splitlines() if line.startswith("- **Configuration templates**")
         )

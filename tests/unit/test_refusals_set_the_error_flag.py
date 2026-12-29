@@ -17,6 +17,7 @@ import re
 from typing import Dict, Iterator, List, Set, Tuple
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 
 from src.revenium_mcp_server.client import ReveniumClient
@@ -169,6 +170,53 @@ class TestUsageMeterCreatePreview:
 
         assert result.is_error is False, text
         assert "Missing required field: type" in text
+
+
+class TestARefusedProductSave:
+    async def test_a_refused_create_tells_the_person_which_field_to_fix(
+        self, monkeypatch, tmp_path
+    ):
+        refusal = httpx.Response(
+            400,
+            json={
+                "timestamp": "2026-12-25T00:00:00Z",
+                "status": 400,
+                "error": "Bad Request",
+                "message": "Validation failed for one or more fields",
+                "path": "/profitstream/v2/api/products",
+                "details": {"name": "must be at most 255 characters"},
+            },
+        )
+        monkeypatch.setattr(httpx.AsyncClient, "request", AsyncMock(return_value=refusal))
+
+        result, text = await call_domain_tool(
+            monkeypatch,
+            tmp_path,
+            "manage_products",
+            {
+                "action": "create",
+                "product_data": {
+                    "name": "n" * 256,
+                    "description": "d",
+                    "version": "1.0.0",
+                    "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+                    "plan": {
+                        "type": "SUBSCRIPTION",
+                        "name": "Pro Plan",
+                        "currency": "USD",
+                        "period": "MONTH",
+                        "charge": 49,
+                        "tiers": [],
+                    },
+                },
+            },
+        )
+
+        assert result.is_error is True, text
+        assert (
+            "HTTP 400: Validation failed for one or more fields"
+            " - name: must be at most 255 characters"
+        ) in text
 
 
 # Answers whose headline names a failure but which are the verdict the caller

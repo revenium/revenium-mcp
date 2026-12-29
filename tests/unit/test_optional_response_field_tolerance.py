@@ -48,12 +48,11 @@ _VALIDATION_ENGINE = "src.revenium_mcp_server.product_validation_engine.ProductV
 # ---------------------------------------------------------------------------
 
 
-def _make_enh_processor(client, nlp_processor=None):
-    """Build a ProductEnhancementProcessor without the real NLP/template wiring."""
+def _make_enh_processor(client):
+    """Build a ProductEnhancementProcessor without the real template wiring."""
     proc = object.__new__(ProductEnhancementProcessor)
     proc.client = client
     proc.ucm_helper = None
-    proc.nlp_processor = nlp_processor
     proc.template_library = MagicMock()
     proc.error_handler = MagicMock()
     proc.clarification_engine = MagicMock()

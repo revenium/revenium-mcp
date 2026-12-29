@@ -36,13 +36,12 @@ publishes. ``tests/unit/test_alert_operators.py`` pins every name here against t
 snapshot enum in a way that holds whichever shape the snapshot carries, so a
 platform rename or a new operator fails a test rather than an agent.
 
-Note for future readers: ``OperatorType`` in ``models.py`` /
-``models_decomposed/alerts.py`` is a legacy shape whose members
-(``GREATER_THAN_OR_EQUAL``, ``EQUAL``, ``CONTAINS``, ...) are not platform
+Note for future readers: ``OperatorType`` in ``models.py`` is a legacy shape. Some of
+its members (``GREATER_THAN_OR_EQUAL``, ``EQUAL``, ``CONTAINS``, ...) are not platform
 ``operatorType`` values at all. Do not use it to advertise or validate operators.
 """
 
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 
 from .exceptions import ValidationError
 
@@ -109,11 +108,10 @@ PERCENT_CHANGE_OPERATORS: Tuple[str, ...] = ("PERCENT_INCREASE", "PERCENT_DECREA
 PERCENTAGE_METRICS: Tuple[str, ...] = ("ERROR_RATE", "QUALITY_RATE")
 
 
-def threshold_is_percentage(rule: Dict[str, Any]) -> bool:
+def threshold_is_percentage(rule: Mapping[str, Any]) -> bool:
     """Whether the platform evaluates and words ``rule``'s threshold as a percentage."""
     return (
-        bool(rule.get("isPercentage"))
-        or str(rule.get("operatorType") or "").upper() in PERCENT_CHANGE_OPERATORS
+        str(rule.get("operatorType") or "").upper() in PERCENT_CHANGE_OPERATORS
         or str(rule.get("metricType") or "").upper() in PERCENTAGE_METRICS
     )
 

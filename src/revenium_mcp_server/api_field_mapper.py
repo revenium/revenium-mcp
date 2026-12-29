@@ -21,8 +21,8 @@ class APIFieldMapper:
         "trial_period_count": "trialPeriodCount",
         "pre_pay_all_flat_rates": "prePayAllFlatRates",  # Updated to match API
         "rating_aggregations": "ratingAggregations",
-        "setup_fees": "setupFees",  # CORRECTED: API uses "setupFees" at product level
-        "setupFees": "setupFees",  # Direct mapping for API compatibility
+        "setup_fees": "setupFees",
+        "setupFees": "setupFees",
         "notify_client_trial_about_to_expire": "notifyClientTrialAboutToExpire",
         "graduated": "graduated",  # Keep as-is
         "name": "name",  # Keep as-is
@@ -108,8 +108,9 @@ class APIFieldMapper:
         "plan": "plan",  # Keep as-is (but contents need mapping)
         # NEW UI FIELDS - Product-level optional components (CORRECTED)
         "source_ids": "sourceIds",  # Already mapped above
-        "setup_fees": "setupFees",  # CORRECTED: API uses "setupFees" at product level
-        "setupFees": "setupFees",  # Direct mapping for API compatibility
+        # A product has no setupFees (they go in plan), so PRODUCT_FIELDS refuses both keys.
+        "setup_fees": "setupFees",
+        "setupFees": "setupFees",
         "tags": "tags",  # Product tags (WORKING - UI calls this "custom metadata")
         # Working trial fields
         "payment_source": "paymentSource",  # Payment source configuration
@@ -206,13 +207,17 @@ class APIFieldMapper:
         return mapped
 
     @staticmethod
-    def _convert_setup_fee_type(type_value: str) -> str:
+    def _convert_setup_fee_type(type_value: Any) -> Any:
         """Convert old setup fee type values to new API format.
 
         Provides backward compatibility for:
         - PRODUCT_LICENSE → SUBSCRIPTION
         - CUSTOMER → ORGANIZATION
+
+        A value that is not a string passes through for the validator to refuse.
         """
+        if not isinstance(type_value, str):
+            return type_value
         # Backward compatibility mapping
         type_mapping = {
             "PRODUCT_LICENSE": "SUBSCRIPTION",

@@ -5,6 +5,7 @@ tool with internal composition, following the proven alert management template.
 """
 
 import copy
+import dataclasses
 import json
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
@@ -24,10 +25,13 @@ from ..common.error_handling import (
     raise_refusal,
 )
 from ..common.formatting import format_page_count_heading
+from ..common.one_line import stored_name
 from ..common.pagination_performance import validate_pagination_with_performance
 from ..common.sample_coverage import platform_total
 from ..common.validation import apply_filter_allowlist, validate_pagination_params
 from ..common.partial_update_handler import PartialUpdateHandler
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
+from ..common.unknown_arguments import NOTHING_SENT
 from ..common.ucm_config import log_ucm_status, should_suppress_ucm_warnings
 from ..common.team_reference import with_team_reference_as_team_id
 from ..common.update_configs import UpdateConfigFactory
@@ -112,12 +116,32 @@ _UNLOGGED_SOURCE_FIELDS = frozenset(
 # The platform's source record has no url and no configuration: it stores the
 # source's URI as `resource` and drops `configuration` (live on dev, 2026-10-20).
 _SOURCE_URL_FIELD = "resource"
-_CONFIGURATION_ONLY_SOURCE_FIELDS = ("authentication", "connection_string")
+_CONFIGURATION_ONLY_SOURCE_FIELDS = ("connection_string",)
 # Ownership is left out of the unstored-fields check: the tool fills or folds
 # these itself (configured owner, `team` to `teamId`) and the stored record
 # returns them as `owner` and `team` objects, never as the sent ids, so a
 # comparison against the record would always report them as dropped.
 _SOURCE_OWNERSHIP_FIELDS = frozenset({"teamId", "ownerId", "team", "owner"})
+
+# SourceResource on hypercurrent develop marks syncedWithApiGateway hidden, so no
+# published contract lists it, yet every source read from dev carries it and every
+# auto-generated create sends it.
+SOURCE_FIELDS = ResourceFields(
+    "a source",
+    "SourceResource",
+    contract_omits=("syncedWithApiGateway",),
+    tool_aliases={"url": _SOURCE_URL_FIELD},
+)
+# A create takes a stream's address as stream_url and an AI source's as model_endpoint,
+# sent as the url; _merge_top_level_source_fields refuses one it cannot send.
+_TYPED_ADDRESS_FIELDS = {"stream_url": "STREAM", "model_endpoint": "AI"}
+SOURCE_CREATE_FIELDS = dataclasses.replace(
+    SOURCE_FIELDS,
+    tool_aliases={
+        **SOURCE_FIELDS.tool_aliases,
+        **dict.fromkeys(_TYPED_ADDRESS_FIELDS, _SOURCE_URL_FIELD),
+    },
+)
 
 # Source fields the registered manage_sources tool also accepts at the top level.
 _TOP_LEVEL_SOURCE_FIELDS = ("name", "type", "url", "description", "version", "connection_string")
@@ -127,9 +151,10 @@ def _merge_top_level_source_fields(arguments: Dict[str, Any]) -> None:
     """Fold the top-level source fields into `arguments["source_data"]` (BACK-4662).
 
     A `source_data` value wins over the same field given at the top level. A stream
-    source's `stream_url` or an AI source's `model_endpoint` becomes its `url` when no
-    url was given; neither is forwarded under its own name. The caller's `source_data`
-    dict is copied, never mutated.
+    source's `stream_url` or an AI source's `model_endpoint` becomes its `url`; neither
+    is forwarded under its own name, and one given for another type (API when none is
+    given) or beside a different `url` is refused. The caller's `source_data` dict is
+    copied, never mutated.
     """
     nested = arguments.get("source_data")
     if nested is not None and not isinstance(nested, dict):
@@ -142,17 +167,56 @@ def _merge_top_level_source_fields(arguments: Dict[str, Any]) -> None:
     }
     merged.update(nested or {})
 
-    stream_url = merged.pop("stream_url", None) or arguments.get("stream_url")
-    model_endpoint = merged.pop("model_endpoint", None) or arguments.get("model_endpoint")
-    if not merged.get("url"):
-        declared_type = merged.get("type")
-        declared_type = declared_type.lower() if isinstance(declared_type, str) else ""
-        if declared_type == "stream" and stream_url:
-            merged["url"] = stream_url
-        elif declared_type == "ai" and model_endpoint:
-            merged["url"] = model_endpoint
+    for field, address_type in _TYPED_ADDRESS_FIELDS.items():
+        address = merged.pop(field, None) or arguments.get(field)
+        if address:
+            _refuse_a_typed_address_the_create_would_drop(field, address, address_type, merged)
+            merged["url"] = address
 
     arguments["source_data"] = merged
+
+
+def _refuse_a_typed_address_the_create_would_drop(
+    field: str, address: Any, address_type: str, source_data: Dict[str, Any]
+) -> None:
+    declared = source_data.get("type")
+    source_type = str(declared).upper() if declared else "API"
+    if source_type != address_type:
+        article = "an" if address_type[0] in "AEIOU" else "a"
+        default_note = "" if declared else " (the type a source gets when none is given)"
+        raise create_structured_validation_error(
+            message=(
+                f"`{field}` is the address of {article} {address_type} source, and this source's "
+                f"type is {source_type}{default_note}. {NOTHING_SENT}"
+            ),
+            field=f"source_data.{field}",
+            value=address,
+            suggestions=[
+                "Send the address as url, which every source type takes",
+                f"Or set type to {address_type}",
+            ],
+        )
+    url = source_data.get("url")
+    if url and url != address:
+        raise create_structured_validation_error(
+            message=f"`{field}` and `url` name different addresses, and a source has one. {NOTHING_SENT}",
+            field=f"source_data.{field}",
+            value=address,
+            suggestions=["Send the address once, as url"],
+        )
+
+
+def _source_create_arguments(arguments: Dict[str, Any]) -> Dict[str, Any]:
+    """A copy of a create's arguments with the top-level source fields folded in, refusing an unknown field.
+
+    The caller's dict is left as sent: standardized_tool_execution runs the action
+    again with the same dict after some failures, and a folded `connection_string`
+    would then read as a key the caller sent inside `source_data`.
+    """
+    SOURCE_CREATE_FIELDS.refuse_unknown(arguments.get("source_data"), container="source_data")
+    folded = dict(arguments)
+    _merge_top_level_source_fields(folded)
+    return folded
 
 
 _UNKNOWN_SOURCE_OWNER_MESSAGE = (
@@ -400,21 +464,10 @@ class SourceManager:
             source_data["type"] = "API"  # Default type
         self._normalize_source_type(source_data)
 
-        # authentication and connection_string go to configuration, which the
-        # platform drops; the create answer names them as not stored.
-        configuration = source_data.get("configuration", {})
-
-        # Move authentication to configuration if provided as top-level field
-        if "authentication" in source_data and "authentication" not in configuration:
-            configuration["authentication"] = source_data.pop("authentication")
-
-        # Move connection_string to configuration if provided as top-level field
-        if "connection_string" in source_data and "connection_string" not in configuration:
-            configuration["connection_string"] = source_data.pop("connection_string")
-
-        # Set configuration if we have any config data
-        if configuration:
-            source_data["configuration"] = configuration
+        # A top-level connection_string goes to configuration, which the platform
+        # drops; the create answer names it as not stored.
+        if "connection_string" in source_data:
+            source_data["configuration"] = {"connection_string": source_data.pop("connection_string")}
 
         # DEBUG: Log the source data being sent, without the fields that can carry a
         # connection string, credentials or a credentialed URL (BACK-4662)
@@ -457,7 +510,7 @@ class SourceManager:
                 examples={
                     "usage": "update(source_id='src_123', source_data={'url': 'https://new-api.example.com'})",
                     "partial_update": "Only provide the fields you want to update",
-                    "updatable_fields": ["name", "url", "configuration"],
+                    "updatable_fields": ["name", "description", "url", "tags", "metadata"],
                     "metadata": "Send metadata as a string of name=value pairs separated by commas, such as 'region=eu, tier=gold'; the keys sent are merged into the source's stored metadata. A comma always ends a value",
                     "integration_context": "INTEGRATION: Partial updates preserve existing source configuration while changing specific fields",
                 },
@@ -465,6 +518,7 @@ class SourceManager:
 
         if not isinstance(source_data, dict):
             return source_id, source_data
+        SOURCE_FIELDS.refuse_unknown(source_data, container="source_data")
         changes = _with_url_as_resource(source_data, outcome="changed")
         # Normalize enum casing client-side so update accepts the same
         # lowercase input that create silently accepts (the backend rejects
@@ -493,9 +547,9 @@ class SourceManager:
             action_context="update source",
         )
 
-    async def delete_source(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        """Delete source."""
-        source_id = arguments.get("source_id")
+    @staticmethod
+    def _require_delete_id(arguments: Dict[str, Any]) -> str:
+        source_id: Optional[str] = arguments.get("source_id")
         if not source_id:
             raise create_structured_missing_parameter_error(
                 parameter_name="source_id",
@@ -507,7 +561,17 @@ class SourceManager:
                     "integration_context": "INTEGRATION: Source deletion permanently removes data connection and configuration",
                 },
             )
+        return source_id
 
+    async def preview_delete(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Read the source delete_source would delete, deleting nothing."""
+        return await self.update_handler.read_current(
+            self._require_delete_id(arguments), self.update_config_factory.get_config("sources")
+        )
+
+    async def delete_source(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Delete source."""
+        source_id = self._require_delete_id(arguments)
         result = await self.client.delete_source(source_id)
         return result
 
@@ -628,10 +692,7 @@ class SourceValidator:
                             "name": "External API",
                             "type": "api",
                             "description": "REST API data source",
-                            "configuration": {
-                                "url": "https://api.example.com/v1/data",
-                                "headers": {"Content-Type": "application/json"},
-                            },
+                            "url": "https://api.example.com/v1/data",
                         },
                     },
                     {
@@ -643,11 +704,7 @@ class SourceValidator:
                             "name": "Data Stream",
                             "type": "stream",
                             "description": "Real-time data stream source",
-                            "configuration": {
-                                "stream_url": "wss://stream.example.com/data",
-                                "protocol": "websocket",
-                                "buffer_size": 1000,
-                            },
+                            "stream_url": "wss://stream.example.com/data",
                         },
                     },
                     {
@@ -659,10 +716,7 @@ class SourceValidator:
                             "name": "AI Model",
                             "type": "ai",
                             "description": "AI model source for monitoring",
-                            "configuration": {
-                                "model_endpoint": "https://api.openai.com/v1",
-                                "model_name": "gpt-4",
-                            },
+                            "model_endpoint": "https://api.openai.com/v1",
                         },
                     },
                 ]
@@ -861,7 +915,7 @@ class SourceManagement(ToolBase):
                 },
                 "source_data": {
                     "type": "object",
-                    "description": "Source configuration data - contains all fields for create/update operations",
+                    "description": "Source configuration data - contains all fields for create/update operations. " + UNKNOWN_FIELDS_NOTE,
                     "properties": {
                         # Required creation fields
                         "name": {
@@ -886,11 +940,11 @@ class SourceManagement(ToolBase):
                         # Advanced creation fields
                         "stream_url": {
                             "type": "string",
-                            "description": "Stream URL for stream-type sources",
+                            "description": "Stream URL for stream-type sources, stored as the url on create; an update takes url",
                         },
                         "model_endpoint": {
                             "type": "string",
-                            "description": "Model endpoint for AI-type sources",
+                            "description": "Model endpoint for AI-type sources, stored as the url on create; an update takes url",
                         },
                     },
                     "required": ["name"],  # Only name required within source_data
@@ -1051,8 +1105,7 @@ class SourceManagement(ToolBase):
                 ]
 
             elif action == "create":
-                # Enhanced unified create action with auto-generation support
-                _merge_top_level_source_fields(arguments)
+                arguments = _source_create_arguments(arguments)
                 source_data = _checked_source_create_data(arguments.get("source_data", {}))
                 arguments["source_data"] = source_data
                 caller_fields = _caller_source_fields(source_data)
@@ -1181,15 +1234,14 @@ class SourceManagement(ToolBase):
                 ]
 
             elif action == "delete":
-                # Handle dry_run mode for delete operations
-                dry_run = arguments.get("dry_run", False)
-                if dry_run:
-                    source_id = arguments.get("source_id")
+                if arguments.get("dry_run", False):
+                    source = await source_manager.preview_delete(arguments)
                     return [
                         TextContent(
                             type="text",
                             text=f"**DRY RUN MODE - Source Deletion**\n\n"
-                            f"**Would delete source:** {source_id}\n\n"
+                            f"**Would delete source:** {arguments['source_id']} "
+                            f"({stored_name(source)})\n\n"
                             f"**Dry Run:** True (no actual deletion performed)\n\n"
                             f"**Warning:** This action cannot be undone in real mode",
                         )
@@ -1228,7 +1280,7 @@ class SourceManagement(ToolBase):
                 return [TextContent(type="text", text=examples)]
 
             elif action == "validate":
-                _merge_top_level_source_fields(arguments)
+                arguments = _source_create_arguments(arguments)
                 source_data = arguments.get("source_data")
                 auto_generate = arguments.get("auto_generate", True)  # Get auto_generate parameter
 
@@ -1303,7 +1355,7 @@ class SourceManagement(ToolBase):
                     field="action",
                     value=action,
                     suggestions=[
-                        "Use get_capabilities() to see all available source types and authentication methods",
+                        "Use get_capabilities() to see all available source types and fields",
                         "Check the action name for typos",
                         "Use get_examples() to see working source configuration templates",
                         "For source creation, use 'create' with source_data={'name': ...}",
@@ -1581,9 +1633,9 @@ class SourceManagement(ToolBase):
                 "example": "list(filters={'query': 'payments'}, page=0, size=10)",
             },
             {
-                "title": "Update Source Configuration",
-                "description": "Modify source settings like endpoints and configuration",
-                "example": "update(source_id='src_123', source_data={'configuration': {...}})",
+                "title": "Update Source Endpoint",
+                "description": "Change the address a source points at",
+                "example": "update(source_id='src_123', source_data={'url': 'https://new-api.example.com'})",
             },
             {
                 "title": "Validate Source Setup",

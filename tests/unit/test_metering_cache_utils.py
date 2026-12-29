@@ -6,10 +6,6 @@ Covers:
 - _iso_utc timestamp generation
 - Request cache (clear/get/set)
 - _track_operation_time accumulation and trimming
-- _get_cache_key deterministic generation
-- _cache_validation_result with FIFO eviction
-- _get_cached_validation hit/miss
-- _calculate_cache_hit_rate division safety
 - get_performance_stats aggregation
 - _sanitize_for_logging secret masking
 - _extract_lookup_parameters parameter extraction
@@ -51,14 +47,6 @@ class TestMeteringTransactionManagerInit:
     def test_transaction_store_is_empty_dict(self):
         mgr = make_mgr()
         assert len(mgr.transaction_store) == 0
-
-    def test_validation_cache_is_empty(self):
-        mgr = make_mgr()
-        assert mgr._validation_cache == {}
-
-    def test_cache_max_size_default(self):
-        mgr = make_mgr()
-        assert mgr._cache_max_size == 1000
 
     def test_request_cache_is_empty(self):
         mgr = make_mgr()
@@ -222,177 +210,6 @@ class TestTrackOperationTime:
 
 
 # ===========================================================================
-# _get_cache_key
-# ===========================================================================
-
-
-class TestGetCacheKey:
-    """Verify deterministic cache key generation.
-
-    The key is a hash of the validated argument set, so these assert the
-    contract (same payload -> same key, differing validated field -> different
-    key) rather than a literal serialization format.
-    """
-
-    def test_basic_key_generation(self):
-        mgr = make_mgr()
-        data = {"model": "gpt-4", "provider": "OPENAI", "input_tokens": 100}
-        key = mgr._get_cache_key(data)
-        assert isinstance(key, str) and key
-        # Every validated field participates: changing any one of them moves
-        # the key, which is what stops a stale verdict being reused.
-        for field in ["model", "provider", "input_tokens"]:
-            assert mgr._get_cache_key({**data, field: "different"}) != key
-
-    def test_deterministic_same_data(self):
-        mgr = make_mgr()
-        data = {"model": "gpt-4", "input_tokens": 50, "output_tokens": 25}
-        assert mgr._get_cache_key(data) == mgr._get_cache_key(data)
-
-    def test_different_data_different_keys(self):
-        mgr = make_mgr()
-        data1 = {"model": "gpt-4", "input_tokens": 100}
-        data2 = {"model": "gpt-3.5", "input_tokens": 100}
-        assert mgr._get_cache_key(data1) != mgr._get_cache_key(data2)
-
-    def test_empty_data_has_its_own_stable_key(self):
-        mgr = make_mgr()
-        key = mgr._get_cache_key({})
-        assert key == mgr._get_cache_key({})
-        assert key != mgr._get_cache_key({"model": "gpt-4"})
-
-    def test_key_does_not_embed_raw_values(self):
-        """A bounded hash, not a concatenation: the key length stays fixed and
-        caller data (which can be personal) is not carried in cache keys."""
-        mgr = make_mgr()
-        short = mgr._get_cache_key({"model": "gpt-4"})
-        long = mgr._get_cache_key({"model": "gpt-4", "agent": "a" * 400})
-        assert len(short) == len(long)
-        assert "gpt-4" not in short
-
-    def test_field_order_does_not_change_the_key(self):
-        mgr = make_mgr()
-        assert mgr._get_cache_key({"model": "gpt-4", "provider": "OPENAI"}) == mgr._get_cache_key(
-            {"provider": "OPENAI", "model": "gpt-4"}
-        )
-
-    def test_only_validated_fields_used(self):
-        """A field the validator never reads cannot change the verdict, so it
-        must not fragment the cache either."""
-        mgr = make_mgr()
-        assert mgr._get_cache_key({"model": "gpt-4", "extra_field": "ignored"}) == mgr._get_cache_key(
-            {"model": "gpt-4"}
-        )
-
-    def test_duration_ms_included(self):
-        mgr = make_mgr()
-        assert mgr._get_cache_key({"duration_ms": 500}) != mgr._get_cache_key({"duration_ms": 501})
-        assert mgr._get_cache_key({"duration_ms": 500}) != mgr._get_cache_key({})
-
-
-# ===========================================================================
-# _cache_validation_result / _get_cached_validation
-# ===========================================================================
-
-
-class TestValidationCache:
-    """Verify cache storage, retrieval, and FIFO eviction."""
-
-    def test_cache_and_retrieve_true(self):
-        mgr = make_mgr()
-        data = {"model": "gpt-4"}
-        mgr._cache_validation_result(data, True)
-        assert mgr._get_cached_validation(data) is True
-
-    def test_cache_and_retrieve_false(self):
-        mgr = make_mgr()
-        data = {"model": "bad-model"}
-        mgr._cache_validation_result(data, False)
-        assert mgr._get_cached_validation(data) is False
-
-    def test_cache_miss_returns_none(self):
-        mgr = make_mgr()
-        assert mgr._get_cached_validation({"model": "uncached"}) is None
-
-    def test_fifo_eviction_at_max_size(self):
-        mgr = make_mgr()
-        mgr._cache_max_size = 10  # Small for testing
-
-        # Fill cache to capacity
-        for i in range(10):
-            mgr._cache_validation_result({"model": f"model_{i}"}, True)
-        assert len(mgr._validation_cache) == 10
-
-        # Add one more - should trigger eviction of first 100 (but we only have 10, so removes all early ones)
-        # Actually eviction removes first 100 keys, but with max_size=10,
-        # the cache has exactly 10 entries so it evicts first 100 (all of them)
-        # then adds the new one
-        mgr._cache_validation_result({"model": "model_10"}, True)
-
-        # The new entry should be present
-        assert mgr._get_cached_validation({"model": "model_10"}) is True
-
-    def test_fifo_eviction_removes_oldest_entries(self):
-        mgr = make_mgr()
-        mgr._cache_max_size = 200
-
-        # Fill cache to 200
-        for i in range(200):
-            mgr._validation_cache[f"key_{i}"] = True
-        assert len(mgr._validation_cache) == 200
-
-        # Adding one more triggers eviction of first 100
-        mgr._cache_validation_result({"model": "new"}, True)
-        # Should have 200 - 100 + 1 = 101 entries
-        assert len(mgr._validation_cache) == 101
-        # First 100 should be gone
-        assert "key_0" not in mgr._validation_cache
-        assert "key_99" not in mgr._validation_cache
-        # Entry 100 should still exist
-        assert "key_100" in mgr._validation_cache
-
-
-# ===========================================================================
-# _calculate_cache_hit_rate
-# ===========================================================================
-
-
-class TestCalculateCacheHitRate:
-    """Verify cache hit rate calculation and division safety."""
-
-    def test_empty_cache_returns_zero(self):
-        mgr = make_mgr()
-        assert mgr._calculate_cache_hit_rate() == 0.0
-
-    def test_partial_fill_returns_percentage(self):
-        mgr = make_mgr()
-        # Fill with 500 entries out of 1000 max
-        for i in range(500):
-            mgr._validation_cache[f"key_{i}"] = True
-        rate = mgr._calculate_cache_hit_rate()
-        assert rate == 50.0
-
-    def test_full_cache_returns_100(self):
-        mgr = make_mgr()
-        for i in range(1000):
-            mgr._validation_cache[f"key_{i}"] = True
-        assert mgr._calculate_cache_hit_rate() == 100.0
-
-    def test_capped_at_100(self):
-        mgr = make_mgr()
-        # Artificially add more than max_size
-        for i in range(1500):
-            mgr._validation_cache[f"key_{i}"] = True
-        assert mgr._calculate_cache_hit_rate() == 100.0
-
-    def test_single_entry(self):
-        mgr = make_mgr()
-        mgr._validation_cache["one"] = True
-        rate = mgr._calculate_cache_hit_rate()
-        assert rate == pytest.approx(0.1)
-
-
-# ===========================================================================
 # get_performance_stats
 # ===========================================================================
 
@@ -420,14 +237,6 @@ class TestGetPerformanceStats:
         assert stats["submit"]["max_ms"] == 300.0
         assert stats["submit"]["last_ms"] == 300.0
 
-    def test_stats_include_cache_info(self):
-        mgr = make_mgr()
-        stats = mgr.get_performance_stats()
-        assert "validation_cache" in stats
-        assert stats["validation_cache"]["size"] == 0
-        assert stats["validation_cache"]["max_size"] == 1000
-        assert stats["validation_cache"]["hit_rate"] == 0.0
-
     def test_single_measurement(self):
         mgr = make_mgr()
         mgr._operation_times["validate"] = [42.5]
@@ -437,13 +246,6 @@ class TestGetPerformanceStats:
         assert stats["validate"]["min_ms"] == 42.5
         assert stats["validate"]["max_ms"] == 42.5
         assert stats["validate"]["last_ms"] == 42.5
-
-    def test_cache_stats_reflect_entries(self):
-        mgr = make_mgr()
-        mgr._validation_cache = {f"k{i}": True for i in range(50)}
-        stats = mgr.get_performance_stats()
-        assert stats["validation_cache"]["size"] == 50
-        assert stats["validation_cache"]["hit_rate"] == pytest.approx(5.0)
 
 
 # ===========================================================================

@@ -1,8 +1,9 @@
-"""BACK-6120: the platform requests a Member or Department Admin sign-in may make.
+"""BACK-6120, BACK-7539: the platform requests a Member or Department Admin sign-in may make.
 
 ``scoped_caller_policy`` mirrors the platform's ``ScopedCallerPolicy``: a path
-template matches one segment per ``{id}``. Outside the platform host only the
-analytics host's usage by user and by department are open to these logins.
+template matches one segment per ``{id}``, and a literal route a template also
+fits is refused ahead of it. Outside the platform host only the analytics
+host's usage by user and by department are open to these logins.
 """
 from __future__ import annotations
 
@@ -34,6 +35,16 @@ DEPARTMENT_ADMIN = ScopedLogin.DEPARTMENT_ADMIN
         ("GET", f"{API}/ai/enforcement-events/summary"),
         ("GET", f"{API}/ai/enforcement-events/affected"),
         ("GET", f"{API}/ai/enforcement-events/history"),
+        ("GET", f"{API}/ai/enforcement-rules/a91XJp/coverage"),
+        ("GET", f"{API}/ai/enforcement-stops"),
+        ("GET", f"{API}/ai/enforcement-stops/summary"),
+        ("POST", "/profitstream/v3/api/analytics/query"),
+        ("GET", "/profitstream/v3/api/analytics/claude-code/cache-rewrites"),
+        ("GET", f"{API}/users/me/page-tab-preferences/costs"),
+        ("PUT", f"{API}/users/me/page-tab-preferences/costs"),
+        ("GET", f"{API}/users/me/ui-state/tables"),
+        ("PUT", f"{API}/users/me/ui-state/tables/budgets"),
+        ("DELETE", f"{API}/users/me/ui-state/tables/budgets"),
         ("GET", f"{API}/announcements/whats-new"),
         ("GET", f"{API}/teams/a91XJp/settings/coding-assistant-filter"),
         ("GET", f"{API}/ai/cost-controls?teamId=a91XJp&page=0"),
@@ -53,9 +64,23 @@ def test_every_scoped_login_may_make_the_scope_aware_reads(method, endpoint):
         ("GET", f"{API}/sources/ai/anomaly/an_1/changes/summary"),
         ("GET", f"{API}/sources/ai/alert"),
         ("GET", f"{API}/sources/ai/alert/al_1"),
+        ("GET", f"{API}/ai/enforcement-rules/a91XJp/roster"),
+        ("GET", f"{API}/ai/enforcement-rules/a91XJp/blocked-people"),
+        ("POST", f"{API}/ai/enforcement-rules/a91XJp/blocked-people/search"),
+        ("POST", f"{API}/directory/persons/search"),
+        ("GET", f"{API}/ai/alerts/an_1/budget/progress"),
+        ("GET", f"{API}/ai/alerts/budgets/portfolio"),
+        ("GET", f"{API}/ai/departments/253/allocation"),
+        ("GET", f"{API}/configurations/slack"),
         ("POST", f"{API}/ai/cost-controls"),
         ("PATCH", f"{API}/ai/cost-controls/cc_1"),
         ("DELETE", f"{API}/ai/cost-controls/cc_1"),
+        ("POST", f"{API}/ai/budget-moves/preview"),
+        ("POST", f"{API}/ai/budget-moves"),
+        ("POST", f"{API}/sources/ai/anomaly"),
+        ("PUT", f"{API}/sources/ai/anomaly/an_1"),
+        ("DELETE", f"{API}/sources/ai/anomaly/an_1"),
+        ("POST", f"{API}/ai/alerts/an_1/budget/reset"),
     ],
 )
 def test_only_a_department_admin_may_make_the_department_admin_requests(method, endpoint):
@@ -68,13 +93,18 @@ def test_only_a_department_admin_may_make_the_department_admin_requests(method, 
     [
         ("GET", f"{API}/ai/cost-controls/cc_1/changes"),
         ("POST", f"{API}/ai/cost-controls/department-group-preview"),
-        ("GET", f"{API}/ai/enforcement-rules/a91XJp/roster"),
         ("GET", f"{API}/ai/control-changes"),
         ("GET", f"{API}/ai/filter-values"),
         ("GET", f"{API}/sources/ai/anomaly/an_1/changes"),
         ("GET", f"{API}/sources/ai/anomaly/provider-dimensions/api-keys"),
-        ("PUT", f"{API}/sources/ai/anomaly/an_1"),
+        ("GET", f"{API}/sources/ai/anomaly/provider-dimensions"),
+        ("DELETE", f"{API}/sources/ai/anomaly/clear"),
         ("DELETE", f"{API}/sources/ai/anomaly"),
+        ("GET", f"{API}/ai/alerts/budgets/progress"),
+        ("GET", f"{API}/configurations/slack/slack_1"),
+        ("GET", f"{API}/ai/budget-moves"),
+        ("GET", f"{API}/ai/budget-positions/a91XJp/me"),
+        ("GET", f"{API}/priorities"),
         ("PUT", f"{API}/ai/cost-controls/cc_1"),
         ("GET", f"{API}/departments"),
         ("GET", f"{API}/users"),

@@ -51,8 +51,10 @@ INCOMPLETE_TOTALS_NOTE = (
     "Some checks could not run (marked failed below), so these totals are incomplete."
 )
 DEPARTMENTS_INCOMPLETE_NOTE = (
-    "The platform could not attribute every saving to a department, so the department "
-    "rows are incomplete."
+    "Some department savings could not be counted. Still give the departments in the "
+    "order below, and name the largest or smallest when asked: the numbers run across "
+    "all pages, so number 1 is the largest. In the whole answer, say once that the "
+    "figures may be low."
 )
 DEPARTMENTS_UNAVAILABLE_NOTE = (
     "No department breakdown is available, which is not a zero saving: the totals above "
@@ -161,6 +163,8 @@ class SavingsFindingsFormatter:
             setup = departments.setup_message or f"Department setup is {departments.setup_status}."
             return lines + [setup, DEPARTMENTS_UNAVAILABLE_NOTE, ""]
         lines.append(DEPARTMENT_FLOOR_NOTE)
+        if departments.complete is False:
+            lines.append(DEPARTMENTS_INCOMPLETE_NOTE)
         lines += self._department_rows(departments)
         if departments.leftovers:
             lines.append("**Outside the ranked departments**")
@@ -168,8 +172,6 @@ class SavingsFindingsFormatter:
                 f"- {leftover.label}: {leftover.savings_money or MISSING} a month"
                 for leftover in departments.leftovers
             ]
-        if departments.complete is False:
-            lines.append(DEPARTMENTS_INCOMPLETE_NOTE)
         lines += [f"- {note}" for note in departments.notes]
         return lines + pagination_lines(departments.paging, "department", "departments") + [""]
 

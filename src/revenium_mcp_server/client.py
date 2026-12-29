@@ -31,9 +31,12 @@ from .auth.scoped_login_refusal import (
     OVERSIZED_REACH_CODE,
     OVERSIZED_REACH_STATUS,
     ScopedLoginRefused,
+    names_a_feature_gate,
     refusal_before_sending,
     refusal_from_platform,
     refusal_of_an_oversized_reach,
+    running_action_is_closed,
+    running_action_words_a_feature_gate,
 )
 from .change_reason_contract import CHANGE_REASON_FIELD, normalized_change_reason
 from .config_store import get_config_store, get_config_value
@@ -56,6 +59,7 @@ from .log_context import (
     secret_field_values,
 )
 from .logging_config import async_operation_context
+from .platform_api_key import RefusedApiKeyError
 from .platform_lockout import lockout_message, platform_lockouts, stated_wait_seconds
 
 
@@ -533,6 +537,16 @@ def _head(text: Optional[str]) -> Optional[str]:
     return text[:_LOGGED_RESPONSE_TEXT_LIMIT] if text else None
 
 
+_FIELDLESS_DETAIL_KEY = "error"
+
+
+def _detail_text(key: str, text: str) -> str:
+    """One ``details`` entry of a refusal, naming its field unless the text already starts with it."""
+    if key == _FIELDLESS_DETAIL_KEY or re.match(rf"{re.escape(key)}[\s:]", text, re.IGNORECASE):
+        return text
+    return f"{key}: {text}"
+
+
 def _sanitize_error_text(text: str) -> str:
     """Apply the HTTP-error sanitizers in the right order.
 
@@ -718,6 +732,11 @@ class ReveniumClient:
                 logger.info(
                     f"Loaded auth configuration with base URL: {self._auth_config.base_url}"
                 )
+            except RefusedApiKeyError as refusal:
+                from .common.auth_response_envelope import auth_error_to_tool_error
+
+                logger.error(f"Failed to load auth configuration: {refusal}")
+                raise auth_error_to_tool_error(str(refusal)) from refusal
             except AuthenticationError as exc:
                 from .common.auth_response_envelope import (
                     auth_error_to_tool_error,
@@ -880,17 +899,14 @@ class ReveniumClient:
             return (
                 "**Suggestions:**\n"
                 "• Check the error above for the field the platform refused; a value outside its accepted list (a period, persist duration or operator) is the usual cause\n"
-                "• A bare field name after the platform's message is a required field that was not sent\n"
                 "• To clear an optional setting such as triggerAfterPersistsDuration, send null\n"
-                "• Use get_examples() for a valid alert payload, or create_threshold_alert() for a ready-made threshold alert\n"
-                "• Review the debug logs for detailed request data"
+                "• Use get_examples() for a valid alert payload, or create_threshold_alert() for a ready-made threshold alert"
             )
         resource_label, _ = self._resource_label_from_endpoint(endpoint or "")
         return (
             "**Suggestions:**\n"
             f"• Check the error above for the exact field the server rejected\n"
-            f"• Use get_capabilities() / get_examples() on this tool for the valid {resource_label.lower()} payload shape\n"
-            "• Review the debug logs for detailed request data"
+            f"• Use get_capabilities() / get_examples() on this tool for the valid {resource_label.lower()} payload shape"
         )
 
     def _enhance_not_found_error(self, error_text: str, endpoint: str) -> Optional[str]:
@@ -960,10 +976,14 @@ class ReveniumClient:
             if "details" in error_data:
                 details = error_data["details"]
                 if isinstance(details, dict):
-                    # Render the values as plain text — str(dict) produces a
+                    # Render the entries as plain text — str(dict) produces a
                     # Python dict-repr that the leak sanitizer strips, taking
                     # the backend's useful detail with it.
-                    parts = [str(v) for v in details.values() if str(v) and str(v) != message]
+                    parts = [
+                        _detail_text(str(k), str(v))
+                        for k, v in details.items()
+                        if v is not None and str(v) and str(v) != message
+                    ]
                     details_str = "; ".join(parts)
                 elif isinstance(details, list):
                     details_str = "; ".join(str(d) for d in details if str(d) != message)
@@ -1370,21 +1390,24 @@ class ReveniumClient:
         self, method: str, endpoint: str, base_url: Optional[str]
     ) -> None:
         login = self._scoped_login
-        if login is None or not refuses_request(
+        if login is None:
+            return
+        if running_action_is_closed() or refuses_request(
             login, method, endpoint, sent_to_platform=base_url is None
         ):
-            return
-        raise refusal_before_sending(login, method, endpoint)
+            raise refusal_before_sending(login, method, endpoint)
 
     def _refuse_a_forbidden_scoped_login(
         self, status_code: int, error_data: Any, platform_text: str
     ) -> None:
-        """A 403 that names no cause of its own is the platform closing the request to a scoped login."""
+        """A 403 that names no cause of its own is the platform closing the request to a scoped login,
+        or a feature gate, which only the actions that word it themselves are left to answer."""
         login = self._scoped_login
         if (
             login is None
             or status_code != PERMISSION_REFUSAL_STATUS
             or not self._names_no_handler_cause(status_code, _code_named_by(error_data))
+            or (names_a_feature_gate(platform_text) and running_action_words_a_feature_gate())
         ):
             return
         raise refusal_from_platform(login, f"HTTP {PERMISSION_REFUSAL_STATUS}: {platform_text}")
@@ -2690,6 +2713,42 @@ class ReveniumClient:
             params["blockedNowOffset"] = blocked_now_offset
         return cast(Dict[str, Any], await self.get(
             f"/profitstream/v2/api/ai/enforcement-rules/{self._quote_path_segment(self.team_id)}/coverage", params=params
+        ))
+
+    async def get_blocked_people(
+        self,
+        offset: Optional[int] = None,
+        department_id: Optional[int] = None,
+        sort: Optional[str] = None,
+        direction: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Read one page of everyone a budget is blocking right now (operationId list_blocked_people).
+
+        The team id is the path segment, as on ``get_enforcement_coverage``; each query
+        parameter is sent only when given, so the platform's own defaults apply otherwise.
+
+        Args:
+            offset: Where the page of 25 starts, sent as ``offset``
+            department_id: Only this department and its sub-departments, sent as ``departmentId``
+            sort: person, department, budget, used, limit or resets
+            direction: asc or desc
+
+        Returns:
+            The BlockedPeopleAnswer as the platform sent it.
+        """
+        params: Dict[str, Any] = {
+            name: value
+            for name, value in (
+                ("offset", offset),
+                ("departmentId", department_id),
+                ("sort", sort),
+                ("direction", direction),
+            )
+            if value is not None
+        }
+        return cast(Dict[str, Any], await self.get(
+            f"/profitstream/v2/api/ai/enforcement-rules/{self._quote_path_segment(self.team_id)}/blocked-people",
+            params=params,
         ))
 
     # Invoices API methods

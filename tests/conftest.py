@@ -144,6 +144,27 @@ def _forget_platform_lockouts():
         module.platform_lockouts.clear()
 
 
+AUTH_MODULES = (
+    "src.revenium_mcp_server.auth",
+    "revenium_mcp_server.auth",
+)
+
+
+def _forget_loaded_auth_configurations() -> None:
+    for name in AUTH_MODULES:
+        module = sys.modules.get(name)
+        if module is not None:
+            module.ConfigManager().clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _forget_auth_configurations():
+    """ConfigManager is process-wide: the configuration one test loads must not answer the next."""
+    _forget_loaded_auth_configurations()
+    yield
+    _forget_loaded_auth_configurations()
+
+
 class LockoutClock:
     """A monotonic clock the tests move by hand."""
 

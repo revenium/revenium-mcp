@@ -30,11 +30,8 @@ from src.revenium_mcp_server.alerts.update_fidelity import (
 )
 from src.revenium_mcp_server.client import ReveniumAPIError
 from src.revenium_mcp_server.common.error_handling import api_error_refusal
-from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 from src.revenium_mcp_server.models import GroupByDimension, MetricType
-from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
-from src.revenium_mcp_server.validators import detection_rule_metrics
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, answer, threshold_alert
 
 ONE_TOOL = [{"dimension": "TOOL", "operator": "IS", "value": "web_search"}]
@@ -381,33 +378,6 @@ class TestToolMetricsArePublished:
         assert METRIC_BUCKETS["tool_metrics"] == PUBLISHED_TOOL_METRICS
         assert TOOL_DIMENSION_METRICS == PUBLISHED_TOOL_METRICS
 
-    def test_the_schema_lists_the_tool_metrics_beside_the_others(self):
-        capabilities = AlertSchemaDiscovery().get_capabilities()
-
-        assert capabilities["metrics"]["tool_metrics"] == list(PUBLISHED_TOOL_METRICS)
-        assert set(PUBLISHED_TOOL_METRICS) <= set(capabilities["metrics"]["all"])
-
-    def test_the_agent_summary_names_the_tool_metrics(self):
-        summary = AlertSchemaDiscovery().get_agent_friendly_summary()
-
-        assert summary["quick_reference"]["available_metrics"]["tool"] == list(PUBLISHED_TOOL_METRICS)
-
-    def test_the_published_alert_parameters_name_the_tool_metrics_and_dimension(self):
-        properties = JSONSchemaValidator()._build_alerts_schema()["properties"]
-        alert = properties["anomaly_data"]["properties"]
-        rule = alert["detection_rules"]["items"]["properties"]
-
-        assert set(PUBLISHED_TOOL_METRICS) <= set(properties["metric"]["enum"])
-        assert {"tool_cost", "tool_call_count"} <= set(rule["metric"]["enum"])
-        assert "TOOL" in properties["filters"]["items"]["properties"]["dimension"]["enum"]
-        assert "TOOL" in alert["filters"]["items"]["properties"]["dimension"]["enum"]
-
-    def test_a_detection_rule_publishes_every_metric_its_converter_accepts_and_no_other(self):
-        properties = JSONSchemaValidator()._build_alerts_schema()["properties"]
-        rule = properties["anomaly_data"]["properties"]["detection_rules"]["items"]["properties"]
-
-        assert sorted(rule["metric"]["enum"]) == sorted(detection_rule_metrics())
-
     def test_tool_is_a_grouping_dimension(self):
         assert GroupByDimension("TOOL") is GroupByDimension.TOOL
 
@@ -516,7 +486,7 @@ class TestToolMetricsReadFromText:
             ("alert me when tool spend exceeds $50 a month", "TOOL_COST"),
             ("notify when tool cost is over 20 dollars", "TOOL_COST"),
             ("alert when tool calls go above 1000 per day", "TOOL_CALL_COUNT"),
-            ("alert when api calls go above 1000 per day", "REQUESTS_PER_MINUTE"),
+            ("alert when api calls go above 1000 per day", "REQUEST_COUNT"),
             ("alert when spend exceeds $50", "TOTAL_COST"),
         ],
     )

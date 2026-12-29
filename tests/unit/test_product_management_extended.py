@@ -78,26 +78,26 @@ class TestHandleActionCreateReal:
         client.create_product.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_create_with_description_uses_nlp_fallback(self):
+    async def test_create_with_a_description_and_a_plan_stores_the_description_as_text(self):
         mgmt, client = _make_mgmt_with_client()
-        client.create_product.return_value = {"id": "p_nlp", "name": "API Service"}
+        client.create_product.return_value = {"id": "p_desc", "name": "Premium API"}
+        product_data = {
+            key: value for key, value in _flat_fee_product_data().items() if key != "description"
+        }
 
         with patch(
-            "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
-        ) as MockEngine:
-            MockEngine.validate_for_mcp.return_value = {"isError": False, "content": []}
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value",
-                return_value=None,
-            ):
-                result = await mgmt.handle_action(
-                    "create",
-                    {"description": "A premium API access plan"},
-                )
+            "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value",
+            return_value=None,
+        ):
+            await mgmt.handle_action(
+                "create",
+                {"description": "Premium API access for $99 per month", "product_data": product_data},
+            )
 
-        # Create must return a non-empty response that references the product
-        assert len(result[0].text) > 0
-        assert "API Service" in result[0].text or "p_nlp" in result[0].text or "created" in result[0].text.lower()
+        sent = client.create_product.call_args[0][0]
+        assert sent["description"] == "Premium API access for $99 per month"
+        assert sent["name"] == product_data["name"]
+        assert sent["plan"] == product_data["plan"]
 
 
 # ===========================================================================
@@ -309,7 +309,6 @@ class TestHandleActionEnhancedFeatures:
         with patch.object(ProductEnhancementProcessor, "__init__", return_value=None):
             ep = ProductEnhancementProcessor.__new__(ProductEnhancementProcessor)
             ep.create_simple = AsyncMock(return_value={"id": "p_simple", "name": "Simple"})
-            ep.nlp_processor = None
 
             with patch.object(mgmt, "_setup_managers", new_callable=AsyncMock, return_value=(MagicMock(), ep, MagicMock())):
                 result = await mgmt.handle_action("create_simple", {"name": "Simple"})
@@ -325,7 +324,6 @@ class TestHandleActionEnhancedFeatures:
             ep.create_simple = AsyncMock(
                 return_value={"id": "p_simple", "name": "Simple", "published": False, "sources": []}
             )
-            ep.nlp_processor = None
 
             with patch.object(mgmt, "_setup_managers", new_callable=AsyncMock, return_value=(MagicMock(), ep, MagicMock())):
                 result = await mgmt.handle_action("create_simple", {"name": "Simple"})
@@ -340,7 +338,6 @@ class TestHandleActionEnhancedFeatures:
         with patch.object(ProductEnhancementProcessor, "__init__", return_value=None):
             ep = ProductEnhancementProcessor.__new__(ProductEnhancementProcessor)
             ep.get_templates = AsyncMock(return_value={"templates": []})
-            ep.nlp_processor = None
 
             with patch.object(mgmt, "_setup_managers", new_callable=AsyncMock, return_value=(MagicMock(), ep, MagicMock())):
                 result = await mgmt.handle_action("get_templates", {})
@@ -354,7 +351,6 @@ class TestHandleActionEnhancedFeatures:
         with patch.object(ProductEnhancementProcessor, "__init__", return_value=None):
             ep = ProductEnhancementProcessor.__new__(ProductEnhancementProcessor)
             ep.suggest_template = AsyncMock(return_value={"suggestion": "API Plan"})
-            ep.nlp_processor = None
 
             with patch.object(mgmt, "_setup_managers", new_callable=AsyncMock, return_value=(MagicMock(), ep, MagicMock())):
                 result = await mgmt.handle_action("suggest_template", {"description": "API"})
@@ -368,7 +364,6 @@ class TestHandleActionEnhancedFeatures:
         with patch.object(ProductEnhancementProcessor, "__init__", return_value=None):
             ep = ProductEnhancementProcessor.__new__(ProductEnhancementProcessor)
             ep.clarify_pricing = AsyncMock(return_value={"clarification": "tiered pricing"})
-            ep.nlp_processor = None
 
             with patch.object(mgmt, "_setup_managers", new_callable=AsyncMock, return_value=(MagicMock(), ep, MagicMock())):
                 result = await mgmt.handle_action("clarify_pricing", {"text": "pricing question"})
@@ -570,10 +565,14 @@ class TestInternalHandlerMethods:
     @pytest.mark.asyncio
     async def test_handle_delete_dry_run(self):
         mgmt = ProductManagement()
-        result = await mgmt._handle_delete_dry_run({"product_id": "p_del"})
+        manager = _preview_manager("p_del")
+        manager.client.delete_product = AsyncMock()
+        result = await mgmt._handle_delete_dry_run({"product_id": "p_del"}, manager)
         assert "DRY RUN" in result[0].text
-        assert "p_del" in result[0].text
+        assert "p_del (Stored)" in result[0].text
         assert "cannot be undone" in result[0].text.lower()
+        manager.client.get_product_by_id.assert_awaited_once_with("p_del")
+        manager.client.delete_product.assert_not_awaited()
 
     def test_format_create_success_response_mentions_product_name(self):
         mgmt = ProductManagement()
@@ -792,6 +791,10 @@ _CREATE_FORMS = {
     "hybrid": lambda: {
         "description": "An API product billed per call",
         "product_data": {"name": "Custom"},
+    },
+    "description_with_plan": lambda: {
+        "description": "Premium API access",
+        "product_data": _flat_fee_product_data(),
     },
     "nothing": lambda: {},
     "name_without_auto_generate": lambda: {"name": "x", "auto_generate": False},

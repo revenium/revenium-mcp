@@ -1,6 +1,7 @@
 """Check that the fields an update sent are the ones the platform answers with."""
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any, Dict, List, Mapping, NoReturn, Sequence
 
 from .error_handling import ErrorCodes, ToolError
@@ -29,18 +30,47 @@ def fields_to_verify(
     }
 
 
+def _is_scalar_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, _COMPARABLE_TYPES) for item in value)
+
+
+def comparable_fields(changes: Mapping[str, Any]) -> Dict[str, Any]:
+    """The changes whose value an answer can be compared with: a scalar, or a list of scalars."""
+    return {
+        field: value
+        for field, value in changes.items()
+        if isinstance(value, _COMPARABLE_TYPES) or _is_scalar_list(value)
+    }
+
+
 def missing_from(answer: Mapping[str, Any], expected: Mapping[str, Any]) -> List[str]:
     return [field for field in expected if field not in answer]
 
 
+def _same_items(sent: List[Any], stored: Any) -> bool:
+    """The same items in any order, each by plain equality; no stored list reads as an empty one.
+
+    Unlike ``_same``, a blank item is not taken for a stored null: a stored list holding a null is never the same.
+    """
+    if stored is None:
+        return not sent
+    return _is_scalar_list(stored) and Counter(sent) == Counter(stored)
+
+
 def _same(sent: Any, stored: Any) -> bool:
+    if _is_scalar_list(sent):
+        return _same_items(sent, stored)
     return bool(sent == stored) or (sent == "" and stored is None)
+
+
+def describe_difference(field: str, sent: Any, stored: Any) -> str:
+    return f"{field} (sent {sent!r}, stored {stored!r})"
 
 
 def unapplied_fields(expected: Mapping[str, Any], stored: Mapping[str, Any]) -> Dict[str, str]:
     """Each expected field the stored record holds another value for, described for the caller."""
     return {
-        field: f"{field} (sent {sent!r}, stored {stored[field]!r})"
+        field: describe_difference(field, sent, stored[field])
         for field, sent in expected.items()
         if field in stored and not _same(sent, stored[field])
     }

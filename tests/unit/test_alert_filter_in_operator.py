@@ -14,14 +14,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from src.revenium_mcp_server.alert_operators import (
-    FILTER_IN_OPERATOR_NOTE,
     FILTER_LIST_OPERATOR,
     FILTER_OPERATORS,
     normalize_filter_operator,
     validate_filter_rows,
 )
-from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
-from src.revenium_mcp_server.schema_discovery import SchemaDiscoveryEngine
 from src.revenium_mcp_server.validators import InputValidator
 from src.revenium_mcp_server.alerts.anomaly_manager import (
     AnomalyManager,
@@ -29,7 +26,7 @@ from src.revenium_mcp_server.alerts.anomaly_manager import (
 )
 from src.revenium_mcp_server.common.error_handling import ToolError
 from src.revenium_mcp_server.exceptions import ValidationError
-from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
+from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 
 
 @pytest.fixture
@@ -69,37 +66,20 @@ class TestFilterOperatorVocabulary:
         assert normalize_filter_operator("matches_regex") == "MATCHES_REGEX"
 
 
-class TestFilterSchemaDeclaresValues:
-    """The published schema has to name `values`, or an agent cannot find it."""
+class TestCapabilitiesTeachTheInRow:
+    """get_capabilities names `values` and shows an IN row that carries its list there."""
 
-    def _filter_schemas(self):
-        schemas = JSONSchemaValidator().schemas["manage_alerts"]["properties"]
-        return [
-            schemas["anomaly_data"]["properties"]["filters"]["items"],
-            schemas["filters"]["items"],
-        ]
+    @pytest.mark.asyncio
+    async def test_the_filter_operators_section_lists_in_and_shows_its_row(self):
+        blocks = await AlertManagement(ucm_helper=None).handle_action("get_capabilities", {})
+        text = "\n".join(block.text for block in blocks)
+        section = text.split("## **Filter Operators**", 1)[1].split("\n## ", 1)[0]
 
-    def test_both_filter_schemas_declare_values(self):
-        for item_schema in self._filter_schemas():
-            assert "values" in item_schema["properties"]
-            values_schema = item_schema["properties"]["values"]
-            assert values_schema["type"] == "array"
-            assert values_schema["items"]["type"] == "string"
-
-    def test_both_filter_schemas_accept_in(self):
-        for item_schema in self._filter_schemas():
-            assert FILTER_LIST_OPERATOR in item_schema["properties"]["operator"]["enum"]
-
-    def test_value_is_no_longer_required(self):
-        """An IN row carries no `value`, so requiring it would forbid the shape."""
-        for item_schema in self._filter_schemas():
-            assert item_schema["required"] == ["dimension", "operator"]
-
-    def test_exclusivity_rule_is_published(self):
-        for item_schema in self._filter_schemas():
-            assert (
-                FILTER_IN_OPERATOR_NOTE in item_schema["properties"]["operator"]["description"]
-            )
+        assert "- **IN**\n" in section
+        assert (
+            '{"dimension": "MODEL", "operator": "IN", "values": ["gpt-4", "claude-sonnet-4-5"]}'
+        ) in section
+        assert "A row carries one or the other, never both." in section
 
 
 class TestValidateFilterRows:
@@ -380,31 +360,6 @@ class TestUserFriendlyFilterConversion:
             [{"field": "provider", "operator": "contains", "value": "openai"}]
         )
         assert rows == [{"dimension": "PROVIDER", "operator": "CONTAINS", "value": "openai"}]
-
-
-class TestFilterOperatorsStayOutOfOperatorType:
-    """IN is a filter operator; the platform refuses it as an operatorType."""
-
-    def test_alert_schema_operator_lists_exclude_in(self):
-        capabilities = AlertSchemaDiscovery().get_capabilities()
-        operators = capabilities["operators"]
-        for key, published in operators.items():
-            assert FILTER_LIST_OPERATOR not in published, key
-
-    def test_alert_schema_publishes_the_filter_vocabulary_separately(self):
-        capabilities = AlertSchemaDiscovery().get_capabilities()
-        assert capabilities["filter_operators"] == list(FILTER_OPERATORS)
-        assert capabilities["filter_row_shape"] == FILTER_IN_OPERATOR_NOTE
-
-    def test_detection_rule_operator_values_exclude_in(self):
-        discovery = AlertSchemaDiscovery()
-        assert FILTER_LIST_OPERATOR not in discovery._get_valid_values_for_field("operator")
-
-    def test_schema_discovery_engine_matches(self):
-        capabilities = SchemaDiscoveryEngine().get_capabilities("anomalies")
-        for key, published in capabilities["operators"].items():
-            assert FILTER_LIST_OPERATOR not in published, key
-        assert capabilities["filter_operators"] == list(FILTER_OPERATORS)
 
 
 class TestConfirmationsRenderTheList:

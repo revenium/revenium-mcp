@@ -513,6 +513,23 @@ class TestUnionFieldMessages:
         assert "3.7" in msg
         assert_no_framework_leak(msg)
 
+    def test_union_field_that_reports_the_string_branch_first_names_the_integer(self):
+        from src.revenium_mcp_server.middleware.framework_leak_guard import (
+            translate_pydantic_error,
+        )
+
+        def _union_tool(input_tokens: str | int | None = None):
+            return None
+
+        exc = _validation_error(_union_tool, {"input_tokens": 3.7})
+        assert [error["type"] for error in exc.errors()] == ["string_type", "int_from_float"]
+        msg = translate_pydantic_error(
+            exc, tool_name="manage_metering", accepted_params=["input_tokens"]
+        )
+        assert msg.count("'input_tokens'") == 1, f"stacked messages: {msg!r}"
+        assert "must be an integer" in msg
+        assert_no_framework_leak(msg)
+
 
 class TestListFieldMessages:
     """BACK-5094: a list argument sent as another type names the list shape."""

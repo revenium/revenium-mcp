@@ -8,8 +8,6 @@ import difflib
 import json
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
-from enum import Enum
-from functools import lru_cache
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -22,7 +20,6 @@ from typing import (
     Optional,
     Tuple,
     Union,
-    get_args,
 )
 
 if TYPE_CHECKING:
@@ -36,6 +33,7 @@ from ..analytics_parameters import TimePeriod
 from ..auth import auth_mode
 from ..analytics_window import CALENDAR_RANGE_MAX_DAYS, CalendarRangeError, capped_utc_instant_bounds
 from ..client import ReveniumAPIError, ReveniumClient
+from ..common.resource_fields import contract_enum_values
 from ..common.tool_surface import public_tool_for
 from ..common.error_handling import (
     ErrorCodes,
@@ -229,31 +227,14 @@ def _render_tool_report(action: str, read: "ToolReportRead") -> str:
     return with_unread_pages_notice(text, read.unread)
 
 
-@lru_cache(maxsize=1)
 def _tool_type_values() -> Tuple[str, ...]:
     """Tool categories the platform accepts, read off the generated contract model.
 
     BACK-2936: this list used to be hand-typed here and had drifted a value
     short (``HUMAN`` was missing), so a client that validated against the
     advertised schema could not create a category the server persists happily.
-    Deriving it from ``ToolResource.toolType`` in the BACK-2868 generated models
-    means the next contract change lands here with the codegen refresh instead
-    of waiting for someone to notice.
-
-    The generated module is large and nothing on the startup path needs it, so
-    it is imported on first use rather than at module import.
     """
-    from ..generated.hypercurrent_models import ToolResource  # noqa: PLC0415
-
-    annotation = ToolResource.model_fields["toolType"].annotation
-    for candidate in (annotation, *get_args(annotation)):
-        if isinstance(candidate, type) and issubclass(candidate, Enum):
-            return tuple(str(member.value) for member in candidate)
-    raise RuntimeError(
-        "ToolResource.toolType is no longer an enum in the generated models — "
-        "refresh specs/openapi/hypercurrent.json and the generated models, then "
-        "re-derive the advertised tool categories."
-    )
+    return contract_enum_values("ToolResource", "toolType")
 
 
 # The ToolResource fields a create or update writes (specs/openapi/hypercurrent.json).

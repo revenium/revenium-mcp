@@ -26,6 +26,29 @@ from .exceptions import InvalidInputError, ValidationError
 TIME_WINDOW_FORMAT = re.compile(r"^\d+[smhd]$")
 SUB_FIFTEEN_MINUTE_PERIODS = ("ONE_MINUTE", "FIVE_MINUTES", "TEN_MINUTES")
 
+TIME_WINDOW_PERIODS = {
+    # Time-based periods (for THRESHOLD alerts). The sub-15-minute
+    # windows stay mapped so refuse_sub_fifteen_minute_period names the rule.
+    "1m": "ONE_MINUTE",
+    "5m": "FIVE_MINUTES",
+    "10m": "TEN_MINUTES",
+    "15m": "FIFTEEN_MINUTES",
+    "30m": "THIRTY_MINUTES",
+    "1h": "ONE_HOUR",
+    "12h": "TWELVE_HOURS",
+    # The platform refuses TWENTY_FOUR_HOURS and SEVEN_DAYS although its
+    # contract lists them; DAILY and WEEKLY are the same rolling windows.
+    "24h": "DAILY",
+    "1d": "DAILY",
+    "7d": "WEEKLY",
+    "30d": "THIRTY_DAYS",
+    # Calendar periods (for CUMULATIVE_USAGE alerts)
+    "daily": "DAILY",
+    "weekly": "WEEKLY",
+    "monthly": "MONTHLY",
+    "quarterly": "QUARTERLY",
+}
+
 
 @lru_cache(maxsize=1)
 def detection_rule_metrics() -> Mapping[str, str]:
@@ -917,29 +940,6 @@ class InputValidator:
 
         metric_mapping = detection_rule_metrics()
 
-        period_mapping = {
-            # Time-based periods (for THRESHOLD alerts). The sub-15-minute
-            # windows stay mapped so refuse_sub_fifteen_minute_period names the rule.
-            "1m": "ONE_MINUTE",
-            "5m": "FIVE_MINUTES",
-            "10m": "TEN_MINUTES",
-            "15m": "FIFTEEN_MINUTES",
-            "30m": "THIRTY_MINUTES",
-            "1h": "ONE_HOUR",
-            "12h": "TWELVE_HOURS",
-            # The platform refuses TWENTY_FOUR_HOURS and SEVEN_DAYS although its
-            # contract lists them; DAILY and WEEKLY are the same rolling windows.
-            "24h": "DAILY",
-            "1d": "DAILY",
-            "7d": "WEEKLY",
-            "30d": "THIRTY_DAYS",
-            # Calendar periods (for CUMULATIVE_USAGE alerts)
-            "daily": "DAILY",
-            "weekly": "WEEKLY",
-            "monthly": "MONTHLY",
-            "quarterly": "QUARTERLY",
-        }
-
         # Extract detection rule (assume first rule for now)
         if not user_data.get("detection_rules"):
             raise ValidationError(
@@ -1098,11 +1098,11 @@ class InputValidator:
                     f"CUMULATIVE_USAGE: Unrecognized period '{period}', defaulting to DAILY"
                 )
         else:
-            if period not in period_mapping:
+            if period not in TIME_WINDOW_PERIODS:
                 raise InputValidator._time_window_refusal(
-                    period, period_mapping, alert_type, user_data.get("dataSource")
+                    period, TIME_WINDOW_PERIODS, alert_type, user_data.get("dataSource")
                 )
-            api_data["periodDuration"] = period_mapping[period]
+            api_data["periodDuration"] = TIME_WINDOW_PERIODS[period]
             refuse_sub_fifteen_minute_period(api_data["alertType"], api_data["periodDuration"])
 
         return api_data

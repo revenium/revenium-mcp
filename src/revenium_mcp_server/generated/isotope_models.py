@@ -484,7 +484,7 @@ class Period1(BaseModel):
 
 class Insights(BaseModel):
     """
-    The savings items of the latest AI Insights run. Null when the team has no completed run, or when the run could not be read; then totals.complete is false.
+    The savings items of the latest AI Insights run. Null when the team has no completed run or has sent no app or agent data in the last 30 days. Also null when the run could not be read; then totals.complete is false.
     """
 
     model_config = ConfigDict(
@@ -560,11 +560,12 @@ class Totals(BaseModel):
         description='False when a check or the AI Insights read failed or timed out, or when a check was not run because the daily totals for these days are still being rebuilt, so the totals are at least these figures.',
     )
     insightsMoney: str = Field(
-        ..., description='insightsSavings as the Insights page prints it.'
+        ...,
+        description='insightsSavings as the Insights page prints it. $0 when insights is null.',
     )
     insightsSavings: float = Field(
         ...,
-        description='Whole dollars a month the latest AI Insights run found; never added to savingsMonthly.',
+        description='Whole dollars a month the latest AI Insights run found; never added to savingsMonthly. 0 when insights is null.',
     )
     savingsMoney: str = Field(..., description='savingsMonthly as the pages print it.')
     savingsMonthly: float = Field(
@@ -591,7 +592,7 @@ class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse1(BaseModel):
     )
     insights: Optional[Insights] = Field(
         ...,
-        description='The savings items of the latest AI Insights run. Null when the team has no completed run, or when the run could not be read; then totals.complete is false.',
+        description='The savings items of the latest AI Insights run. Null when the team has no completed run or has sent no app or agent data in the last 30 days. Also null when the run could not be read; then totals.complete is false.',
     )
     page: Page
     period: Period2 = Field(..., description='The window asked for.')
@@ -780,7 +781,7 @@ class Period3(BaseModel):
 
 class Insights1(BaseModel):
     """
-    The total of the latest AI Insights run, without its items. Null when the team has no completed run, or when the run could not be read; then totals.complete is false.
+    The total of the latest AI Insights run, without its items. Null when the team has no completed run or has sent no app or agent data in the last 30 days. Also null when the run could not be read; then totals.complete is false.
     """
 
     model_config = ConfigDict(
@@ -848,11 +849,11 @@ class ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse2(BaseModel):
     departmentSetup: DepartmentSetup1
     departmentsComplete: bool = Field(
         ...,
-        description='False when a check failed or a finding could not be split, so department figures are at least these.',
+        description='False when a check failed, a finding could not be split or folded departments into Other departments, or the old-model check was not run because the daily totals for these days are still being rebuilt, so department figures are at least these.',
     )
     insights: Optional[Insights1] = Field(
         ...,
-        description='The total of the latest AI Insights run, without its items. Null when the team has no completed run, or when the run could not be read; then totals.complete is false.',
+        description='The total of the latest AI Insights run, without its items. Null when the team has no completed run or has sent no app or agent data in the last 30 days. Also null when the run could not be read; then totals.complete is false.',
     )
     level: Level1
     page: Page
@@ -9542,7 +9543,7 @@ class ApiV2AnalyticsTraceCostDistributionGetParametersQuery(BaseModel):
     )
     threshold: Optional[float] = Field(
         None,
-        description='Cost in USD. When set, summary.tracesAboveThreshold counts the traces that cost more than this. Omit it to get null.',
+        description='Cost in USD. When set, summary.tracesAboveThreshold counts the entries in dataPoints that cost more than this. Omit it to get null.',
     )
     teamId: Optional[str] = Field(
         None,
@@ -9559,15 +9560,30 @@ class FieldLinks43(BaseModel):
 
 
 class DataPoint(BaseModel):
-    agentName: str = Field(..., description='Name of the agent that ran the trace.')
-    distinctTools: float = Field(
-        ..., description='Number of different tools the trace called.'
+    agentName: str = Field(
+        ..., description='Name of the agent that made the tool call.'
     )
-    totalCalls: float = Field(..., description='Number of calls in the trace.')
-    totalCost: float = Field(..., description='Cost in USD of all calls in the trace.')
-    traceEnd: str = Field(..., description='When the trace ended, ISO 8601 in UTC.')
-    traceStart: str = Field(..., description='When the trace started, ISO 8601 in UTC.')
-    transactionId: str = Field(..., description='Identifier of the trace.')
+    distinctTools: float = Field(
+        ...,
+        description='Number of different tools called with this transaction ID and agent.',
+    )
+    totalCalls: float = Field(
+        ...,
+        description='Number of calls sent with this transaction ID and agent, usually 1.',
+    )
+    totalCost: float = Field(
+        ...,
+        description='Cost in USD of the tool call. Calls sent with the same transaction ID and agent are added together.',
+    )
+    traceEnd: str = Field(
+        ...,
+        description='When the last call with this transaction ID and agent was made, ISO 8601 in UTC.',
+    )
+    traceStart: str = Field(
+        ...,
+        description='When the first call with this transaction ID and agent was made, ISO 8601 in UTC.',
+    )
+    transactionId: str = Field(..., description='Transaction ID of the tool call.')
 
 
 class Period48(BaseModel):
@@ -9581,27 +9597,27 @@ class Period48(BaseModel):
 
 class Summary1(BaseModel):
     """
-    Statistics over the traces in dataPoints.
+    Statistics over the tool calls in dataPoints.
     """
 
-    mean: float = Field(..., description='Average cost of a trace, in USD.')
-    p50: float = Field(..., description='Median cost of a trace, in USD.')
+    mean: float = Field(..., description='Average cost of a tool call, in USD.')
+    p50: float = Field(..., description='Median cost of a tool call, in USD.')
     p90: float = Field(
-        ..., description='Cost in USD that 90 percent of traces stay below.'
+        ..., description='Cost in USD that 90 percent of tool calls stay below.'
     )
     p95: float = Field(
-        ..., description='Cost in USD that 95 percent of traces stay below.'
+        ..., description='Cost in USD that 95 percent of tool calls stay below.'
     )
     p99: float = Field(
-        ..., description='Cost in USD that 99 percent of traces stay below.'
+        ..., description='Cost in USD that 99 percent of tool calls stay below.'
     )
     stddev: float = Field(
-        ..., description='Standard deviation of the cost of a trace, in USD.'
+        ..., description='Standard deviation of the cost of a tool call, in USD.'
     )
-    totalTraces: float = Field(..., description='Number of traces in dataPoints.')
+    totalTraces: float = Field(..., description='Number of entries in dataPoints.')
     tracesAboveThreshold: Optional[float] = Field(
         ...,
-        description='Number of traces that cost more than threshold. null when no threshold was given.',
+        description='Number of entries in dataPoints that cost more than threshold. null when no threshold was given.',
     )
 
 
@@ -9611,7 +9627,7 @@ class ApiV2AnalyticsTraceCostDistributionGetResponse(BaseModel):
     )
     dataPoints: list[DataPoint] = Field(
         ...,
-        description='One entry per trace, the most expensive traces of the date range.',
+        description='One entry per transaction ID and agent, normally one tool call, the most expensive of the date range.',
     )
     id: str = Field(
         ..., description='Identifier of the response type, the same on every call.'
@@ -9620,7 +9636,7 @@ class ApiV2AnalyticsTraceCostDistributionGetResponse(BaseModel):
     period: Period48 = Field(..., description='The date range the response covers.')
     resourceType: str = Field(..., description='Kind of response.')
     summary: Summary1 = Field(
-        ..., description='Statistics over the traces in dataPoints.'
+        ..., description='Statistics over the tool calls in dataPoints.'
     )
 
 
@@ -10295,7 +10311,8 @@ class Datum1(BaseModel):
     )
     created: str = Field(..., description='When the run was created, ISO 8601 in UTC.')
     dashboard_url: Optional[str] = Field(
-        None, description='Link to this run on the Insights page in the Revenium app.'
+        None,
+        description='Link to this run on the Insights page in the Revenium app. Left out of a finished run when the account has never sent app or agent data, because the page has nothing to show.',
     )
     findingsCount: float = Field(
         ..., description='Number of findings the run produced.'
@@ -10445,7 +10462,7 @@ class ApiV2InsightsRunsPostRequest(BaseModel):
     )
     filterIncludeCodingAssistantsForCostDetectors: Optional[bool] = Field(
         False,
-        description='Accepted for compatibility and ignored. Insights leaves coding-assistant spend out, except assistant calls billed per call through a cloud provider.',
+        description='Accepted for compatibility and ignored. Insights leaves coding-assistant spend out.',
     )
     filterIncludeDescendants: Optional[bool] = Field(
         True,
@@ -10671,7 +10688,7 @@ class FeedbackItem(BaseModel):
 
 class Status6(StrEnum):
     """
-    How the investigator ended. `completed`: it finished. `timeout`: it ran out of time, either the time the run allows each investigator or a time limit on one of its queries, and the run went on without its results. `failed`: it stopped on an error. `skipped`: it did not run because the run was limited to a department and the investigator cannot be limited that way.
+    How the investigator ended. `completed`: it finished. `timeout`: it ran out of time, either the time the run allows it, counted from its own start, a time limit on one of its queries, or the run ran out of time to start it, and the run went on without its results. `failed`: it stopped on an error. `skipped`: it did not run because the run was limited to a department and the investigator cannot be limited that way.
     """
 
     completed = 'completed'
@@ -10683,14 +10700,14 @@ class Status6(StrEnum):
 class InvestigatorOutcome(BaseModel):
     durationMs: float = Field(
         ...,
-        description='Milliseconds from the start of the investigator until the run recorded how it ended.',
+        description='Milliseconds from the start of the investigator until the run recorded how it ended; 0 when the run ran out of time to start it.',
     )
     investigatorId: str = Field(
         ..., description='ID of the investigator, as listed in `failedInvestigators`.'
     )
     status: Status6 = Field(
         ...,
-        description='How the investigator ended. `completed`: it finished. `timeout`: it ran out of time, either the time the run allows each investigator or a time limit on one of its queries, and the run went on without its results. `failed`: it stopped on an error. `skipped`: it did not run because the run was limited to a department and the investigator cannot be limited that way.',
+        description='How the investigator ended. `completed`: it finished. `timeout`: it ran out of time, either the time the run allows it, counted from its own start, a time limit on one of its queries, or the run ran out of time to start it, and the run went on without its results. `failed`: it stopped on an error. `skipped`: it did not run because the run was limited to a department and the investigator cannot be limited that way.',
     )
 
 
@@ -10907,7 +10924,8 @@ class ApiV2InsightsRunsRunIdGetResponse(BaseModel):
     )
     created: str = Field(..., description='When the run was created, ISO 8601 in UTC.')
     dashboard_url: Optional[str] = Field(
-        None, description='Link to this run on the Insights page in the Revenium app.'
+        None,
+        description='Link to this run on the Insights page in the Revenium app. Left out of a finished run when the account has never sent app or agent data, because the page has nothing to show.',
     )
     excludedCodingAssistantCostUsd: Optional[float] = Field(
         ...,
@@ -10937,7 +10955,7 @@ class ApiV2InsightsRunsRunIdGetResponse(BaseModel):
     )
     filterIncludeCodingAssistantsForCostDetectors: float = Field(
         ...,
-        description='A 1 or 0 flag, not an amount in USD. Recorded for compatibility and ignored. Runs from release 2.30.0 on leave coding-assistant spend out, except assistant calls billed per call through a cloud provider; older runs followed your coding-assistant pricing policy.',
+        description='A 1 or 0 flag, not an amount in USD. Recorded for compatibility and ignored. Runs from release 2.31.0 on leave coding-assistant spend out; older runs followed your coding-assistant pricing policy.',
     )
     filterIncludeDescendants: Optional[float] = Field(
         1,

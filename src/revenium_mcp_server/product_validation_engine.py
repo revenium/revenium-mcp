@@ -8,7 +8,9 @@ Based on research of leading MCP servers (Supabase, Notion, Spring AI).
 """
 
 import json
+import math
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
 from revenium_mcp_server.models import BillingPeriod, PlanType
@@ -111,6 +113,88 @@ class ValidationResult:
         return "\n".join(lines)
 
 
+# Far beyond any real recurring fee; also keeps the price an answer writes out in words short.
+_MAX_PLAN_CHARGE = Decimal("1000000000000")
+# The platform stores plan.charge as numeric(38,2) (profitstream_plan.charge) and rounds
+# anything finer without an error, so a finer charge would bill a price nobody confirmed.
+_MAX_PLAN_CHARGE_DECIMALS = 2
+
+def invoiced_periods() -> List[str]:
+    """The plan periods the platform invoices a charge on: every period but NONE."""
+    return [period.value for period in BillingPeriod if period is not BillingPeriod.NONE]
+
+
+def invoiced_periods_in_words() -> str:
+    """The invoiced periods as a message names them: "DAY, MONTH, ... or TEST_MINUTE_WITH_SYNTHETIC_METERING"."""
+    *others, last = invoiced_periods()
+    return f"{', '.join(others)} or {last}"
+
+
+def plan_charge_exemption() -> str:
+    """The clause a tier requirement carries for a plan priced by its recurring charge."""
+    return (
+        f"unless a positive plan.charge on a {invoiced_periods_in_words()} period prices the plan "
+        "(send tiers: [] with it)"
+    )
+
+
+def _as_decimal(number: Any) -> Optional[Decimal]:
+    if isinstance(number, bool) or not isinstance(number, (int, float, Decimal)):
+        return None
+    try:
+        return Decimal(repr(number)) if isinstance(number, float) else Decimal(number)
+    except InvalidOperation:
+        return None
+
+
+def _decimal_places(amount: Decimal) -> int:
+    exponent = amount.normalize().as_tuple().exponent
+    return -exponent if isinstance(exponent, int) and exponent < 0 else 0
+
+
+def plan_charge_amount(charge: Any) -> Optional[Decimal]:
+    """A plan charge as a number, or None when it is not a price: not a number, not finite, negative, above the cap or too precise."""
+    amount = _as_decimal(charge)
+    if amount is None or not amount.is_finite():
+        return None
+    if amount < 0 or amount > _MAX_PLAN_CHARGE:
+        return None
+    if _decimal_places(amount) > _MAX_PLAN_CHARGE_DECIMALS:
+        return None
+    return amount
+
+
+_OR_A_CHARGE = f"or a positive 'charge' on a {invoiced_periods_in_words()} period for a recurring fee"
+
+
+def _plan_charge_errors(plan: Any) -> List["ValidationError"]:
+    """Refuse a plan charge that is sent but is not a price: text, not finite, negative, above the cap or too precise."""
+    if not isinstance(plan, dict) or plan.get("charge") is None:
+        return []
+    charge = plan["charge"]
+    if plan_charge_amount(charge) is not None:
+        return []
+    shown = repr(charge)
+    shown = shown if len(shown) <= 40 else shown[:40] + "..."
+    return [
+        ValidationError(
+            field="plan.charge",
+            value=shown,
+            error=(
+                f"plan.charge must be a JSON number from 0 to {_MAX_PLAN_CHARGE:,.0f} with at most "
+                f"{_MAX_PLAN_CHARGE_DECIMALS} decimal places, not {shown}"
+            ),
+            suggestion='Send the recurring fee as a number, for example "charge": 99, not "charge": "99"',
+        )
+    ]
+
+
+def charges_a_recurring_fee(plan: Dict[str, Any]) -> bool:
+    """A plan priced by a positive charge on a period the platform invoices, which needs no tier."""
+    amount = plan_charge_amount(plan.get("charge"))
+    return bool(amount) and str(plan.get("period")) in invoiced_periods()
+
+
 class ProductValidationEngine:
     """Comprehensive Product Validation Engine for Revenium Platform API.
 
@@ -136,9 +220,8 @@ class ProductValidationEngine:
                         "name": "Standard Plan",
                         "currency": "USD",
                         "period": "MONTH",
-                        "tiers": [
-                            {"name": "Basic Tier", "starting_from": 0, "unit_amount": "29.99"}
-                        ],
+                        "charge": 29.99,
+                        "tiers": [],
                     }
                 },
             },
@@ -199,6 +282,7 @@ class ProductValidationEngine:
         """
         errors = cls._validate_version_format(changes.get("version"))
         errors.extend(cls._validate_sent_plan_period(changes))
+        errors.extend(_plan_charge_errors(changes.get("plan")))
         result = ValidationResult(is_valid=not errors, errors=errors, warnings=[])
         return result.to_mcp_response()
 
@@ -399,6 +483,8 @@ class ProductValidationEngine:
 
             errors.extend(cls._validate_plan_period(plan_data.get("period")))
 
+            errors.extend(_plan_charge_errors(plan_data))
+
         # Payment source validation with supported values
         payment_source = data.get("paymentSource")  # FIXED: Use correct API field name
         if not payment_source:
@@ -460,9 +546,10 @@ class ProductValidationEngine:
         ]
 
     @classmethod
-    def validate_plan_period_for_mcp(cls, product_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Refuse a plan period the platform would reject, in the MCP response validate_for_mcp uses."""
+    def validate_sent_plan_for_mcp(cls, product_data: Dict[str, Any]) -> Dict[str, Any]:
+        """Refuse a plan period or charge the platform would reject or misbill, in the MCP response validate_for_mcp uses."""
         errors = cls._validate_sent_plan_period(product_data)
+        errors.extend(_plan_charge_errors(product_data.get("plan")))
         return ValidationResult(is_valid=not errors, errors=errors, warnings=[]).to_mcp_response()
 
     @classmethod
@@ -519,13 +606,13 @@ class ProductValidationEngine:
             if "tiers" in plan_data and isinstance(plan_data["tiers"], list):
                 tiers = plan_data["tiers"]
 
-                if len(tiers) == 0:
+                if len(tiers) == 0 and not charges_a_recurring_fee(plan_data):
                     warnings.append(
                         ValidationError(
                             field="plan.tiers",
                             value=[],
                             error="No pricing tiers defined",
-                            suggestion="Add at least one pricing tier",
+                            suggestion=f"Add at least one pricing tier, {_OR_A_CHARGE}",
                             severity="warning",
                         )
                     )
@@ -553,8 +640,8 @@ class ProductValidationEngine:
                                 ValidationError(
                                     field=f"plan.tiers[{i}]",
                                     value="Missing both unit_amount and flat_amount",
-                                    error="Tier must have either unit_amount or flat_amount (or both). Use unit_amount for per-unit pricing (e.g., per API call) or flat_amount for one-time fees (e.g., setup costs).",
-                                    suggestion="Add 'unit_amount': '0.01' for per-unit pricing or 'flat_amount': '10.00' for one-time fees",
+                                    error="Tier must have either unit_amount or flat_amount (or both).",
+                                    suggestion="Add 'unit_amount' or 'flat_amount' to the tier",
                                     severity="error",
                                 )
                             )
@@ -705,13 +792,16 @@ class ProductValidationEngine:
                                 )
 
             # GUIDANCE: If no metering elements are configured, provide guidance
-            if not tiers and not rating_aggregations:
+            if not tiers and not rating_aggregations and not charges_a_recurring_fee(plan_data):
                 warnings.append(
                     ValidationError(
                         field="plan",
                         value="No pricing structure defined",
                         error="Product has no pricing tiers or metering aggregations",
-                        suggestion="Add either 'tiers' for simple pricing or 'ratingAggregations' for usage-based billing with metering elements",
+                        suggestion=(
+                            "Add either 'tiers' for simple pricing or 'ratingAggregations' for "
+                            f"usage-based billing with metering elements, {_OR_A_CHARGE}"
+                        ),
                         severity="warning",
                     )
                 )
@@ -809,118 +899,141 @@ class ProductValidationEngine:
 
         return errors + warnings
 
+    # The platform's Plan holds setupFees (an array or null); a product has none.
+    # APIFieldMapper.map_plan_fields sends plan.setup_fees as setupFees too, each fee
+    # through map_setup_fee_fields, so a fee is checked as it will be sent.
+    _PLAN_SETUP_FEE_SPELLINGS = ("setupFees", "setup_fees")
+
+    @classmethod
+    def _validate_plan_setup_fees(
+        cls, plan: Dict[str, Any], errors: List[ValidationError], warnings: List[ValidationError]
+    ) -> None:
+        for spelling in cls._PLAN_SETUP_FEE_SPELLINGS:
+            setup_fees = plan.get(spelling)
+            if setup_fees is None:
+                continue
+            field = f"plan.{spelling}"
+            if not isinstance(setup_fees, list):
+                errors.append(
+                    ValidationError(
+                        field=field,
+                        value=setup_fees,
+                        error="Setup fees must be an array",
+                        suggestion="Use 'plan': {'setupFees': [{'type': 'SUBSCRIPTION', 'name': 'Setup Fee', 'flatAmount': 100}]}",
+                        severity="error",
+                    )
+                )
+                continue
+            for idx, fee in enumerate(setup_fees):
+                if not isinstance(fee, dict):
+                    errors.append(
+                        ValidationError(
+                            field=f"{field}[{idx}]",
+                            value=fee,
+                            error="Each setup fee must be an object",
+                            suggestion="Use {'type': 'SUBSCRIPTION', 'name': 'Setup Fee', 'flatAmount': 100}",
+                            severity="error",
+                        )
+                    )
+                    continue
+                sent = fee if spelling == "setupFees" else APIFieldMapper.map_setup_fee_fields(fee)
+                cls._validate_setup_fee(f"{field}[{idx}]", sent, errors, warnings)
+
+    @staticmethod
+    def _validate_setup_fee(
+        field: str, fee: Dict[str, Any], errors: List[ValidationError], warnings: List[ValidationError]
+    ) -> None:
+        name = fee.get("name")
+        if name is None or (isinstance(name, str) and not name.strip()):
+            errors.append(
+                ValidationError(
+                    field=f"{field}.name",
+                    value=name,
+                    error="Setup fee missing name",
+                    suggestion="Add a descriptive name like 'Initial Setup Fee'",
+                    severity="error",
+                )
+            )
+        elif not isinstance(name, str):
+            errors.append(
+                ValidationError(
+                    field=f"{field}.name",
+                    value=name,
+                    error="Setup fee name must be text",
+                    suggestion="Use a descriptive name like 'Initial Setup Fee'",
+                    severity="error",
+                )
+            )
+
+        # SetupFee.flatAmount is nullable in the contract; only name and type are required.
+        flat_amount = fee.get("flatAmount")
+        if flat_amount is not None:
+            try:
+                amount_value = float(flat_amount)
+                if not math.isfinite(amount_value):
+                    raise ValueError(flat_amount)
+                if amount_value < 0:
+                    errors.append(
+                        ValidationError(
+                            field=f"{field}.flatAmount",
+                            value=flat_amount,
+                            error="Setup fee flatAmount cannot be negative",
+                            suggestion="Use a positive amount like 100",
+                            severity="error",
+                        )
+                    )
+                elif amount_value == 0:
+                    warnings.append(
+                        ValidationError(
+                            field=f"{field}.flatAmount",
+                            value=flat_amount,
+                            error="Setup fee flatAmount is zero",
+                            suggestion="Consider if a zero setup fee is intentional",
+                            severity="warning",
+                        )
+                    )
+            except (ValueError, TypeError):
+                errors.append(
+                    ValidationError(
+                        field=f"{field}.flatAmount",
+                        value=flat_amount,
+                        error="Setup fee flatAmount must be a valid number",
+                        suggestion="Use a numeric value like 100",
+                        severity="error",
+                    )
+                )
+
+        fee_type = fee.get("type")
+        if fee_type is None or fee_type == "":
+            errors.append(
+                ValidationError(
+                    field=f"{field}.type",
+                    value=fee_type,
+                    error="Setup fee missing type",
+                    suggestion="Use 'SUBSCRIPTION' (per subscription) or 'ORGANIZATION' (per customer)",
+                    severity="error",
+                )
+            )
+        elif fee_type not in ["SUBSCRIPTION", "ORGANIZATION"]:
+            errors.append(
+                ValidationError(
+                    field=f"{field}.type",
+                    value=fee_type,
+                    error="Invalid setup fee type",
+                    suggestion="Use 'SUBSCRIPTION' (charged per subscription) or 'ORGANIZATION' (charged once per customer)",
+                    severity="error",
+                )
+            )
+
     @classmethod
     def _validate_ui_fields(
         cls, data: Dict[str, Any], errors: List[ValidationError], warnings: List[ValidationError]
     ) -> None:
         """Validate UI-specific fields that appear in the product creation interface."""
 
-        # Setup Fees Validation (CORRECTED: Product-level setupFees with proper structure)
-        setup_fees = data.get("setupFees", [])
-        if setup_fees:
-            if not isinstance(setup_fees, list):
-                errors.append(
-                    ValidationError(
-                        field="setupFees",
-                        value=setup_fees,
-                        error="Setup fees must be an array",
-                        suggestion="Use 'setupFees': [{'type': 'SUBSCRIPTION', 'name': 'Setup Fee', 'flatAmount': 100}]",
-                        severity="error",
-                    )
-                )
-            else:
-                for idx, fee in enumerate(setup_fees):
-                    if not isinstance(fee, dict):
-                        errors.append(
-                            ValidationError(
-                                field=f"setupFees[{idx}]",
-                                value=fee,
-                                error="Each setup fee must be an object",
-                                suggestion="Use {'type': 'SUBSCRIPTION', 'name': 'Setup Fee', 'flatAmount': 100}",
-                                severity="error",
-                            )
-                        )
-                    else:
-                        # Validate required fields
-                        if not fee.get("name"):
-                            warnings.append(
-                                ValidationError(
-                                    field=f"setupFees[{idx}].name",
-                                    value=fee.get("name"),
-                                    error="Setup fee missing name",
-                                    suggestion="Add a descriptive name like 'Initial Setup Fee'",
-                                    severity="warning",
-                                )
-                            )
-
-                        # Validate flatAmount (CORRECTED: uses flatAmount not amount)
-                        flat_amount = fee.get("flatAmount")
-                        if flat_amount is None:
-                            errors.append(
-                                ValidationError(
-                                    field=f"setupFees[{idx}].flatAmount",
-                                    value=flat_amount,
-                                    error="Setup fee missing flatAmount",
-                                    suggestion="Add 'flatAmount': 100 to specify the fee amount",
-                                    severity="error",
-                                )
-                            )
-                        else:
-                            try:
-                                amount_value = float(flat_amount)
-                                if amount_value < 0:
-                                    errors.append(
-                                        ValidationError(
-                                            field=f"setupFees[{idx}].flatAmount",
-                                            value=flat_amount,
-                                            error="Setup fee flatAmount cannot be negative",
-                                            suggestion="Use a positive amount like 100",
-                                            severity="error",
-                                        )
-                                    )
-                                elif amount_value == 0:
-                                    warnings.append(
-                                        ValidationError(
-                                            field=f"setupFees[{idx}].flatAmount",
-                                            value=flat_amount,
-                                            error="Setup fee flatAmount is zero",
-                                            suggestion="Consider if a zero setup fee is intentional",
-                                            severity="warning",
-                                        )
-                                    )
-                            except (ValueError, TypeError):
-                                errors.append(
-                                    ValidationError(
-                                        field=f"setupFees[{idx}].flatAmount",
-                                        value=flat_amount,
-                                        error="Setup fee flatAmount must be a valid number",
-                                        suggestion="Use a numeric value like 100",
-                                        severity="error",
-                                    )
-                                )
-
-                        # Validate setup fee type (CORRECTED: SUBSCRIPTION vs ORGANIZATION)
-                        fee_type = fee.get("type")
-                        if not fee_type:
-                            errors.append(
-                                ValidationError(
-                                    field=f"setupFees[{idx}].type",
-                                    value=fee_type,
-                                    error="Setup fee missing type",
-                                    suggestion="Use 'SUBSCRIPTION' (per subscription) or 'ORGANIZATION' (per customer)",
-                                    severity="error",
-                                )
-                            )
-                        elif fee_type not in ["SUBSCRIPTION", "ORGANIZATION"]:
-                            errors.append(
-                                ValidationError(
-                                    field=f"setupFees[{idx}].type",
-                                    value=fee_type,
-                                    error="Invalid setup fee type",
-                                    suggestion="Use 'SUBSCRIPTION' (charged per subscription) or 'ORGANIZATION' (charged once per customer)",
-                                    severity="error",
-                                )
-                            )
+        plan = data.get("plan")
+        if isinstance(plan, dict):
+            cls._validate_plan_setup_fees(plan, errors, warnings)
 
         # Free Trial Validation
         plan_data = data.get("plan", {})
@@ -1115,6 +1228,24 @@ class ProductValidationEngine:
                 "PREVENTED" if validation_result.get("isError") else "FAILED_TO_PREVENT"
             ),
         }
+
+
+_OPTIONAL_PLAN_FIELDS = (
+    "charge",
+    "periodCount",
+    "trial_period",
+    "setupFees",
+    "ratingAggregations",
+    "elements",
+)
+
+
+def plan_schema_fields() -> Dict[str, List[str]]:
+    """The plan fields the capability answers list: those a SUBSCRIPTION create requires, then the others it reads."""
+    return {
+        "required": list(ProductValidationEngine.REQUIRED_FIELDS["plan_subscription"]),
+        "optional": list(_OPTIONAL_PLAN_FIELDS),
+    }
 
 
 def _tier_lists(plan: Dict[str, Any]) -> List[Tuple[str, Any]]:

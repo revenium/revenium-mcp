@@ -2,7 +2,7 @@
 
 Tests behavioral correctness of ProductValidator, TierValidator,
 ElementValidator, SetupFeeValidator, RatingAggregationValidator,
-PlanValidator, and ProductValidationEngine.
+and PlanValidator.
 """
 
 import pytest
@@ -15,7 +15,6 @@ from src.revenium_mcp_server.product_validators import (
     SetupFeeValidator,
     RatingAggregationValidator,
     PlanValidator,
-    ProductValidationEngine,
 )
 from src.revenium_mcp_server.exceptions import ValidationError
 from src.revenium_mcp_server.models import (
@@ -527,82 +526,3 @@ class TestValidatePlanStructure:
         result = PlanValidator.validate_plan_structure(plan)
         assert result is not None
         assert result.get("type") == "SUBSCRIPTION"
-
-
-# ---------- ProductValidationEngine ----------
-
-class TestValidateCompleteProduct:
-    """Tests for ProductValidationEngine.validate_complete_product."""
-
-    def _valid_product(self):
-        return {
-            "name": "Test Product",
-            "version": "1.0.0",
-            "plan": {
-                "type": "SUBSCRIPTION",
-                "currency": "USD",
-                "period": "MONTH",
-                "tiers": [{"name": "Standard", "up_to": None, "unit_amount": 0.01}],
-            },
-        }
-
-    def test_valid_product_passes(self):
-        product = self._valid_product()
-        result = ProductValidationEngine.validate_complete_product(product)
-        assert result["name"] == "Test Product"
-
-    def test_missing_name_raises(self):
-        product = self._valid_product()
-        del product["name"]
-        with pytest.raises(ValidationError, match="validation failed"):
-            ProductValidationEngine.validate_complete_product(product)
-
-    def test_missing_version_raises(self):
-        product = self._valid_product()
-        del product["version"]
-        with pytest.raises(ValidationError, match="validation failed"):
-            ProductValidationEngine.validate_complete_product(product)
-
-    def test_missing_plan_raises(self):
-        product = self._valid_product()
-        del product["plan"]
-        with pytest.raises(ValidationError, match="validation failed"):
-            ProductValidationEngine.validate_complete_product(product)
-
-    def test_invalid_email_in_product(self):
-        product = self._valid_product()
-        product["notification_addresses_on_invoice"] = ["bad-email"]
-        with pytest.raises(ValidationError, match="validation failed"):
-            ProductValidationEngine.validate_complete_product(product)
-
-    def test_invalid_tags_in_product(self):
-        product = self._valid_product()
-        product["tags"] = "not-a-list"
-        with pytest.raises(ValidationError, match="validation failed"):
-            ProductValidationEngine.validate_complete_product(product)
-
-
-class TestValidateProductForApi:
-    """Tests for ProductValidationEngine.validate_product_for_api."""
-
-    def _valid_product(self):
-        return {
-            "name": "API Product",
-            "version": "2.0.0",
-            "plan": {
-                "type": "SUBSCRIPTION",
-                "currency": "USD",
-                "period": "MONTH",
-                "tiers": [{"name": "Standard", "up_to": None, "unit_amount": 0.05}],
-            },
-        }
-
-    def test_valid_api_product(self):
-        result = ProductValidationEngine.validate_product_for_api(self._valid_product())
-        assert result["name"] == "API Product"
-
-    def test_subscription_without_period_raises(self):
-        product = self._valid_product()
-        del product["plan"]["period"]
-        with pytest.raises(ValidationError):
-            ProductValidationEngine.validate_product_for_api(product)

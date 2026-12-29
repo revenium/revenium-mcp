@@ -4312,13 +4312,23 @@ class TestCheckLimits:
         )
 
     @pytest.mark.asyncio
-    async def test_the_last_page_of_blocked_people_says_it_is_the_last(self, cc_mgmt, mock_client):
+    async def test_the_last_page_of_blocked_people_names_them_and_no_next_call(self, cc_mgmt, mock_client):
         header, _ = await self._check(
             cc_mgmt, mock_client, department_blocked_now_page(75, None), {"department_id": 173, "blocked_now_offset": 75}
         )
 
-        assert "Listed here: blocked people 76 to 78, the last of them." in header.splitlines()
+        assert "Listed here: blocked people 76 to 78." in header.splitlines()
         assert "blocked_now_offset=" not in header
+
+    @pytest.mark.asyncio
+    async def test_an_offset_past_the_last_blocked_person_says_nobody_is_listed_from_there(self, cc_mgmt, mock_client):
+        answer = department_blocked_now_page(100, None)
+        answer["blockedNow"]["first"] = []
+
+        header, _ = await self._check(cc_mgmt, mock_client, answer, {"department_id": 173, "blocked_now_offset": 100})
+
+        assert "Nobody is listed from offset 100." in header.splitlines()
+        assert "blocked people 101 to 100" not in header
 
     @pytest.mark.asyncio
     async def test_a_single_page_of_blocked_people_adds_no_paging_line(self, cc_mgmt, mock_client):
@@ -4427,16 +4437,22 @@ class TestCheckLimits:
         mock_client.get_enforcement_rules.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("argument,value", [("subscriber", "tomas@acme.com"), ("department_id", 173)])
-    async def test_other_actions_refuse_the_subject_arguments(self, cc_mgmt, mock_client, argument, value):
+    @pytest.mark.parametrize(
+        "argument,value,readers",
+        [
+            ("subscriber", "tomas@acme.com", "check_limits, get_enforcement_events_summary"),
+            ("department_id", 173, "check_limits, get_enforcement_events_summary, list_blocked_people"),
+        ],
+    )
+    async def test_other_actions_refuse_the_subject_arguments(self, cc_mgmt, mock_client, argument, value, readers):
         cc_mgmt.get_client = AsyncMock(return_value=mock_client)
 
         with pytest.raises(ToolError) as exc_info:
             await cc_mgmt.handle_action("get_enforcement_rules", {argument: value})
 
         assert exc_info.value.message == (
-            f"get_enforcement_rules does not read {argument}; it is read only by check_limits, "
-            "get_enforcement_events_summary. To ask who is blocked and by what, call check_limits; "
+            f"get_enforcement_rules does not read {argument}; it is read only by {readers}. "
+            "To ask who is blocked and by what, call check_limits; "
             "to count one person's or one department's enforcement events, call "
             "get_enforcement_events_summary."
         )

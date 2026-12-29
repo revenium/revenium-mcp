@@ -16,7 +16,6 @@ from src.revenium_mcp_server.common.change_reason import (
     checked_change_reason,
 )
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
-from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 from src.revenium_mcp_server.tools_decomposed import cost_controls_management
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
@@ -108,11 +107,9 @@ class TestTheArgumentContractIsDefinedOnce:
     @pytest.mark.asyncio
     async def test_every_advertised_schema_is_the_arguments_own(self):
         alert_input = (await AlertManagement()._get_input_schema())["properties"]
-        validator = JSONSchemaValidator().schemas["manage_alerts"]["properties"]
         cost_input = (await CostControlsManagement()._get_input_schema())["properties"]
 
         assert alert_input["change_reason"] == ALERT_CHANGE_REASON.schema()
-        assert validator["change_reason"] == ALERT_CHANGE_REASON.schema()
         assert cost_input["change_reason"] == COST_CONTROL_CHANGE_REASON.schema()
 
     @pytest.mark.asyncio

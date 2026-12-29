@@ -6,6 +6,8 @@ checks, and handle_action routing — all high-value behavioral paths.
 """
 
 import asyncio
+import json
+import re
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -137,82 +139,79 @@ class TestProcessTimestampField:
 
 
 # ===========================================================================
-# MeteringTransactionManager — _validate_transaction_inputs (synchronous fast path)
+# MeteringTransactionManager: _validate_transaction_inputs_async core verdicts
 # ===========================================================================
 
 
-class TestValidateTransactionInputsSync:
-    """MeteringTransactionManager._validate_transaction_inputs — security + type checks."""
+@pytest.mark.usefixtures("bypass_response_cache")
+class TestLiveValidatorCoreVerdicts:
+    """MeteringTransactionManager._validate_transaction_inputs_async: security + type checks."""
 
     def setup_method(self):
         self.mgr = MeteringTransactionManager()
 
-    def test_valid_inputs_return_true(self):
+    @pytest.mark.asyncio
+    async def test_valid_inputs_return_true(self):
         args = VALID_TRANSACTION.copy()
-        assert self.mgr._validate_transaction_inputs(args) is True
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is True
 
-    def test_negative_input_tokens_returns_false(self):
+    @pytest.mark.asyncio
+    async def test_negative_input_tokens_returns_false(self):
         args = VALID_TRANSACTION.copy()
         args["input_tokens"] = -1
-        assert self.mgr._validate_transaction_inputs(args) is False
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
-    def test_extremely_large_tokens_returns_false(self):
+    @pytest.mark.asyncio
+    async def test_extremely_large_tokens_returns_false(self):
         args = VALID_TRANSACTION.copy()
         args["input_tokens"] = 10_000_001
-        assert self.mgr._validate_transaction_inputs(args) is False
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
-    def test_string_convertible_tokens_returns_true(self):
+    @pytest.mark.asyncio
+    async def test_string_convertible_tokens_returns_true(self):
         args = VALID_TRANSACTION.copy()
         args["input_tokens"] = "1000"
-        result = self.mgr._validate_transaction_inputs(args)
+        result = (await self.mgr._validate_transaction_inputs_async(args))["valid"]
         assert result is True
         # Value should have been converted in-place
         assert args["input_tokens"] == 1000
 
-    def test_non_convertible_string_tokens_returns_false(self):
+    @pytest.mark.asyncio
+    async def test_non_convertible_string_tokens_returns_false(self):
         args = VALID_TRANSACTION.copy()
         args["input_tokens"] = "not_a_number"
-        assert self.mgr._validate_transaction_inputs(args) is False
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
-    def test_model_with_injection_chars_returns_false(self):
+    @pytest.mark.asyncio
+    async def test_model_with_injection_chars_returns_false(self):
         args = VALID_TRANSACTION.copy()
         args["model"] = 'gpt-4<script>alert("x")</script>'
-        assert self.mgr._validate_transaction_inputs(args) is False
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
-    def test_empty_model_returns_false(self):
+    @pytest.mark.asyncio
+    async def test_empty_model_returns_false(self):
         args = VALID_TRANSACTION.copy()
         args["model"] = "   "
-        assert self.mgr._validate_transaction_inputs(args) is False
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
-    def test_invalid_provider_enum_value_returns_false(self):
-        # BACK-1139: sync path must reject providers outside the canonical
-        # enum, matching the async pipeline's _validate_string_fields.
+    @pytest.mark.asyncio
+    async def test_invalid_provider_enum_value_returns_false(self):
+        # BACK-1139: a provider outside the accepted set is refused.
         args = VALID_TRANSACTION.copy()
         args["provider"] = "INVALID_PROVIDER_XYZ"
-        assert self.mgr._validate_transaction_inputs(args) is False
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
-    def test_invalid_subscriber_type_returns_false(self):
-        args = VALID_TRANSACTION.copy()
-        args["subscriber"] = "not_a_dict"
-        assert self.mgr._validate_transaction_inputs(args) is False
-
-    def test_valid_subscriber_dict_returns_true(self):
+    @pytest.mark.asyncio
+    async def test_valid_subscriber_dict_returns_true(self):
         args = VALID_TRANSACTION.copy()
         args["subscriber"] = {"id": "user_123", "email": "user@example.com"}
-        assert self.mgr._validate_transaction_inputs(args) is True
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is True
 
-    def test_is_streamed_non_bool_returns_false(self):
+    @pytest.mark.asyncio
+    async def test_is_streamed_non_bool_returns_false(self):
         args = VALID_TRANSACTION.copy()
         args["is_streamed"] = "yes_please"
-        assert self.mgr._validate_transaction_inputs(args) is False
-
-    def test_results_are_cached(self):
-        args = VALID_TRANSACTION.copy()
-        # First call populates cache
-        first = self.mgr._validate_transaction_inputs(args)
-        # Second call should use cache (same result)
-        second = self.mgr._validate_transaction_inputs(args)
-        assert first == second
+        assert (await self.mgr._validate_transaction_inputs_async(args))["valid"] is False
 
 
 # ===========================================================================
@@ -230,30 +229,116 @@ class TestOldSubscriberFormatDetection:
         args = {"subscriber": {"id": "u1", "email": "u@example.com"}}
         assert self.mgr._check_for_old_subscriber_format(args) is None
 
-    def test_old_subscriber_email_field_returns_error_msg(self):
-        args = {"subscriber_email": "old@example.com"}
-        result = self.mgr._check_for_old_subscriber_format(args)
-        assert result is not None
-        # Message warns about format change (field name appears in migration guidance)
-        assert "SUBSCRIBER" in result or "subscriber" in result.lower()
-        assert "FORMAT" in result or "format" in result.lower()
+    @pytest.mark.parametrize(
+        ("args", "field_names", "subscriber", "guides"),
+        [
+            pytest.param(
+                {"subscriber_email": "old@zqv.test"},
+                "subscriber_email",
+                {"email": "your-subscriber-email"},
+                ["• subscriber_email → subscriber.email"],
+                id="email",
+            ),
+            pytest.param(
+                {"subscriber_id": "zqv_123"},
+                "subscriber_id",
+                {"id": "your-subscriber-id"},
+                ["• subscriber_id → subscriber.id"],
+                id="id",
+            ),
+            pytest.param(
+                {"subscriber_credential_name": "zqv-key"},
+                "subscriber_credential_name",
+                {"credential": {"name": "your-credential-name"}},
+                ["• subscriber_credential_name → subscriber.credential.name"],
+                id="credential_name",
+            ),
+            pytest.param(
+                {"subscriber_credential": "zqv-hidden"},
+                "subscriber_credential",
+                {"credential": {"value": "***YOUR_API_KEY***"}},
+                ["• subscriber_credential → subscriber.credential.value"],
+                id="credential",
+            ),
+            pytest.param(
+                {
+                    "subscriber_email": "old@zqv.test",
+                    "subscriber_id": "zqv_123",
+                    "subscriber_credential_name": "zqv-key",
+                    "subscriber_credential": "zqv-hidden",
+                },
+                "subscriber_email, subscriber_id, subscriber_credential_name, "
+                "subscriber_credential",
+                {
+                    "email": "your-subscriber-email",
+                    "id": "your-subscriber-id",
+                    "credential": {
+                        "name": "your-credential-name",
+                        "value": "***YOUR_API_KEY***",
+                    },
+                },
+                [
+                    "• subscriber_email → subscriber.email",
+                    "• subscriber_id → subscriber.id",
+                    "• subscriber_credential_name → subscriber.credential.name",
+                    "• subscriber_credential → subscriber.credential.value",
+                ],
+                id="all_four",
+            ),
+        ],
+    )
+    def test_old_fields_are_named_and_mapped_to_the_subscriber_object(
+        self, args, field_names, subscriber, guides
+    ):
+        message = self.mgr._check_for_old_subscriber_format(args)
 
-    def test_old_subscriber_id_field_returns_error_msg(self):
-        args = {"subscriber_id": "user_old_123"}
-        result = self.mgr._check_for_old_subscriber_format(args)
-        assert result is not None
-        # Message warns about format change and shows migration guidance
-        assert "SUBSCRIBER" in result or "subscriber" in result.lower()
-        assert "FORMAT" in result or "format" in result.lower()
+        lines = message.splitlines()
+        assert f"**❌ Old format detected**: {field_names}" in lines
+        assert [line for line in lines if line.startswith("• ")] == guides
+        assert lines[-1] == (
+            "**💡 Quick Fix**: Replace the old fields with the subscriber object "
+            "structure shown above. Put your own values in place of the example values."
+        )
+        correct_format, example = re.findall(r"```json\n(.*?)\n```", message, re.DOTALL)
+        assert json.loads("{" + correct_format + "}") == {"subscriber": subscriber}
+        assert json.loads(example)["subscriber"] == subscriber
 
-    def test_old_credential_fields_included_in_error(self):
-        args = {
-            "subscriber_credential_name": "my-key",
-            "subscriber_credential": "secret-value",
-        }
-        result = self.mgr._check_for_old_subscriber_format(args)
-        assert result is not None
-        assert "subscriber" in result.lower()
+    def test_no_sent_value_is_repeated_in_the_message(self):
+        message = self.mgr._check_for_old_subscriber_format(
+            {
+                "subscriber_email": "qqx@zqv.test",
+                "subscriber_id": "wwk-first\njjz-second",
+                "subscriber_credential_name": "vvb-91",
+                "subscriber_credential": "xxg-47",
+            }
+        )
+
+        for sent in ("qqx@zqv.test", "wwk-first", "jjz-second", "vvb-91", "xxg-47"):
+            assert sent not in message
+
+    def test_message_holds_no_unrendered_template_code(self):
+        message = self.mgr._check_for_old_subscriber_format(
+            {"subscriber_id": "user_old_123", "subscriber_credential": "secret-value"}
+        )
+
+        for fragment in ("{{", "}}", "json.dumps", ".join("):
+            assert fragment not in message
+
+    @pytest.mark.asyncio
+    async def test_transaction_validation_returns_the_rendered_message(self):
+        with patch(
+            "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
+        ) as mock_cache:
+            mock_cache.get_cached_response = AsyncMock(return_value=None)
+            mock_cache.set_cached_response = AsyncMock()
+            result = await self.mgr._validate_transaction_inputs_async(
+                {**VALID_TRANSACTION, "subscriber_id": "user_old_123"}
+            )
+
+        assert result["valid"] is False
+        assert "**❌ Old format detected**: subscriber_id" in result["message"].splitlines()
+        example = re.findall(r"```json\n(.*?)\n```", result["message"], re.DOTALL)[1]
+        assert json.loads(example)["subscriber"] == {"id": "your-subscriber-id"}
 
     def test_no_subscriber_fields_returns_none(self):
         args = VALID_TRANSACTION.copy()
@@ -1216,7 +1301,7 @@ class TestLiveSubmitCarriesTheCatalogWarning:
     async def _live_submit(self, client, payload):
         mgmt = MeteringManagement()
         mgmt.get_client = AsyncMock(return_value=client)
-        result = await _submit_without_async_validation(mgmt, payload)
+        result = await _submit_with_full_validation(mgmt, payload)
         return result[0].text
 
     @pytest.mark.asyncio
@@ -1335,23 +1420,6 @@ def _submitted_payload(client):
     return call_args[1]["data"] if "data" in (call_args[1] or {}) else call_args[0][1]
 
 
-async def _submit_without_async_validation(mgmt, args):
-    """Submit through handle_action with only the submit path's own pre-flight."""
-    with patch.object(
-        mgmt.transaction_manager,
-        "_validate_transaction_inputs_async",
-        new_callable=AsyncMock,
-        return_value={"valid": True, "message": "ok"},
-    ):
-        with patch(
-            "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-        ) as rc:
-            rc.clear_request_cache = MagicMock()
-            rc.get_cached_response = AsyncMock(return_value=None)
-            rc.set_cached_response = AsyncMock()
-            return await mgmt.handle_action("submit_ai_transaction", args)
-
-
 def _mgmt_with_client():
     mgmt = MeteringManagement()
     client = make_client()
@@ -1365,7 +1433,7 @@ class TestSubmitPromptContextFields:
     @pytest.mark.asyncio
     async def test_each_field_is_sent_under_its_wire_name(self):
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, {**VALID_TRANSACTION, **PROMPT_CONTEXT_ARGS})
+        await _submit_with_full_validation(mgmt, {**VALID_TRANSACTION, **PROMPT_CONTEXT_ARGS})
         payload = _submitted_payload(client)
         for argument, wire_name in PROMPT_CONTEXT_WIRE.items():
             assert payload[wire_name] == PROMPT_CONTEXT_ARGS[argument], wire_name
@@ -1374,7 +1442,7 @@ class TestSubmitPromptContextFields:
     async def test_absent_fields_are_not_sent(self):
         """Existing submissions keep byte-identical payloads: no key, never null."""
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, VALID_TRANSACTION.copy())
+        await _submit_with_full_validation(mgmt, VALID_TRANSACTION.copy())
         payload = _submitted_payload(client)
         for wire_name in PROMPT_CONTEXT_WIRE.values():
             assert wire_name not in payload
@@ -1382,7 +1450,7 @@ class TestSubmitPromptContextFields:
     @pytest.mark.asyncio
     async def test_zero_prompt_length_is_sent(self):
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, {**VALID_TRANSACTION, "prompt_length": 0})
+        await _submit_with_full_validation(mgmt, {**VALID_TRANSACTION, "prompt_length": 0})
         assert _submitted_payload(client)["promptLength"] == 0
 
     @pytest.mark.parametrize("bad_length", [-1, "412", 1.5, True, 2**31])
@@ -1390,7 +1458,7 @@ class TestSubmitPromptContextFields:
     async def test_invalid_prompt_length_is_rejected_naming_the_field(self, bad_length):
         mgmt, client = _mgmt_with_client()
         with pytest.raises(ToolError) as exc_info:
-            await _submit_without_async_validation(
+            await _submit_with_full_validation(
                 mgmt, {**VALID_TRANSACTION, "prompt_length": bad_length}
             )
         assert "prompt_length" in str(exc_info.value)
@@ -1413,7 +1481,7 @@ class TestSubmitPromptContextFields:
     async def test_malformed_string_field_is_rejected_naming_the_field(self, field, bad_value):
         mgmt, client = _mgmt_with_client()
         with pytest.raises(ToolError) as exc_info:
-            await _submit_without_async_validation(mgmt, {**VALID_TRANSACTION, field: bad_value})
+            await _submit_with_full_validation(mgmt, {**VALID_TRANSACTION, field: bad_value})
         assert field in str(exc_info.value)
         client.post.assert_not_called()
 
@@ -1432,7 +1500,7 @@ class TestSubmitPromptContextFields:
     async def test_open_vocabulary_values_are_accepted(self, field, value):
         """No allow-list: the platform stores any well-formed value verbatim."""
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, {**VALID_TRANSACTION, field: value})
+        await _submit_with_full_validation(mgmt, {**VALID_TRANSACTION, field: value})
         assert _submitted_payload(client)[PROMPT_CONTEXT_WIRE[field]] == value
 
     @pytest.mark.asyncio
@@ -1455,7 +1523,7 @@ class TestSubmitPromptContextFields:
 
 
 class TestValidatePromptContextFields:
-    """validate and the sync fast path reach the same verdict as submit."""
+    """validate and the live validator reach the same verdict as submit."""
 
     @staticmethod
     async def _validate(args):
@@ -1495,19 +1563,12 @@ class TestValidatePromptContextFields:
             ({"subagent_type": "bad value"}, False),
         ],
     )
-    def test_fast_path_agrees(self, args, expected):
+    @pytest.mark.usefixtures("bypass_response_cache")
+    @pytest.mark.asyncio
+    async def test_live_validator_verdict(self, args, expected):
         manager = MeteringTransactionManager()
-        assert manager._validate_transaction_inputs({**VALID_TRANSACTION, **args}) is expected
-
-    def test_validation_cache_key_covers_the_fields(self):
-        """A cached verdict for one payload must not be reused for a variant
-        that differs only in a prompt-context field."""
-        manager = MeteringTransactionManager()
-        assert manager._validate_transaction_inputs(VALID_TRANSACTION.copy()) is True
-        assert (
-            manager._validate_transaction_inputs({**VALID_TRANSACTION, "prompt_length": -1})
-            is False
-        )
+        result = await manager._validate_transaction_inputs_async({**VALID_TRANSACTION, **args})
+        assert result["valid"] is expected
 
 
 # ===========================================================================
@@ -1736,14 +1797,14 @@ class TestSubmitEntrypoint:
     @pytest.mark.asyncio
     async def test_well_formed_entrypoint_is_sent_verbatim(self, entrypoint):
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, {**VALID_TRANSACTION, "entrypoint": entrypoint})
+        await _submit_with_full_validation(mgmt, {**VALID_TRANSACTION, "entrypoint": entrypoint})
         assert _submitted_payload(client)["entrypoint"] == entrypoint
 
     @pytest.mark.asyncio
     async def test_absent_entrypoint_is_not_sent(self):
         """Existing submissions keep byte-identical payloads: no key, never null."""
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, VALID_TRANSACTION.copy())
+        await _submit_with_full_validation(mgmt, VALID_TRANSACTION.copy())
         assert "entrypoint" not in _submitted_payload(client)
 
     @pytest.mark.asyncio
@@ -1751,7 +1812,7 @@ class TestSubmitEntrypoint:
         monkeypatch.setenv("REVENIUM_ENTRYPOINT", "cli")
         monkeypatch.setenv("CLAUDE_CODE_ENTRYPOINT", "cli")
         mgmt, client = _mgmt_with_client()
-        await _submit_without_async_validation(mgmt, VALID_TRANSACTION.copy())
+        await _submit_with_full_validation(mgmt, VALID_TRANSACTION.copy())
         assert "entrypoint" not in _submitted_payload(client)
 
     @pytest.mark.parametrize("bad_value", ["", "   ", "has space", "cli!", "a/b", "cli\n", "e" * 65])
@@ -1760,18 +1821,9 @@ class TestSubmitEntrypoint:
         """The platform 400s a blank, unslugged or overlong entrypoint."""
         mgmt, client = _mgmt_with_client()
         with pytest.raises(ToolError) as exc_info:
-            await _submit_without_async_validation(
+            await _submit_with_full_validation(
                 mgmt, {**VALID_TRANSACTION, "entrypoint": bad_value}
             )
-        assert "entrypoint" in str(exc_info.value)
-        client.post.assert_not_called()
-
-    @pytest.mark.parametrize("bad_value", ["", "has space"])
-    @pytest.mark.asyncio
-    async def test_full_validation_pipeline_refuses_malformed_entrypoint(self, bad_value):
-        mgmt, client = _mgmt_with_client()
-        with pytest.raises(ToolError) as exc_info:
-            await _submit_with_full_validation(mgmt, {**VALID_TRANSACTION, "entrypoint": bad_value})
         assert "entrypoint" in str(exc_info.value)
         client.post.assert_not_called()
 
@@ -1790,7 +1842,7 @@ class TestSubmitEntrypoint:
 
 
 class TestValidateEntrypoint:
-    """validate and the sync fast path reach the same verdict as submit."""
+    """validate and the live validator reach the same verdict as submit."""
 
     @staticmethod
     async def _validate(args):
@@ -1820,20 +1872,14 @@ class TestValidateEntrypoint:
         "entrypoint, expected",
         [("cli", True), ("e" * 64, True), ("", False), ("has space", False), ("e" * 65, False)],
     )
-    def test_fast_path_agrees(self, entrypoint, expected):
+    @pytest.mark.usefixtures("bypass_response_cache")
+    @pytest.mark.asyncio
+    async def test_live_validator_verdict(self, entrypoint, expected):
         manager = MeteringTransactionManager()
-        assert (
-            manager._validate_transaction_inputs({**VALID_TRANSACTION, "entrypoint": entrypoint})
-            is expected
+        result = await manager._validate_transaction_inputs_async(
+            {**VALID_TRANSACTION, "entrypoint": entrypoint}
         )
-
-    def test_validation_cache_key_covers_entrypoint(self):
-        manager = MeteringTransactionManager()
-        assert manager._validate_transaction_inputs({**VALID_TRANSACTION, "entrypoint": "cli"}) is True
-        assert (
-            manager._validate_transaction_inputs({**VALID_TRANSACTION, "entrypoint": "bad value"})
-            is False
-        )
+        assert result["valid"] is expected
 
 
 # ===========================================================================

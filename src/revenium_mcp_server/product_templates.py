@@ -93,26 +93,20 @@ class ProductTemplateLibrary:
                     "name": "SaaS Platform",
                     "description": "Monthly subscription to our platform",
                     "version": "1.0.0",
+                    "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
                     "plan": {
                         "type": "SUBSCRIPTION",
                         "name": "Monthly Plan",
                         "currency": "USD",
                         "period": "MONTH",
                         "period_count": 1,
-                        "tiers": [
-                            {
-                                "name": "Monthly Subscription",
-                                "starting_from": 0,
-                                "up_to": None,
-                                "unit_amount": "29.99",
-                                "flat_amount": "29.99",
-                            }
-                        ],
+                        "charge": 29.99,
+                        "tiers": [],
                     },
                 },
                 "customization_guide": [
                     "Set your product 'name' and 'description'",
-                    "Adjust 'unit_amount' and 'flat_amount' for your pricing",
+                    "Set 'charge' to your monthly price",
                     "Consider adding trial period with 'trial_period' and 'trial_period_count'",
                 ],
             },
@@ -210,21 +204,15 @@ class ProductTemplateLibrary:
                     "name": "Hybrid SaaS Platform",
                     "description": "Base subscription with usage overages",
                     "version": "1.0.0",
+                    "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
                     "plan": {
                         "type": "SUBSCRIPTION",
                         "name": "Hybrid Plan",
                         "currency": "USD",
                         "period": "MONTH",
                         "period_count": 1,
-                        "tiers": [
-                            {
-                                "name": "Base Subscription",
-                                "starting_from": 0,
-                                "up_to": None,
-                                "unit_amount": "49.99",
-                                "flat_amount": "49.99",
-                            }
-                        ],
+                        "charge": 49.99,
+                        "tiers": [],
                         "rating_aggregations": [
                             {
                                 "name": "Overage Usage",
@@ -242,7 +230,7 @@ class ProductTemplateLibrary:
                     },
                 },
                 "customization_guide": [
-                    "Set base subscription price in 'flat_amount'",
+                    "Set the base subscription price in 'charge'",
                     "Define what usage is included vs. overage",
                     "Set overage pricing in separate tiers or elements",
                 ],
@@ -295,6 +283,7 @@ class ProductTemplateLibrary:
                     "name": "Pro Analytics Platform",
                     "description": "Advanced analytics and reporting platform",
                     "version": "1.0.0",
+                    "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
                     "plan": {
                         "type": "SUBSCRIPTION",
                         "name": "Pro Monthly Plan",
@@ -303,21 +292,15 @@ class ProductTemplateLibrary:
                         "period_count": 1,
                         "trial_period": "DAY",
                         "trial_period_count": 14,
-                        "tiers": [
-                            {
-                                "name": "Pro Monthly Access",
-                                "up_to": None,  # Unlimited usage
-                                "unit_amount": "79.99",  # $79.99 USD per month (recurring)
-                                "flat_amount": "79.99",  # $79.99 USD setup fee (one-time when tier first used)
-                            }
-                        ],
+                        "charge": 79.99,
+                        "tiers": [],
                     },
                     "tags": ["analytics", "saas", "monthly"],
                     "notification_addresses_on_invoice": ["billing@company.com"],
                 },
-                explanation="A subscription product charges customers regularly (monthly in this case). The flat_amount is what customers pay each billing period. This example includes a 14-day trial period.",
+                explanation="A subscription product charges customers regularly (monthly in this case). The charge is what customers pay each billing period. This example includes a 14-day trial period.",
                 customization_points=[
-                    "Adjust the monthly price in unit_amount and flat_amount",
+                    "Adjust the monthly price in charge",
                     "Change trial period length or remove trial entirely",
                     "Consider annual plans with discounts",
                     "Add notification email for billing alerts",

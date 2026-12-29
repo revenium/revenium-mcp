@@ -31,6 +31,7 @@ from ..onboarding.env_validation import (
 )
 from ..onboarding.platform_read import probe_platform_read
 from ..introspection.metadata import ToolType
+from ..platform_api_key import sendable_api_key
 from .unified_tool_base import ToolBase
 
 
@@ -143,7 +144,7 @@ class DebugAutoDiscovery(ToolBase):
 
             # Test direct API call using improved connectivity testing
             api_test_result = "NOT TESTED"
-            api_key = os.getenv("REVENIUM_API_KEY")
+            api_key = (os.getenv("REVENIUM_API_KEY") or "").strip()
             from ..constants import DEFAULT_BASE_URL
             base_url = (
                 _resolved_app_base_url()
@@ -153,6 +154,7 @@ class DebugAutoDiscovery(ToolBase):
 
             if api_key:
                 try:
+                    api_key = sendable_api_key(api_key)
                     # Use a business endpoint for more reliable connectivity testing
                     endpoint = get_endpoint_path("data_connected")
                     if _use_new_api():

@@ -177,15 +177,6 @@ class TestOneCurrencyList:
             == SNAPSHOT_PLAN_CURRENCIES
         )
 
-    def test_the_product_json_schema_advertises_the_platform_list(self):
-        from src.revenium_mcp_server.json_schema_validator import json_schema_validator
-
-        product_data = json_schema_validator.schemas["manage_products"]["properties"][
-            "product_data"
-        ]
-        currency = product_data["properties"]["plan"]["properties"]["currency"]
-        assert currency["enum"] == SNAPSHOT_PLAN_CURRENCIES
-
     @pytest.mark.asyncio
     async def test_the_static_capabilities_text_lists_every_platform_currency(self):
         text = await ProductManagement()._build_enhanced_capabilities_text(None)

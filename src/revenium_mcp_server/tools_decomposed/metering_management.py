@@ -301,7 +301,7 @@ def _accepted_providers() -> FrozenSet[str]:
 def _is_accepted_provider(provider: str) -> bool:
     """Case- and whitespace-insensitive membership test for the write path.
 
-    Synchronous, so it can serve both validation paths. It answers from the
+    Synchronous: it answers from the
     baseline plus whatever _prime_provider_validation already resolved for this
     request — including a provider confirmed by the targeted lookup — and never
     performs I/O of its own.
@@ -353,13 +353,13 @@ async def _provider_priced_by_catalog(client: ReveniumClient, provider: str) -> 
 async def _prime_provider_validation(client: ReveniumClient, provider: Any) -> None:
     """Resolve the accepted provider set for this request, before any validator runs.
 
-    Both validation paths (the async pipeline and the synchronous fast path) test
+    The live validator (_validate_transaction_inputs_async) tests
     membership without a client in hand, so the one place that has one does the
     I/O up front: refresh the tenant's catalog entry, and — only when the
     submitted value is not already accepted — confirm it with a targeted lookup.
-    A confirmed provider is remembered for the tenant, so the validators reach
-    the same verdict whichever path they take and no rejection is emitted before
-    the catalog has had its say.
+    A confirmed provider is remembered for the tenant, so submit, `validate` and
+    a dry run reach the same verdict and no rejection is emitted before the
+    catalog has had its say.
     """
     await _refresh_provider_catalog(client)
     if not isinstance(provider, str) or not provider.strip():
@@ -1118,6 +1118,8 @@ def _extract_completions_filters(arguments: Dict[str, Any]) -> Dict[str, Any]:
 #     AICompletionMetadataResource @Size caps (BACK-3134), same whole-submission
 #     rejection
 _OPTIONAL_STRING_MAX_LENGTH = 500
+# The platform stores these in 255-character columns and rejects longer values.
+_SUBSCRIBER_FIELD_MAX_LENGTH = 255
 _OPTIONAL_STRING_MAX_LENGTH_OVERRIDES: Dict[str, int] = {
     "ticket_id": 256,
     "skill_invocation_trigger": 32,
@@ -1141,8 +1143,8 @@ _OPTIONAL_STRING_MAX_LENGTH_OVERRIDES: Dict[str, int] = {
 # not. modelHost is the billing infrastructure (bedrock, vertex, anthropic) and
 # is deliberately NOT the read-side model_source filter in
 # _COMPLETIONS_FILTER_PARAM_MAP, which names the routing/aggregation layer
-# (LITELLM, OPENROUTER). Values map to one canonical example each, reused by the
-# pre-flight errors and the input schema descriptions.
+# (LITELLM, OPENROUTER). Values map to one canonical example each, used by the
+# input schema descriptions.
 _COMPLETION_PROVENANCE_EXAMPLES: Dict[str, str] = {
     "effort": "high",
     "model_host": "bedrock",
@@ -1219,30 +1221,6 @@ _SKILL_VOCABULARIES: Dict[str, Tuple[str, ...]] = {
 }
 
 
-# Optional string fields inspected by the sync fast-path validator
-# (MeteringTransactionManager._validate_transaction_inputs). Named here because
-# the validation cache key is derived from the same list: a field the validator
-# checks but the key ignores is a verdict that can be reused for a payload the
-# validator would have rejected.
-_SYNC_VALIDATED_OPTIONAL_STRING_FIELDS: Tuple[str, ...] = (
-    "organization_name",
-    "task_type",
-    "agent",
-    "stop_reason",
-    "trace_id",
-    "ticket_id",
-    "skill_name",
-    "skill_source",
-    "skill_kind",
-    "skill_plugin_name",
-    "skill_marketplace_name",
-    "skill_invocation_trigger",
-    "effort",
-    "model_host",
-    "subscriber_email_source",
-    "entrypoint",
-)
-
 # A count above 0 in any of these lets input_tokens be 0 (BACK-6573), so only
 # prompt-cache counts belong here, never output-side counts such as reasoning.
 _CACHE_TOKEN_ARGUMENTS: Tuple[str, ...] = ("cache_creation_tokens", "cache_read_tokens")
@@ -1264,29 +1242,13 @@ def _non_positive_input_error(value: int) -> str:
     return f"• input_tokens: Must be a positive integer (> 0), got {value}"
 
 
-# Every field the sync fast-path validator reads. The validation cache key is
-# built from exactly these, so a cached verdict can only be reused for a payload
-# the validator would have judged identically.
-_VALIDATION_CACHE_FIELDS: Tuple[str, ...] = (
-    "model",
-    "provider",
-    "input_tokens",
-    "output_tokens",
-    "duration_ms",
-    "subscriber",
-    "is_streamed",
-    *_SYNC_VALIDATED_OPTIONAL_STRING_FIELDS,
-    *_PROMPT_CONTEXT_WIRE_NAMES,
-)
-
-
 def _optional_string_max_length(field: str) -> int:
     """Length cap for an optional string field, honoring contract overrides."""
     return _OPTIONAL_STRING_MAX_LENGTH_OVERRIDES.get(field, _OPTIONAL_STRING_MAX_LENGTH)
 
 
 def _empty_string_refusal(field: str) -> str:
-    """Refusal for a blank optional string, worded the same on every validation path."""
+    """Refusal for a blank optional string."""
     return f"{field}: Cannot be empty"
 
 
@@ -1308,9 +1270,8 @@ def _slug_format_errors(
 def _effort_format_errors(arguments: Dict[str, Any]) -> List[str]:
     """Shape errors for `effort`.
 
-    Shared by every validation path so the standalone `validate` action reaches
-    the same verdict as the submit path's structured pre-flight check. Only the
-    shape is checked: the vocabulary is open by design.
+    Submit, `validate` and a dry run share it through the live validator. Only
+    the shape is checked: the vocabulary is open by design.
     """
     return _slug_format_errors(
         arguments, "effort", _EFFORT_PATTERN, "letters, digits, underscore and hyphen only"
@@ -1318,7 +1279,7 @@ def _effort_format_errors(arguments: Dict[str, Any]) -> List[str]:
 
 
 def _entrypoint_format_errors(arguments: Dict[str, Any]) -> List[str]:
-    """Shape errors for `entrypoint`, shared by every validation path like `effort`.
+    """Shape errors for `entrypoint`, shared through the live validator like `effort`.
 
     The pattern also rejects a blank value: the metering spec treats null as
     "not reported" and rejects blank.
@@ -1365,8 +1326,8 @@ def _retry_number_violation(value: Any) -> Optional[str]:
 def _prompt_context_violations(arguments: Dict[str, Any]) -> List[Tuple[str, str]]:
     """(field, reason) for every prompt-context argument the platform would reject.
 
-    Shared by every validation path so `validate`, the sync fast path and the
-    submit pre-flight reach the same verdict. Absent fields are never violations.
+    Submit, `validate` and a dry run share it through the live validator. Absent
+    fields are never violations.
     """
     violations = []
     for field, pattern in _PROMPT_CONTEXT_STRING_PATTERNS.items():
@@ -1386,6 +1347,108 @@ def _prompt_context_violations(arguments: Dict[str, Any]) -> List[Tuple[str, str
 def _prompt_context_errors(arguments: Dict[str, Any]) -> List[str]:
     """Prompt-context violations in the bullet format of the validation reports."""
     return [f"• {field}: {reason}" for field, reason in _prompt_context_violations(arguments)]
+
+
+def _subscriber_text_errors(field: str, value: Any) -> List[str]:
+    """Text-rule violations for one subscriber field, never quoting the value."""
+    if value is None:
+        return []
+    if not isinstance(value, str):
+        return [f"• {field}: Expected text, got {type(value).__name__}"]
+    if not value.strip():
+        return [f"• {_empty_string_refusal(field)}"]
+    if len(value) > _SUBSCRIBER_FIELD_MAX_LENGTH:
+        return [f"• {field}: Too long (max {_SUBSCRIBER_FIELD_MAX_LENGTH} characters)"]
+    return []
+
+
+def _subscriber_errors(arguments: Dict[str, Any]) -> List[str]:
+    """Shape errors for `subscriber`, never quoting a value."""
+    subscriber = arguments.get("subscriber")
+    if subscriber is None:
+        return []
+    if not isinstance(subscriber, dict):
+        return [f"• subscriber: Expected an object, got {type(subscriber).__name__}"]
+
+    errors = _subscriber_text_errors("subscriber.id", subscriber.get("id"))
+    errors.extend(_subscriber_text_errors("subscriber.email", subscriber.get("email")))
+
+    credential = subscriber.get("credential")
+    if credential is None:
+        return errors
+    if not isinstance(credential, dict):
+        errors.append(
+            "• subscriber.credential: Expected an object with name and value, "
+            f"got {type(credential).__name__}"
+        )
+        return errors
+
+    errors.extend(_subscriber_text_errors("subscriber.credential.name", credential.get("name")))
+    value = credential.get("value")
+    if value is not None and not isinstance(value, str):
+        errors.append(f"• subscriber.credential.value: Expected text, got {type(value).__name__}")
+    return errors
+
+
+_SUBSCRIBER_FIELDS = ("id", "email", "credential")
+_SUBSCRIBER_CREDENTIAL_FIELDS = ("name", "value")
+
+
+def _given_fields(source: Dict[str, Any], names: Tuple[str, ...]) -> Dict[str, Any]:
+    return {name: source[name] for name in names if name in source and source[name] is not None}
+
+
+def _subscriber_payload(subscriber: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of `subscriber` that is sent; empty when there is nothing to send."""
+    payload = _given_fields(subscriber, _SUBSCRIBER_FIELDS)
+    if "credential" in payload:
+        credential = _given_fields(payload.pop("credential"), _SUBSCRIBER_CREDENTIAL_FIELDS)
+        if credential:
+            payload["credential"] = credential
+    return payload
+
+
+_SHOWN_FIELD_NAMES = 5
+_SHOWN_FIELD_NAME_MAX_LENGTH = 60
+
+
+def _shown_field_name(name: Any) -> str:
+    """A caller's field name, shortened when long; anything but word characters, `.` and `-` becomes `?`."""
+    shown = re.sub(r"[^\w.-]", "?", str(name)) or "?"
+    if len(shown) > _SHOWN_FIELD_NAME_MAX_LENGTH:
+        shown = shown[: _SHOWN_FIELD_NAME_MAX_LENGTH - 3] + "..."
+    return shown
+
+
+def _unknown_subscriber_fields(subscriber: Dict[str, Any]) -> List[str]:
+    unknown = [_shown_field_name(name) for name in subscriber if name not in _SUBSCRIBER_FIELDS]
+    credential = subscriber.get("credential")
+    if isinstance(credential, dict):
+        unknown.extend(
+            f"credential.{_shown_field_name(name)}"
+            for name in credential
+            if name not in _SUBSCRIBER_CREDENTIAL_FIELDS
+        )
+    return unknown
+
+
+def _missing_subscriber_warning(arguments: Dict[str, Any]) -> str:
+    """Advisory for a `subscriber` object that leaves nothing to send, or an empty string. Never quotes a value."""
+    subscriber = arguments.get("subscriber")
+    if not isinstance(subscriber, dict) or _subscriber_payload(subscriber):
+        return ""
+    unknown = _unknown_subscriber_fields(subscriber)
+    if unknown:
+        listed = ", ".join(f"`{name}`" for name in unknown[:_SHOWN_FIELD_NAMES])
+        if len(unknown) > _SHOWN_FIELD_NAMES:
+            listed += f" and {len(unknown) - _SHOWN_FIELD_NAMES} more"
+        reason = f"These `subscriber` fields are not known and are ignored: {listed}."
+    else:
+        reason = "The `subscriber` details are empty."
+    return (
+        f"\n\n**Warning**: this usage names no subscriber. {reason} "
+        "Accepted fields: `id`, `email`, and `credential` with `name` and `value`."
+    )
 
 
 _PROMPT_CONTEXT_DESCRIPTIONS: Dict[str, str] = {
@@ -1444,8 +1507,7 @@ def _email_source_shape_errors(arguments: Dict[str, Any]) -> List[str]:
 def _skill_vocabulary_errors(arguments: Dict[str, Any]) -> List[str]:
     """Closed-vocabulary errors for the skill attribution fields.
 
-    Shared by every validation path so the standalone `validate` action reaches
-    the same verdict as the submit path's structured pre-flight checks.
+    Submit, `validate` and a dry run share it through the live validator.
     """
     errors = []
     for field, accepted in _SKILL_VOCABULARIES.items():
@@ -1696,6 +1758,14 @@ def _lookup_page_range(
     )
 
 
+_OLD_SUBSCRIBER_FIELDS = {
+    "subscriber_email": (("email",), "your-subscriber-email"),
+    "subscriber_id": (("id",), "your-subscriber-id"),
+    "subscriber_credential_name": (("credential", "name"), "your-credential-name"),
+    "subscriber_credential": (("credential", "value"), "***YOUR_API_KEY***"),
+}
+
+
 class MeteringTransactionManager:
     """Internal manager for AI transaction metering operations."""
 
@@ -1706,10 +1776,6 @@ class MeteringTransactionManager:
         self.transaction_store: TenantScopedStore[Dict[str, Any]] = TenantScopedStore(
             max_entries=self.MAX_SESSION_TRANSACTIONS
         )
-
-        # Performance optimization: Cache for validation results
-        self._validation_cache: Dict[str, bool] = {}
-        self._cache_max_size = 1000
 
         # Request-scoped cache for data access optimization
         self._request_cache: Dict[str, Any] = {}
@@ -1981,283 +2047,37 @@ class MeteringTransactionManager:
             if len(self._operation_times[op_category]) > 100:
                 self._operation_times[op_category] = self._operation_times[op_category][-50:]
 
-    def _get_cache_key(self, data: Dict[str, Any]) -> str:
-        """Generate cache key for validation results.
-
-        The key covers the COMPLETE validated argument set
-        (_VALIDATION_CACHE_FIELDS), not just the core five: a key built from a
-        subset hands a cached verdict to a payload that differs exactly where
-        the validator would have disagreed — one valid transaction warmed the
-        cache and every provenance variant of it inherited "valid" without
-        being looked at.
-
-        Canonical JSON of the field/value pairs sorted by field name, hashed so
-        the key stays short and bounded regardless of value sizes. Sorting by
-        name (which is unique) never compares values, so unorderable types are
-        safe; `default=repr` keeps anything JSON cannot encode from raising.
-        """
-        items = [(field, data[field]) for field in _VALIDATION_CACHE_FIELDS if field in data]
-        items.sort(key=lambda item: item[0])
-        canonical = json.dumps(items, sort_keys=True, default=repr)
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-    def _cache_validation_result(self, data: Dict[str, Any], result: bool) -> None:
-        """Cache validation result for performance."""
-        if len(self._validation_cache) >= self._cache_max_size:
-            # Remove oldest entries (simple FIFO)
-            keys_to_remove = list(self._validation_cache.keys())[:100]
-            for key in keys_to_remove:
-                del self._validation_cache[key]
-
-        cache_key = self._get_cache_key(data)
-        self._validation_cache[cache_key] = result
-
-    def _get_cached_validation(self, data: Dict[str, Any]) -> Optional[bool]:
-        """Get cached validation result if available."""
-        cache_key = self._get_cache_key(data)
-        return self._validation_cache.get(cache_key)
-
-    def _validate_transaction_inputs(self, arguments: Dict[str, Any]) -> bool:
-        """Validate and sanitize transaction inputs for security."""
-        # Performance optimization: Check cache first
-        cached_result = self._get_cached_validation(arguments)
-        if cached_result is not None:
-            return cached_result
-
-        try:
-            # Validate required numeric fields with enhanced type conversion
-            for field in ["input_tokens", "output_tokens", "duration_ms"]:
-                if field in arguments:
-                    value = arguments[field]
-
-                    # Try to convert to integer if it's a string
-                    if isinstance(value, str):
-                        try:
-                            value = int(value)
-                            # Update the arguments with the converted value
-                            arguments[field] = value
-                        except ValueError:
-                            logger.warning(f"Cannot convert {field} to integer: {value}")
-                            return False
-                    elif not isinstance(value, int):
-                        logger.warning(f"Invalid type for {field}: {type(value).__name__}")
-                        return False
-
-                    # Check for negative values
-                    if value < 0:
-                        logger.warning(f"Negative value for {field}: {value}")
-                        return False
-
-                    # Security: Prevent extremely large values that could cause issues
-                    if value > 10_000_000:  # 10M tokens/ms seems reasonable upper bound
-                        logger.warning(f"Suspiciously large {field}: {value}")
-                        return False
-
-            # Validate string fields
-            for field in ["model", "provider"]:
-                if field in arguments:
-                    value = arguments[field]
-                    if not isinstance(value, str) or not value.strip():
-                        logger.warning(f"Invalid {field}: {value}")
-                        return False
-                    # Security: Prevent injection attempts
-                    if len(value) > 200 or any(char in value for char in ["<", ">", '"', "'", "&"]):
-                        logger.warning(f"Potentially malicious {field}: {value}")
-                        return False
-
-            # Mirror the provider check performed in the async pipeline's
-            # _validate_string_fields. The two validation paths exist in
-            # parallel today (async pipeline for the real submit path, sync
-            # method for the fast/test path) and must stay in lock-step, which
-            # is why both resolve the accepted set through _is_accepted_provider.
-            provider_value = arguments.get("provider")
-            if isinstance(provider_value, str) and provider_value.strip():
-                if not _is_accepted_provider(provider_value):
-                    logger.warning(_invalid_provider_message(provider_value))
-                    return False
-
-            # Validate optional fields
-            for field in _SYNC_VALIDATED_OPTIONAL_STRING_FIELDS:
-                if field in arguments and arguments[field] is not None:
-                    value = arguments[field]
-                    if not isinstance(value, str):
-                        logger.warning(f"Invalid type for {field}: {type(value)}")
-                        return False
-                    if not value.strip():
-                        logger.warning(f"Rejected {_empty_string_refusal(field)}")
-                        return False
-                    # Security: Prevent injection and limit length.
-                    #
-                    # These logs stay VALUE-FREE for every field. The values are
-                    # caller-supplied and can be personal data — the plainest
-                    # case is subscriber_email_source, which wants a source
-                    # label ('jwt', 'git') and caps at 20 characters, so the
-                    # ordinary misuse is passing the subscriber's actual email
-                    # address, which a value-echoing log would then write to
-                    # WARNING. Field name, reason and length are what an
-                    # operator needs to act; the value is not.
-                    max_length = _optional_string_max_length(field)
-                    if len(value) > max_length:
-                        logger.warning(
-                            f"Rejected {field}: too long (max {max_length} characters, "
-                            f"got {len(value)}); value withheld"
-                        )
-                        return False
-                    if any(char in value for char in ["<", ">", '"', "'", "&"]):
-                        logger.warning(
-                            f"Rejected {field}: contains forbidden characters "
-                            f"(<, >, \", ', &) (length {len(value)}); value withheld"
-                        )
-                        return False
-
-            vocabulary_errors = _skill_vocabulary_errors(arguments)
-            if vocabulary_errors:
-                logger.warning(f"Rejected skill attribution: {'; '.join(vocabulary_errors)}")
-                return False
-
-            effort_errors = (
-                _effort_format_errors(arguments)
-                + _entrypoint_format_errors(arguments)
-                + _email_source_shape_errors(arguments)
-            )
-            if effort_errors:
-                logger.warning(f"Rejected completion provenance: {'; '.join(effort_errors)}")
-                return False
-
-            prompt_context_violations = _prompt_context_violations(arguments)
-            if prompt_context_violations:
-                rejected = ", ".join(field for field, _ in prompt_context_violations)
-                logger.warning(f"Rejected prompt context: {rejected}; values withheld")
-                return False
-
-            # Validate subscriber object if provided
-            if "subscriber" in arguments and arguments["subscriber"] is not None:
-                subscriber = arguments["subscriber"]
-                if not isinstance(subscriber, dict):
-                    logger.warning(f"Invalid subscriber type: {type(subscriber)}")
-                    return False
-
-                # Validate subscriber.id
-                if "id" in subscriber and subscriber["id"] is not None:
-                    if not isinstance(subscriber["id"], str) or not subscriber["id"].strip():
-                        logger.warning(f"Invalid subscriber.id: {subscriber['id']}")
-                        return False
-                    if len(subscriber["id"]) > 500:
-                        logger.warning(f"Subscriber.id too long: {len(subscriber['id'])}")
-                        return False
-
-                # Validate subscriber.email
-                if "email" in subscriber and subscriber["email"] is not None:
-                    if not isinstance(subscriber["email"], str) or not subscriber["email"].strip():
-                        logger.warning(f"Invalid subscriber.email: {subscriber['email']}")
-                        return False
-                    if len(subscriber["email"]) > 500:
-                        logger.warning(f"Subscriber.email too long: {len(subscriber['email'])}")
-                        return False
-
-                # Validate subscriber.credential object if provided
-                if "credential" in subscriber and subscriber["credential"] is not None:
-                    credential = subscriber["credential"]
-                    if not isinstance(credential, dict):
-                        logger.warning(f"Invalid subscriber.credential type: {type(credential)}")
-                        return False
-
-                    # Validate credential.name
-                    if "name" in credential and credential["name"] is not None:
-                        if (
-                            not isinstance(credential["name"], str)
-                            or not credential["name"].strip()
-                        ):
-                            logger.warning(
-                                f"Invalid subscriber.credential.name: {credential['name']}"
-                            )
-                            return False
-                        if len(credential["name"]) > 500:
-                            logger.warning(
-                                f"Subscriber.credential.name too long: {len(credential['name'])}"
-                            )
-                            return False
-
-                    # Validate credential.value
-                    if "value" in credential and credential["value"] is not None:
-                        if not isinstance(credential["value"], str):
-                            logger.warning(
-                                f"Invalid subscriber.credential.value: {credential['value']}"
-                            )
-                            return False
-                        if len(credential["value"]) > 500:
-                            logger.warning(
-                                f"Subscriber.credential.value too long: {len(credential['value'])}"
-                            )
-                            return False
-
-            # Validate boolean fields
-            if "is_streamed" in arguments and arguments["is_streamed"] is not None:
-                if not isinstance(arguments["is_streamed"], bool):
-                    logger.warning(f"Invalid is_streamed: {arguments['is_streamed']}")
-                    return False
-
-            # Cache the successful validation result
-            self._cache_validation_result(arguments, True)
-            return True
-
-        except Exception as e:
-            logger.error(f"Error validating transaction inputs: {e}")
-            # Cache the failed validation result
-            self._cache_validation_result(arguments, False)
-            return False
-
     def _check_for_old_subscriber_format(self, arguments: Dict[str, Any]) -> Optional[str]:
         """Check for old subscriber format usage and provide migration guidance."""
-        old_fields = []
-        migration_guidance = []
-
-        # Check for old subscriber fields
-        if "subscriber_email" in arguments:
-            old_fields.append("subscriber_email")
-            migration_guidance.append(
-                f"subscriber_email: '{arguments['subscriber_email']}' → "
-                f"subscriber.email: '{arguments['subscriber_email']}'"
-            )
-
-        if "subscriber_id" in arguments:
-            old_fields.append("subscriber_id")
-            migration_guidance.append(
-                f"subscriber_id: '{arguments['subscriber_id']}' → "
-                f"subscriber.id: '{arguments['subscriber_id']}'"
-            )
-
-        if "subscriber_credential_name" in arguments:
-            old_fields.append("subscriber_credential_name")
-            migration_guidance.append(
-                f"subscriber_credential_name: '{arguments['subscriber_credential_name']}' → "
-                f"subscriber.credential.name: '{arguments['subscriber_credential_name']}'"
-            )
-
-        if "subscriber_credential" in arguments:
-            old_fields.append("subscriber_credential")
-            migration_guidance.append(
-                f"subscriber_credential: '{arguments['subscriber_credential']}' → "
-                f"subscriber.credential.value: '{arguments['subscriber_credential']}'"
-            )
+        old_fields = [field for field in _OLD_SUBSCRIBER_FIELDS if field in arguments]
 
         if old_fields:
-            # Build new subscriber object example
-            new_subscriber = {}
-            if "subscriber_id" in arguments:
-                new_subscriber["id"] = arguments["subscriber_id"]
-            if "subscriber_email" in arguments:
-                new_subscriber["email"] = arguments["subscriber_email"]
-            if "subscriber_credential_name" in arguments or "subscriber_credential" in arguments:
-                credential = {}
-                if "subscriber_credential_name" in arguments:
-                    credential["name"] = arguments["subscriber_credential_name"]
-                if "subscriber_credential" in arguments:
-                    credential["value"] = arguments["subscriber_credential"]
-                if credential:
-                    new_subscriber["credential"] = credential
+            migration_guidance = []
+            new_subscriber: Dict[str, Any] = {}
+            for field in old_fields:
+                path, example_value = _OLD_SUBSCRIBER_FIELDS[field]
+                migration_guidance.append(f"{field} → {'.'.join(('subscriber', *path))}")
+                target = new_subscriber
+                for key in path[:-1]:
+                    target = target.setdefault(key, {})
+                target[path[-1]] = example_value
 
-            error_msg = """⚠️ CRITICAL: **SUBSCRIBER FORMAT CHANGED**
+            guide_lines = "\n".join(f"• {guide}" for guide in migration_guidance)
+            subscriber_json = json.dumps(new_subscriber, indent=2)
+            example_json = json.dumps(
+                {
+                    "action": "submit_ai_transaction",
+                    "model": "your-model",
+                    "provider": "your-provider",
+                    "input_tokens": 1500,
+                    "output_tokens": 800,
+                    "duration_ms": 2500,
+                    "subscriber": new_subscriber,
+                },
+                indent=2,
+            )
+
+            error_msg = f"""⚠️ CRITICAL: **SUBSCRIBER FORMAT CHANGED**
 
 The subscriber data structure has been updated. The old individual fields are no longer supported.
 
@@ -2266,27 +2086,19 @@ The subscriber data structure has been updated. The old individual fields are no
 **✅ New format required**: Use a single 'subscriber' object
 
 **Migration Guide**:
-{chr(10).join(f"• {guide}" for guide in migration_guidance)}
+{guide_lines}
 
 **✅ Correct format**:
 ```json
-"subscriber": {json.dumps(new_subscriber, indent=2)}
+"subscriber": {subscriber_json}
 ```
 
-**Example with your data**:
+**Example**:
 ```json
-{{
-  "action": "submit_ai_transaction",
-  "model": "your-model",
-  "provider": "your-provider",
-  "input_tokens": 1500,
-  "output_tokens": 800,
-  "duration_ms": 2500,
-  "subscriber": {json.dumps(new_subscriber, indent=2)}
-}}
+{example_json}
 ```
 
-**💡 Quick Fix**: Replace the old fields with the subscriber object structure shown above."""
+**💡 Quick Fix**: Replace the old fields with the subscriber object structure shown above. Put your own values in place of the example values."""
 
             return error_msg
 
@@ -2572,6 +2384,7 @@ The subscriber data structure has been updated. The old individual fields are no
         errors.extend(_entrypoint_format_errors(arguments))
         errors.extend(_email_source_shape_errors(arguments))
         errors.extend(_prompt_context_errors(arguments))
+        errors.extend(_subscriber_errors(arguments))
 
         # Validate trace string fields from BOTH top-level AND usage_metadata
         # These fields support both snake_case and camelCase aliases
@@ -2932,319 +2745,6 @@ The subscriber data structure has been updated. The old individual fields are no
             logger.error(f"Error in async validation: {e}")
             return {"valid": False, "message": f"Validation error: {str(e)}"}
 
-    async def _validate_transaction_inputs_with_details(
-        self, arguments: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Validate transaction input data with detailed error messages (async optimized)."""
-        try:
-            errors = []
-
-            # Check for old subscriber format first
-            old_format_error = self._check_for_old_subscriber_format(arguments)
-            if old_format_error:
-                return {"valid": False, "message": old_format_error}
-
-            # Check for invalid task_id field (removed from API)
-            if "task_id" in arguments:
-                return {
-                    "valid": False,
-                    "message": "⚠️ **Unsupported field: task_id**\n\n"
-                    "The 'task_id' field is not supported by the Revenium API — it was removed from the wire contract and is silently ignored (no error is returned).\n\n"
-                    "**Remove this field**: task_id\n\n"
-                    "**Use trace_id instead**: For session/conversation tracking, use 'trace_id'\n\n"
-                    "**Example**:\n"
-                    "```json\n"
-                    "{\n"
-                    '  "trace_id": "conv_session_001",  // Use this\n'
-                    '  // "task_id": "task_001"        // Remove this\n'
-                    "}\n"
-                    "```\n\n"
-                    "**Quick Fix**: Replace 'task_id' with 'trace_id' for tracking purposes.",
-                }
-
-            for field in ["input_tokens", "output_tokens", "duration_ms"]:
-                if field in arguments:
-                    value = arguments[field]
-                    original_value = value
-
-                    if isinstance(value, str):
-                        try:
-                            value = int(value)
-                            arguments[field] = value
-                        except ValueError:
-                            errors.append(
-                                f"• {field}: Cannot convert '{original_value}' to integer"
-                            )
-                            continue
-                    elif isinstance(value, bool) or not isinstance(value, int):
-                        errors.append(f"• {field}: Expected integer, got {type(value).__name__}")
-                        continue
-
-                    if field == "input_tokens":
-                        if value <= 0:
-                            errors.append(
-                                f"• {field}: Must be a positive integer (> 0), got {value}"
-                            )
-                            continue
-                    elif value < 0:
-                        errors.append(f"• {field}: Must be non-negative (>= 0), got {value}")
-                        continue
-
-                    if value > 10_000_000:
-                        errors.append(
-                            f"• {field}: Value too large ({value}), maximum is 10,000,000"
-                        )
-                        continue
-
-            # Validate string fields
-            for field in ["model", "provider"]:
-                if field in arguments:
-                    value = arguments[field]
-                    if not isinstance(value, str):
-                        errors.append(f"• {field}: Expected string, got {type(value).__name__}")
-                        continue
-                    if not value.strip():
-                        errors.append(f"• {field}: Cannot be empty")
-                        continue
-                    # Security: Prevent injection attempts
-                    if len(value) > 200:
-                        errors.append(f"• {field}: Too long (max 200 characters)")
-                        continue
-                    if any(char in value for char in ["<", ">", '"', "'", "&"]):
-                        errors.append(f"• {field}: Contains invalid characters")
-                        continue
-
-            # Validate operation_type field (critical for API compatibility)
-            if "operation_type" in arguments and arguments["operation_type"] is not None:
-                value = arguments["operation_type"]
-                if not isinstance(value, str):
-                    errors.append(f"• operation_type: Expected string, got {type(value).__name__}")
-                elif not value.strip():
-                    errors.append("• operation_type: Cannot be empty")
-                elif value not in ["CHAT", "COMPLETION", "EMBEDDING", "FINE_TUNING", "MODERATION"]:
-                    errors.append(
-                        f"• operation_type: Invalid value '{value}', must be one of: CHAT, COMPLETION, EMBEDDING, FINE_TUNING, MODERATION"
-                    )
-
-            # Validate boolean fields
-            if "is_streamed" in arguments and arguments["is_streamed"] is not None:
-                value = arguments["is_streamed"]
-                if isinstance(value, str):
-                    # Try to convert string to boolean
-                    if value.lower() in ["true", "1", "yes"]:
-                        arguments["is_streamed"] = True
-                    elif value.lower() in ["false", "0", "no"]:
-                        arguments["is_streamed"] = False
-                    else:
-                        errors.append(f"• is_streamed: Cannot convert '{value}' to boolean")
-                elif not isinstance(value, bool):
-                    errors.append(f"• is_streamed: Expected boolean, got {type(value).__name__}")
-
-            # Validate optional string fields with proper length and character validation
-            optional_string_fields = [
-                "organization_name",
-                "task_type",
-                "agent",
-                "stop_reason",
-                "trace_id",
-                "product_name",
-                "subscription_id",
-                "error_reason",
-                "ticket_id",
-                "skill_name",
-                "skill_source",
-                "skill_kind",
-                "skill_plugin_name",
-                "skill_marketplace_name",
-                "skill_invocation_trigger",
-                "effort",
-                "model_host",
-                "subscriber_email_source",
-                "entrypoint",
-            ]
-            for field in optional_string_fields:
-                if field in arguments and arguments[field] is not None:
-                    value = arguments[field]
-                    if not isinstance(value, str):
-                        errors.append(f"• {field}: Expected string, got {type(value).__name__}")
-                        continue
-                    if not value.strip():
-                        errors.append(f"• {_empty_string_refusal(field)}")
-                        continue
-                    # Security: Prevent injection and limit length
-                    max_length = _optional_string_max_length(field)
-                    if len(value) > max_length:
-                        errors.append(
-                            f"• {field}: Too long (max {max_length} characters), got {len(value)}"
-                        )
-                        continue
-                    if any(char in value for char in ["<", ">", '"', "'", "&"]):
-                        errors.append(f"• {field}: Contains invalid characters (<, >, \", ', &)")
-                        continue
-
-            errors.extend(_skill_vocabulary_errors(arguments))
-            errors.extend(_effort_format_errors(arguments))
-            errors.extend(_entrypoint_format_errors(arguments))
-            errors.extend(_email_source_shape_errors(arguments))
-            errors.extend(_prompt_context_errors(arguments))
-
-            # Validate response_quality_score (critical missing validation!)
-            if (
-                "response_quality_score" in arguments
-                and arguments["response_quality_score"] is not None
-            ):
-                value = arguments["response_quality_score"]
-                try:
-                    # Convert to float if it's a string
-                    if isinstance(value, str):
-                        value = float(value)
-                        arguments["response_quality_score"] = value
-                    elif not isinstance(value, (int, float)):
-                        errors.append(
-                            f"• response_quality_score: Expected number, got {type(value).__name__}"
-                        )
-                    else:
-                        # Validate range 0.0 to 1.0
-                        if value < 0.0 or value > 1.0:
-                            errors.append(
-                                f"• response_quality_score: Must be between 0.0 and 1.0, got {value}"
-                            )
-
-                except (ValueError, TypeError):
-                    errors.append(f"• response_quality_score: Cannot convert '{value}' to number")
-
-            # Validate timestamp fields (critical missing validation!)
-            timestamp_fields = ["request_time", "response_time", "completion_start_time"]
-            for field in timestamp_fields:
-                if field in arguments and arguments[field] is not None:
-                    value = arguments[field]
-                    if not isinstance(value, str):
-                        errors.append(
-                            f"• {field}: Expected ISO UTC string, got {type(value).__name__}"
-                        )
-                        continue
-
-                    # Check for basic ISO format with Z suffix
-                    if not value.endswith("Z"):
-                        errors.append(
-                            f"• {field}: Must end with 'Z' for UTC timezone, got '{value}'"
-                        )
-                        continue
-
-                    try:
-                        # Try to parse the timestamp
-                        parse_str = value.replace("Z", "+00:00")
-                        datetime.fromisoformat(parse_str)
-                    except ValueError:
-                        errors.append(
-                            f"• {field}: Invalid ISO UTC format, expected 'YYYY-MM-DDTHH:MM:SS.sssZ', got '{value}'"
-                        )
-                        continue
-
-            # Validate time_to_first_token
-            if "time_to_first_token" in arguments and arguments["time_to_first_token"] is not None:
-                value = arguments["time_to_first_token"]
-                try:
-                    if isinstance(value, str):
-                        value = int(value)
-                        arguments["time_to_first_token"] = value
-                    elif isinstance(value, bool) or not isinstance(value, int):
-                        errors.append(
-                            f"• time_to_first_token: Expected integer, got {type(value).__name__}"
-                        )
-                    else:
-                        if value < 0:
-                            errors.append(
-                                f"• time_to_first_token: Must be non-negative (>= 0), got {value}"
-                            )
-                        elif value > 60000:
-                            errors.append(
-                                f"• time_to_first_token: Too large ({value}ms), maximum is 60,000ms"
-                            )
-
-                except (ValueError, TypeError):
-                    errors.append(f"• time_to_first_token: Cannot convert '{value}' to integer")
-
-            # Progressive validation for field combinations (async)
-            combination_warnings = await self._validate_field_combinations_async(arguments)
-
-            if errors:
-                # Create comprehensive error message with field-by-field guidance
-                error_count = len(errors)
-                error_summary = (
-                    f"🚨 **{error_count} Validation Error{'s' if error_count > 1 else ''} Found**"
-                )
-
-                # Group errors by category for better organization
-                field_errors = []
-                format_errors = []
-                range_errors = []
-
-                for error in errors:
-                    if "Expected" in error or "got" in error:
-                        format_errors.append(error)
-                    elif "Must be" in error or "between" in error or "positive" in error:
-                        range_errors.append(error)
-                    else:
-                        field_errors.append(error)
-
-                detailed_message = f"{error_summary}\n\n"
-
-                if format_errors:
-                    detailed_message += (
-                        "**🔧 Format Issues:**\n" + "\n".join(format_errors) + "\n\n"
-                    )
-
-                if range_errors:
-                    detailed_message += (
-                        "**📊 Value Range Issues:**\n" + "\n".join(range_errors) + "\n\n"
-                    )
-
-                if field_errors:
-                    detailed_message += "**⚠️ Field Issues:**\n" + "\n".join(field_errors) + "\n\n"
-
-                # Add helpful guidance based on error types
-                detailed_message += "**💡 Quick Fixes:**\n"
-                if any("response_quality_score" in error for error in errors):
-                    detailed_message += "• response_quality_score: Use values between 0.0 (poor) and 1.0 (excellent)\n"
-                if any("timestamp" in error or "time" in error for error in errors):
-                    detailed_message += (
-                        "• Timestamps: Use ISO UTC format like '2025-06-16T15:30:45.123Z'\n"
-                    )
-                if any("boolean" in error for error in errors):
-                    detailed_message += "• Booleans: Use true/false, 'true'/'false', or 1/0\n"
-                if any("string" in error for error in errors):
-                    detailed_message += "• Strings: Ensure non-empty text without special characters (<, >, \", ', &)\n"
-                if any("integer" in error for error in errors):
-                    detailed_message += (
-                        "• Numbers: input_tokens must be > 0; output_tokens and "
-                        "duration_ms must be >= 0\n"
-                    )
-
-                detailed_message += "\n**📚 Get Help:**\n"
-                detailed_message += "• Use get_examples() to see working examples\n"
-                detailed_message += "• Use get_capabilities() to see all field requirements\n"
-                detailed_message += (
-                    "• Use parse_natural_language(text='subscriber migration') for migration help\n"
-                )
-                detailed_message += _validate_before_sending_hint()
-
-                return {"valid": False, "message": detailed_message}
-
-            # Return success with progressive guidance
-            success_message = "All inputs are valid"
-            if combination_warnings:
-                success_message += "\n\n**🔍 Progressive Enhancement Suggestions:**\n" + "\n".join(
-                    combination_warnings
-                )
-                success_message += "\n\n**Note:** These are optimization suggestions, not errors. Your transaction will work as-is."
-
-            return {"valid": True, "message": success_message}
-
-        except Exception as e:
-            logger.error(f"Error in detailed validation: {e}")
-            return {"valid": False, "message": f"Validation error: {str(e)}"}
-
     def _sanitize_for_logging(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """Sanitize data for safe logging by removing sensitive information."""
         import copy
@@ -3300,21 +2800,7 @@ The subscriber data structure has been updated. The old individual fields are no
             else:
                 stats[operation] = {"count": 0, "avg_ms": 0, "min_ms": 0, "max_ms": 0, "last_ms": 0}
 
-        # Add cache statistics
-        stats["validation_cache"] = {
-            "size": len(self._validation_cache),
-            "max_size": self._cache_max_size,
-            "hit_rate": self._calculate_cache_hit_rate(),
-        }
-
         return stats
-
-    def _calculate_cache_hit_rate(self) -> float:
-        """Calculate cache hit rate for performance monitoring."""
-        # This is a simplified calculation - in production you'd track hits/misses
-        if len(self._validation_cache) > 0:
-            return min(100.0, (len(self._validation_cache) / self._cache_max_size) * 100)
-        return 0.0
 
     # Performance monitoring decorator removed - infrastructure monitoring handled externally
     def reject_deprecated_submission_aliases(self, arguments: Dict[str, Any]) -> None:
@@ -3472,182 +2958,6 @@ The subscriber data structure has been updated. The old individual fields are no
             arguments, "completion_start_time", time_to_first_token, now_time
         )
 
-        # ticketId is capped by the API (metering spec
-        # AICompletionMetadataResource.ticketId maxLength, mirrored in
-        # _OPTIONAL_STRING_MAX_LENGTH_OVERRIDES) — reject client-side so agents
-        # get a structured pre-flight error instead of an API 400.
-        ticket_id_max = _optional_string_max_length("ticket_id")
-        ticket_id_value = arguments.get("ticket_id")
-        if isinstance(ticket_id_value, str) and len(ticket_id_value) > ticket_id_max:
-            raise create_structured_validation_error(
-                message=(
-                    f"ticket_id too long: {len(ticket_id_value)} characters "
-                    f"(max {ticket_id_max})"
-                ),
-                field="ticket_id",
-                value=f"{ticket_id_value[:32]}... ({len(ticket_id_value)} chars)",
-                suggestions=[
-                    "Provide the ticket identifier only (e.g. 'JIRA-1234'), not a description",
-                    f"Trim the value to at most {ticket_id_max} characters",
-                    "Or omit ticket_id if no ticket applies to this transaction",
-                ],
-                examples={"valid_format": "JIRA-1234", "max_length": ticket_id_max},
-            )
-
-        # skillInvocationTrigger is persisted in a much narrower column than the
-        # rest of the attribution fields. An overlong value does not fail just
-        # the field — the write of the whole metric fails downstream, well after
-        # this call has reported success — so it has to be caught here.
-        trigger_max = _optional_string_max_length("skill_invocation_trigger")
-        trigger_value = arguments.get("skill_invocation_trigger")
-        if isinstance(trigger_value, str) and len(trigger_value) > trigger_max:
-            raise create_structured_validation_error(
-                message=(
-                    f"skill_invocation_trigger too long: {len(trigger_value)} characters "
-                    f"(max {trigger_max})"
-                ),
-                field="skill_invocation_trigger",
-                value=f"{trigger_value[:32]}... ({len(trigger_value)} chars)",
-                suggestions=[
-                    "Use a short trigger label, not a description of the invocation",
-                    f"Trim the value to at most {trigger_max} characters",
-                    "Or omit skill_invocation_trigger when the trigger is unknown",
-                ],
-                examples={
-                    "common_values": list(_SKILL_INVOCATION_TRIGGER_EXAMPLES),
-                    "max_length": trigger_max,
-                },
-            )
-
-        # skillName, skillPluginName and skillMarketplaceName are persisted in
-        # 256-character skill-catalog columns, and the catalog write runs
-        # fail-open downstream: an overlong value is never rejected — the
-        # insert fails silently and the transaction loses its skill attribution
-        # permanently while this call still reports success. Reject it here.
-        for catalog_field in ("skill_name", "skill_plugin_name", "skill_marketplace_name"):
-            catalog_max = _optional_string_max_length(catalog_field)
-            catalog_value = arguments.get(catalog_field)
-            if isinstance(catalog_value, str) and len(catalog_value) > catalog_max:
-                raise create_structured_validation_error(
-                    message=(
-                        f"{catalog_field} too long: {len(catalog_value)} characters "
-                        f"(max {catalog_max})"
-                    ),
-                    field=catalog_field,
-                    value=f"{catalog_value[:32]}... ({len(catalog_value)} chars)",
-                    suggestions=[
-                        "Use the short name only, not a description",
-                        f"Trim the value to at most {catalog_max} characters",
-                        f"Or omit {catalog_field} if it does not apply to this transaction",
-                    ],
-                    examples={"valid_format": "portfolio-analyzer", "max_length": catalog_max},
-                )
-
-        # skillSource and skillKind feed a shared skill catalog row that is
-        # written once from the first submission naming the skill and is never
-        # rewritten, so an unlisted value here is not a rejected transaction —
-        # it is a permanently wrong catalog entry.
-        for skill_field, accepted_values in _SKILL_VOCABULARIES.items():
-            skill_value = arguments.get(skill_field)
-            if isinstance(skill_value, str) and skill_value not in accepted_values:
-                raise create_structured_validation_error(
-                    message=(
-                        f"Invalid {skill_field}: '{skill_value}' is not an accepted value, "
-                        f"must be one of: {', '.join(accepted_values)}"
-                    ),
-                    field=skill_field,
-                    value=skill_value,
-                    suggestions=[
-                        f"Use one of the accepted values: {', '.join(accepted_values)}",
-                        "Values are case-sensitive and are not free text",
-                        f"Or omit {skill_field} when the value is unknown",
-                    ],
-                    examples={
-                        "accepted_values": list(accepted_values),
-                        "valid_format": accepted_values[0],
-                    },
-                )
-
-        # effort, modelHost and subscriberEmailSource are capped by the metering
-        # spec (AICompletionMetadataResource maxLength, mirrored in
-        # _OPTIONAL_STRING_MAX_LENGTH_OVERRIDES) — reject client-side so agents
-        # get a structured pre-flight error instead of an API 400.
-        email_source_value = arguments.get("subscriber_email_source")
-        if isinstance(email_source_value, str) and "@" in email_source_value:
-            # PII gate before the length gate: a short address (a@b.co) fits the
-            # cap, so the cap alone cannot catch it. Value withheld — it IS the PII.
-            raise create_structured_validation_error(
-                message=(
-                    "subscriber_email_source looks like an email address "
-                    "(contains '@'); value withheld"
-                ),
-                field="subscriber_email_source",
-                value="(withheld: value contains '@')",
-                suggestions=[
-                    "Record how the email was resolved, never the address itself",
-                    "Use a short source label such as 'git', 'env' or 'cli-flag'",
-                    "Or omit subscriber_email_source when provenance is unknown",
-                ],
-                examples={"valid_format": _COMPLETION_PROVENANCE_EXAMPLES["subscriber_email_source"]},
-            )
-        for provenance_field, provenance_example in _COMPLETION_PROVENANCE_EXAMPLES.items():
-            provenance_max = _optional_string_max_length(provenance_field)
-            provenance_value = arguments.get(provenance_field)
-            if isinstance(provenance_value, str) and len(provenance_value) > provenance_max:
-                suggestions = [
-                    f"Use the short {provenance_field} label only "
-                    f"(e.g. '{provenance_example}'), not a description",
-                    f"Trim the value to at most {provenance_max} characters",
-                    f"Or omit {provenance_field} when it does not apply to this transaction",
-                ]
-                if provenance_field == "subscriber_email_source":
-                    # It records how the email was resolved, never an address:
-                    # an address both breaks the cap and leaks PII into a
-                    # field that is not treated as PII downstream.
-                    suggestions.insert(
-                        1, "Record how the email was resolved, never the address itself"
-                    )
-                raise create_structured_validation_error(
-                    message=(
-                        f"{provenance_field} too long: {len(provenance_value)} characters "
-                        f"(max {provenance_max})"
-                    ),
-                    field=provenance_field,
-                    value=f"{provenance_value[:32]}... ({len(provenance_value)} chars)",
-                    suggestions=suggestions,
-                    examples={
-                        "valid_format": provenance_example,
-                        "max_length": provenance_max,
-                    },
-                )
-
-        # The effort vocabulary is open, but its shape is not: the platform
-        # enforces _EFFORT_PATTERN, so a value carrying spaces or punctuation is
-        # rejected upstream after this call has reported success.
-        if _effort_format_errors(arguments):
-            raise create_structured_validation_error(
-                message=(
-                    f"Invalid effort: '{arguments.get('effort')}' must match "
-                    f"{_EFFORT_PATTERN.pattern}"
-                ),
-                field="effort",
-                value=arguments.get("effort"),
-                suggestions=[
-                    "Use letters, digits, underscore or hyphen only - no spaces or punctuation",
-                    "Any well-formed value is accepted: vendor effort vocabularies differ "
-                    "and unrecognised levels are stored verbatim",
-                    "Or omit effort when the model reports no reasoning effort",
-                ],
-                examples={
-                    "valid_format": _COMPLETION_PROVENANCE_EXAMPLES["effort"],
-                    "pattern": _EFFORT_PATTERN.pattern,
-                    "max_length": _optional_string_max_length("effort"),
-                },
-            )
-
-        self._reject_invalid_entrypoint(arguments)
-        self._reject_invalid_prompt_context(arguments)
-
         # Build payload matching EXACT Revenium API requirements
         payload = {
             "transactionId": transaction_id,
@@ -3719,34 +3029,8 @@ The subscriber data structure has been updated. The old individual fields are no
         for key, value in trace_fields.items():
             payload[key] = value
 
-        # Handle new subscriber object structure
-        if "subscriber" in arguments and arguments["subscriber"] is not None:
-            subscriber = arguments["subscriber"]
-            subscriber_payload = {}
-
-            # Add subscriber.id if provided
-            if "id" in subscriber and subscriber["id"] is not None:
-                subscriber_payload["id"] = subscriber["id"]
-
-            # Add subscriber.email if provided
-            if "email" in subscriber and subscriber["email"] is not None:
-                subscriber_payload["email"] = subscriber["email"]
-
-            # Add subscriber.credential object if provided
-            if "credential" in subscriber and subscriber["credential"] is not None:
-                credential = subscriber["credential"]
-                credential_payload = {}
-
-                if "name" in credential and credential["name"] is not None:
-                    credential_payload["name"] = credential["name"]
-
-                if "value" in credential and credential["value"] is not None:
-                    credential_payload["value"] = credential["value"]
-
-                if credential_payload:
-                    subscriber_payload["credential"] = credential_payload
-
-            # Add subscriber object to payload if it has any fields
+        if arguments.get("subscriber") is not None:
+            subscriber_payload = _subscriber_payload(arguments["subscriber"])
             if subscriber_payload:
                 payload["subscriber"] = subscriber_payload
 
@@ -3801,48 +3085,6 @@ The subscriber data structure has been updated. The old individual fields are no
             "tokens": f"{arguments['input_tokens']} input + {arguments['output_tokens']} output",
             "duration_ms": arguments["duration_ms"],
         }
-
-    def _reject_invalid_entrypoint(self, arguments: Dict[str, Any]) -> None:
-        """Raise a structured error for an entrypoint the platform would 400, blank included."""
-        if not _entrypoint_format_errors(arguments):
-            return
-        raise create_structured_validation_error(
-            message=(
-                f"Invalid entrypoint: '{arguments['entrypoint']}' must match "
-                f"{_ENTRYPOINT_PATTERN.pattern}"
-            ),
-            field="entrypoint",
-            value=arguments["entrypoint"],
-            suggestions=[
-                "Use letters, digits, dot, underscore or hyphen only - no spaces",
-                "Any well-formed value is accepted: the launch-surface vocabulary is open",
-                "Omit entrypoint when the launch surface is unknown - a blank value is rejected",
-            ],
-            examples={
-                "valid_format": _COMPLETION_PROVENANCE_EXAMPLES["entrypoint"],
-                "pattern": _ENTRYPOINT_PATTERN.pattern,
-                "max_length": _optional_string_max_length("entrypoint"),
-            },
-        )
-
-    def _reject_invalid_prompt_context(self, arguments: Dict[str, Any]) -> None:
-        """Raise a structured error naming the first prompt-context field the platform would 400."""
-        violations = _prompt_context_violations(arguments)
-        if not violations:
-            return
-        field, reason = violations[0]
-        example = _PROMPT_CONTEXT_EXAMPLES[field]
-        raise create_structured_validation_error(
-            message=f"Invalid {field}: {reason}",
-            field=field,
-            value=arguments.get(field),
-            suggestions=[
-                f"Send {field} in the shape the platform accepts, e.g. {example!r}",
-                "The vocabulary is open: any well-formed value is stored verbatim",
-                f"Or omit {field} when the source does not report it",
-            ],
-            examples={"valid_format": example},
-        )
 
     async def get_transaction_status(
         self, arguments: Dict[str, Any], scope: TenantScope
@@ -5033,8 +4275,9 @@ class MeteringManagement(ToolBase):
                                 if "name" in credential and credential["name"]:
                                     dry_run_text += f"  - Credential Name: {credential['name']}\n"
 
-                        if model_warning:
-                            dry_run_text += model_warning + "\n"
+                        warnings = model_warning + _missing_subscriber_warning(arguments)
+                        if warnings:
+                            dry_run_text += warnings + "\n"
                         dry_run_text += "\n**Dry Run:** True (no actual submission performed)"
 
                         return [TextContent(type="text", text=dry_run_text)]
@@ -5057,7 +4300,8 @@ class MeteringManagement(ToolBase):
                 return [
                     TextContent(
                         type="text",
-                        text=_submitted_transaction_text(result, catalog_warning),
+                        text=_submitted_transaction_text(result, catalog_warning)
+                        + _missing_subscriber_warning(arguments),
                     )
                 ]
 
@@ -5108,6 +4352,7 @@ class MeteringManagement(ToolBase):
                     else:
                         response_text = "✅ **Validation Successful**\n\n"
                         response_text += result["message"]
+                    response_text += _missing_subscriber_warning(arguments)
                     return [TextContent(type="text", text=response_text)]
                 else:
                     return [
@@ -6832,9 +6077,9 @@ main();
 ### **Subscriber Object**
 ```json
 "subscriber": {
-  "id": "string (optional)",
-  "email": "string (optional)",
-  "credential": {"name": "string", "value": "string (max 500 chars)"}
+  "id": "string (optional, max 255 chars)",
+  "email": "string (optional, max 255 chars)",
+  "credential": {"name": "string (max 255 chars)", "value": "string"}
 }
 ```
 
@@ -6923,9 +6168,9 @@ report the flag. The pin is read-only here - it is set by a platform operator.
 ## **Subscriber Object**
 ```json
 "subscriber": {
-  "id": "string (optional)",
-  "email": "string (optional)",
-  "credential": {"name": "string", "value": "string (max 500 chars)"}
+  "id": "string (optional, max 255 chars)",
+  "email": "string (optional, max 255 chars)",
+  "credential": {"name": "string (max 255 chars)", "value": "string"}
 }
 ```
 

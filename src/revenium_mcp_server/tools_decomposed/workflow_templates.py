@@ -57,9 +57,8 @@ def _invoiced_product() -> Dict[str, Any]:
             "name": "{product_name} plan",
             "currency": "USD",
             "period": "MONTH",
-            "tiers": [
-                {"name": "Base", "up_to": None, "flat_amount": "{monthly_price}"}
-            ],
+            "charge": "{monthly_price}",
+            "tiers": [],
         },
     }
 
@@ -246,7 +245,8 @@ def _product_setup() -> Dict[str, Any]:
                 "manage_products",
                 "clarify_pricing",
                 "Check how the pricing model maps to a plan. The plan in the next steps "
-                "is a flat monthly fee; replace its tiers when the pricing model is usage based",
+                "bills monthly_price as its recurring charge; change the plan when the pricing "
+                "model is usage based",
                 text="{pricing_model}",
             ),
             _step(
@@ -272,7 +272,7 @@ def _product_setup() -> Dict[str, Any]:
         "required_context": ["product_name", "pricing_model"],
         "optional_context": {
             "product_description": "<product description>",
-            "monthly_price": "<monthly price in USD>",
+            "monthly_price": "<monthly price in USD, a number>",
             "meter_name": "<meter name>",
         },
     }

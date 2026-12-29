@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from mcp.types import TextContent
 from src.revenium_mcp_server.common.error_handling import ToolError, ErrorCodes
+from src.revenium_mcp_server.common.update_readback import unapplied_fields
+from tests.unit.platform_record_keys import credential_as_answered
 
 
 # ---------------------------------------------------------------------------
@@ -979,26 +981,6 @@ class TestCreateCredential:
         assert payload["organizationId"] == "org_resolved"
         assert "organization_name" not in payload
 
-    @pytest.mark.asyncio
-    async def test_create_nlp_wrong_intent_returns_error_dict(self, cred_tool, mock_client):
-        """NLP processing with wrong intent (not CREATE) returns error dict instead of creating (lines 521-527)."""
-        from src.revenium_mcp_server.nlp.credential_nlp_processor import CredentialIntent
-
-        nlp_result = MagicMock()
-        nlp_result.intent = CredentialIntent.DELETE
-        nlp_result.suggestions = ["Use delete action instead"]
-        cred_tool.nlp_processor.process_natural_language = AsyncMock(return_value=nlp_result)
-        cred_tool.nlp_processor.extract_credential_data = MagicMock(return_value={})
-
-        result = await cred_tool._create_credential(
-            {"text": "Delete credential cred_1"},
-            client=mock_client,
-            dry_run_validator=MagicMock(),
-        )
-        assert result["action"] == "create"
-        assert "error" in result
-        assert "delete" in result["error"].lower()
-
 
 # ---------------------------------------------------------------------------
 # _update_credential (lines 735-956)
@@ -1223,6 +1205,407 @@ class TestUpdateCredential:
                 client=mock_client,
             )
         assert exc_info.value.error_code == ErrorCodes.PROCESSING_ERROR
+
+
+_STORED_CREDENTIAL = {
+    "id": "c1",
+    "label": "Key",
+    "name": "Key",
+    "externalId": "**.7f2c",
+    "externalSecret": "********3a1zz",
+    "subscriber": {"id": "s1"},
+    "organization": {"id": "o1"},
+    "tags": ["mcp-test"],
+}
+
+
+class TestCredentialUpdateNamesWhatThePlatformKept:
+    """BACK-7682: an update the platform answers with its old values is an error, not a success."""
+
+    @staticmethod
+    async def _update(cred_tool, mock_client, credential_data, answer=None, stored=None):
+        stored = dict(_STORED_CREDENTIAL if stored is None else stored)
+        mock_client.get_credential_by_id = AsyncMock(return_value=stored)
+        mock_client.update_credential = AsyncMock(
+            side_effect=lambda credential_id, body: (
+                answer if answer is not None else credential_as_answered(stored, body)
+            )
+        )
+        return await cred_tool.handle_action(
+            "update", {"credential_id": "c1", "credential_data": credential_data}
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tags", [[], None], ids=["empty", "null"])
+    async def test_clearing_stored_tags_is_refused_before_anything_is_sent(
+        self, cred_tool, mock_client, tags
+    ):
+        with pytest.raises(ToolError) as refusal:
+            await self._update(cred_tool, mock_client, {"tags": tags, "label": "Renamed"})
+
+        assert "The tags of credential c1 cannot be cleared this way" in refusal.value.message
+        assert (
+            "On update, a non-empty list replaces the tags and an empty or missing list "
+            "keeps them." in refusal.value.message
+        )
+        assert "['mcp-test']" in refusal.value.message
+        assert refusal.value.field == "credential_data.tags"
+        mock_client.update_credential.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empty_tags_on_a_credential_without_tags_are_sent(self, cred_tool, mock_client):
+        result = await self._update(
+            cred_tool, mock_client, {"tags": []}, stored={**_STORED_CREDENTIAL, "tags": []}
+        )
+
+        assert "Credential update completed successfully" in result[0].text
+        assert mock_client.update_credential.await_args.args[1]["tags"] == []
+
+    @pytest.mark.asyncio
+    async def test_tags_the_platform_keeps_are_named_in_an_error(self, cred_tool, mock_client):
+        with pytest.raises(ToolError) as refusal:
+            await self._update(
+                cred_tool, mock_client, {"tags": ["prod"]}, answer=dict(_STORED_CREDENTIAL)
+            )
+
+        assert "The credential c1 was not fully updated" in refusal.value.message
+        assert "tags (sent ['prod'], stored ['mcp-test'])" in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_label_the_platform_keeps_is_named_in_an_error(self, cred_tool, mock_client):
+        with pytest.raises(ToolError) as refusal:
+            await self._update(
+                cred_tool, mock_client, {"label": "Renamed"}, answer=dict(_STORED_CREDENTIAL)
+            )
+
+        assert "label (sent 'Renamed', stored 'Key')" in refusal.value.message
+        assert "name (sent 'Renamed', stored 'Key')" in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_tags_answered_in_another_order_are_a_success(self, cred_tool, mock_client):
+        answer = {**_STORED_CREDENTIAL, "tags": ["eu", "prod"]}
+
+        result = await self._update(cred_tool, mock_client, {"tags": ["prod", "eu"]}, answer=answer)
+
+        assert "Credential update completed successfully" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_masked_secret_in_the_answer_is_a_success(self, cred_tool, mock_client):
+        result = await self._update(
+            cred_tool,
+            mock_client,
+            {"externalId": "new-key", "externalSecret": "new-secret"},
+            answer=dict(_STORED_CREDENTIAL),
+        )
+
+        assert "Credential update completed successfully" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_label_sent_beside_another_name_is_reported_replaced_by_the_name(
+        self, cred_tool, mock_client
+    ):
+        answer = {**_STORED_CREDENTIAL, "label": "Internal", "name": "Internal"}
+
+        result = await self._update(
+            cred_tool, mock_client, {"label": "Shown", "name": "Internal"}, answer=answer
+        )
+
+        text = result[0].text
+        assert "completed successfully" not in text
+        assert (
+            "Credential update completed. The label 'Shown' was not stored: the platform sets "
+            "a credential's label to its name (\"A display label. Set automatically to the "
+            "credential's name.\"), so the label is 'Internal'."
+        ) in text
+
+    @pytest.mark.asyncio
+    async def test_a_label_answered_as_neither_the_label_nor_the_name_sent_is_named_in_an_error(
+        self, cred_tool, mock_client
+    ):
+        answer = {**_STORED_CREDENTIAL, "label": "Key", "name": "Internal"}
+
+        with pytest.raises(ToolError) as refusal:
+            await self._update(
+                cred_tool, mock_client, {"label": "Shown", "name": "Internal"}, answer=answer
+            )
+
+        assert "The credential c1 was not fully updated" in refusal.value.message
+        assert "label (sent 'Shown', stored 'Key')" in refusal.value.message
+        assert "name (" not in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_record_read_back_whole_with_only_a_new_label_says_the_label_follows_the_name(
+        self, cred_tool, mock_client
+    ):
+        result = await self._update(
+            cred_tool, mock_client, {**_STORED_CREDENTIAL, "label": "Renamed"}
+        )
+
+        text = result[0].text
+        assert "The label 'Renamed' was not stored" in text
+        assert "so the label is 'Key'." in text
+        assert mock_client.update_credential.await_args.args[1]["name"] == "Key"
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_change_the_platform_ignored_is_named_in_an_error(
+        self, cred_tool, mock_client
+    ):
+        stored = {**_STORED_CREDENTIAL, "subscriptions": [{"id": "sub_a", "label": "Gold"}]}
+
+        with pytest.raises(ToolError) as refusal:
+            await self._update(
+                cred_tool, mock_client, {"subscriptionIds": ["sub_b"]}, answer=dict(stored), stored=stored
+            )
+
+        assert "The credential c1 was not fully updated" in refusal.value.message
+        assert "subscriptionIds (sent ['sub_b'], stored ['sub_a'])" in refusal.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sent, linked",
+        [(["sub_b", "sub_a"], [{"id": "sub_a"}, {"id": "sub_b"}]), ([], []), ([], None)],
+        ids=["linked_in_another_order", "unlinked_empty", "unlinked_null"],
+    )
+    async def test_a_subscription_change_the_answer_shows_is_a_success(
+        self, cred_tool, mock_client, sent, linked
+    ):
+        stored = {**_STORED_CREDENTIAL, "subscriptions": [{"id": "sub_a"}]}
+        answer = {**stored, "subscriptions": linked}
+
+        result = await self._update(
+            cred_tool, mock_client, {"subscriptionIds": sent}, answer=answer, stored=stored
+        )
+
+        assert "Credential update completed successfully" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_change_the_answer_does_not_show_is_reported_unconfirmed(
+        self, cred_tool, mock_client
+    ):
+        answer = dict(_STORED_CREDENTIAL)
+
+        result = await self._update(cred_tool, mock_client, {"subscriptionIds": ["sub_b"]}, answer=answer)
+
+        text = result[0].text
+        assert "completed successfully" not in text
+        assert (
+            "Credential update sent, but not confirmed for subscriptionIds: the platform's "
+            "answer does not show subscriptions. Use 'get' with credential_id='c1' to see what "
+            "the credential stores."
+        ) in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "field, record, stored_id",
+        [("subscriberId", "subscriber", "s1"), ("organizationId", "organization", "o1")],
+    )
+    async def test_a_reference_the_platform_kept_is_named_in_an_error(
+        self, cred_tool, mock_client, field, record, stored_id
+    ):
+        with pytest.raises(ToolError) as refusal:
+            await self._update(
+                cred_tool, mock_client, {field: "changed"}, answer=dict(_STORED_CREDENTIAL)
+            )
+
+        assert f"{field} (sent 'changed', stored '{stored_id}')" in refusal.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["subscriberId", "organizationId"])
+    async def test_a_reference_the_answer_shows_changed_is_a_success(self, cred_tool, mock_client, field):
+        result = await self._update(cred_tool, mock_client, {field: "changed"})
+
+        assert "Credential update completed successfully" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_record_read_back_whole_with_a_new_name_is_a_success(self, cred_tool, mock_client):
+        stored = {
+            **_STORED_CREDENTIAL,
+            "created": "2026-12-01T10:00:00Z",
+            "updated": "2026-12-01T10:00:00Z",
+            "resourceType": "credential",
+            "identityProvider": None,
+            "team": {"id": "t1"},
+            "subscriptions": [{"id": "sub_a"}],
+            "_links": {"self": {"href": "https://api.example/credentials/c1"}},
+        }
+        answer = {**stored, "label": "Renamed", "name": "Renamed", "updated": "2026-12-18T09:30:00Z"}
+
+        result = await self._update(
+            cred_tool,
+            mock_client,
+            {**stored, "label": "Renamed", "name": "Renamed"},
+            answer=answer,
+            stored=stored,
+        )
+
+        assert "Credential update completed successfully" in result[0].text
+        sent = mock_client.update_credential.await_args.args[1]
+        assert sent["name"] == "Renamed"
+        assert "updated" not in sent
+
+    @pytest.mark.asyncio
+    async def test_a_read_back_record_whose_rename_the_platform_kept_is_an_error(
+        self, cred_tool, mock_client
+    ):
+        stored = {**_STORED_CREDENTIAL, "updated": "2026-12-01T10:00:00Z"}
+        answer = {**stored, "updated": "2026-12-18T09:30:00Z"}
+
+        with pytest.raises(ToolError) as refusal:
+            await self._update(
+                cred_tool, mock_client, {**stored, "name": "Renamed"}, answer=answer, stored=stored
+            )
+
+        assert "name (sent 'Renamed', stored 'Key')" in refusal.value.message
+        assert "updated (sent" not in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_an_update_without_tags_leaves_them_out_of_the_check(self, cred_tool, mock_client):
+        result = await self._update(cred_tool, mock_client, {"label": "Renamed"})
+
+        assert "Credential update completed successfully" in result[0].text
+        assert mock_client.update_credential.await_args.args[1]["tags"] == ["mcp-test"]
+
+
+def _answered_without(*keys):
+    def answer(credential_id, body):
+        answered = credential_as_answered(dict(_STORED_CREDENTIAL), body)
+        return {key: value for key, value in answered.items() if key not in keys}
+
+    return answer
+
+
+class TestTheUpdateResultListsOnlyWhatTheAnswerConfirms:
+    """BACK-7682: the result's field lists agree with the message about each field."""
+
+    @staticmethod
+    async def _update(cred_tool, mock_client, credential_data, answer):
+        mock_client.get_credential_by_id = AsyncMock(return_value=dict(_STORED_CREDENTIAL))
+        mock_client.update_credential = AsyncMock(side_effect=answer)
+        return await cred_tool._update_credential(
+            {"credential_id": "c1", "credential_data": credential_data}, client=mock_client
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_label_the_answer_does_not_show_is_unconfirmed_not_replaced(
+        self, cred_tool, mock_client
+    ):
+        result = await self._update(
+            cred_tool, mock_client, {"label": "Shown", "name": "Internal"}, _answered_without("label")
+        )
+
+        assert "was not stored" not in result["update_message"]
+        assert result["update_message"] == (
+            "Credential update sent, but not confirmed for label: the platform's answer does not "
+            "show label. Use 'get' with credential_id='c1' to see what the credential stores."
+        )
+        assert result["updated_fields"] == ["name"]
+        assert result["unconfirmed_fields"] == ["label"]
+        assert result["replaced_fields"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_label_the_answer_shows_replaced_by_the_name_is_listed_as_replaced(
+        self, cred_tool, mock_client
+    ):
+        result = await self._update(
+            cred_tool, mock_client, {"label": "Shown", "name": "Internal"}, _answered_without()
+        )
+
+        assert "so the label is 'Internal'." in result["update_message"]
+        assert result["updated_fields"] == ["name"]
+        assert result["unconfirmed_fields"] == []
+        assert result["replaced_fields"] == ["label"]
+
+    @pytest.mark.asyncio
+    async def test_a_subscription_change_the_answer_does_not_show_is_not_listed_as_updated(
+        self, cred_tool, mock_client
+    ):
+        result = await self._update(
+            cred_tool,
+            mock_client,
+            {"subscriptionIds": ["sub_b"], "tags": ["prod"]},
+            _answered_without("subscriptions"),
+        )
+
+        assert "not confirmed for subscriptionIds" in result["update_message"]
+        assert result["updated_fields"] == ["tags"]
+        assert result["unconfirmed_fields"] == ["subscriptionIds"]
+
+    @pytest.mark.asyncio
+    async def test_a_record_read_back_whole_lists_only_the_fields_the_answer_confirms(
+        self, cred_tool, mock_client
+    ):
+        stored_fields = {**_STORED_CREDENTIAL, "updated": "2026-12-01T10:00:00Z"}
+
+        result = await self._update(
+            cred_tool,
+            mock_client,
+            {**stored_fields, "label": "Renamed", "name": "Renamed"},
+            _answered_without(),
+        )
+
+        assert result["update_message"] == "Credential update completed successfully"
+        assert result["updated_fields"] == ["label", "name"]
+        assert result["unconfirmed_fields"] == []
+
+    @pytest.mark.asyncio
+    async def test_a_record_read_back_whole_with_only_a_new_name_is_a_plain_success(
+        self, cred_tool, mock_client
+    ):
+        result = await self._update(
+            cred_tool, mock_client, {**_STORED_CREDENTIAL, "name": "Renamed"}, _answered_without()
+        )
+
+        assert result["update_message"] == "Credential update completed successfully"
+        assert result["updated_fields"] == ["name"]
+        assert result["unconfirmed_fields"] == []
+        assert result["replaced_fields"] == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "credential_data",
+        [{**_STORED_CREDENTIAL, "label": "Shown", "name": "Internal"}, {"label": "Shown", "name": "Internal"}],
+        ids=["whole_record", "partial"],
+    )
+    async def test_a_new_label_beside_another_name_is_still_listed_as_replaced(
+        self, cred_tool, mock_client, credential_data
+    ):
+        result = await self._update(cred_tool, mock_client, credential_data, _answered_without())
+
+        assert result["update_message"].startswith("Credential update completed. The label 'Shown' was not stored")
+        assert result["updated_fields"] == ["name"]
+        assert result["unconfirmed_fields"] == []
+        assert result["replaced_fields"] == ["label"]
+
+    @pytest.mark.asyncio
+    async def test_a_masked_secret_the_message_reports_done_is_listed_as_updated(
+        self, cred_tool, mock_client
+    ):
+        result = await self._update(
+            cred_tool, mock_client, {"externalSecret": "new-secret"}, _answered_without()
+        )
+
+        assert result["update_message"] == "Credential update completed successfully"
+        assert result["updated_fields"] == ["externalSecret"]
+
+
+class TestAnUpdateListIsComparedAsItsItemsAre:
+    """A list sent and the list stored agree when their items do, in any order, as scalars agree."""
+
+    @pytest.mark.parametrize(
+        "sent, stored",
+        [([1], [1.0]), ([True], [1]), ([2, 1], [1.0, 2]), ([], None)],
+        ids=["int_and_float", "bool_and_int", "reordered", "empty_and_null"],
+    )
+    def test_equal_items_are_applied(self, sent, stored):
+        assert unapplied_fields({"values": sent}, {"values": stored}) == {}
+
+    @pytest.mark.parametrize(
+        "sent, stored",
+        [([1], ["1"]), ([1, 1], [1]), (["a"], None), (["a"], [{"id": "a"}])],
+        ids=["int_and_text", "a_duplicate", "list_and_null", "list_and_records"],
+    )
+    def test_different_items_are_named(self, sent, stored):
+        assert set(unapplied_fields({"values": sent}, {"values": stored})) == {"values"}
 
 
 # ---------------------------------------------------------------------------

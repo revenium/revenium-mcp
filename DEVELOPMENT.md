@@ -521,16 +521,22 @@ curl -H "x-api-key: YOUR_KEY" \
 
 ### Publishing to PyPI
 
-```bash
-# Build distribution
-python -m build
+Releases are published by `.github/workflows/publish.yml` in the public repository, `revenium/revenium-mcp`. Do not upload from a laptop.
 
-# Check package
-twine check dist/*
+1. Merge the release into the public repository's `main`.
+2. Tag that commit `vX.Y.Z`, the version in `pyproject.toml`, and push the tag. The workflow runs no tests of its own, so the release has to be tested before this step.
 
-# Upload to PyPI (maintainers only)
-twine upload dist/*
-```
+Any push of a `v*` tag to the public repository starts the release. That includes the tag push at the end of `export_public_repo_step_2.sh`, which follows its push to `main` with no pause.
+
+The workflow builds the wheel and the source archive, scans them and `uv.lock` for malware, uploads them to PyPI with trusted publishing (no stored token), and creates a GitHub Release with the scan report attached. A malware hit or a scan that cannot complete stops it before the upload.
+
+To rehearse, run the workflow by hand from the Actions tab: a manual run builds and scans but never uploads, and so does a pull request that changes the workflow. With `inject_eicar` checked on a manual run, the EICAR anti-virus test file is added to the build and the scan must fail.
+
+The release depends on three settings held outside this repository. A rehearsal passes without them, because it never reaches the upload:
+
+- On pypi.org, project `revenium-mcp`, under Publishing: a GitHub publisher with owner `revenium`, repository `revenium-mcp`, workflow `publish.yml` and environment `pypi`. Renaming the workflow file or the environment breaks the upload until this entry changes too.
+- On the public repository, the `pypi` environment, with deployments limited to tags `v*`. It has no required reviewers, so a pushed `v*` tag publishes without a manual approval. GitHub creates a missing environment by itself, with no protection, so check that it exists.
+- On the public repository, a tag ruleset that limits who can create, move or delete `v*`. A tag push runs the workflow file of the tagged commit, so this ruleset is what stops a release that skips the scan; the checks inside the workflow guard against mistakes only.
 
 ## Additional Resources
 

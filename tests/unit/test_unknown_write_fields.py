@@ -21,8 +21,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from src.revenium_mcp_server import schema_discovery as schema_discovery_module
+from src.revenium_mcp_server.api_field_mapper import APIFieldMapper
 from src.revenium_mcp_server.capability_manager import discovery as capability_discovery_module
 from src.revenium_mcp_server.capability_manager.discovery import CapabilityDiscovery
+from src.revenium_mcp_server.client import ReveniumClient
 from src.revenium_mcp_server.common.customer_fields import (
     CUSTOMER_BUSINESS_RULES,
     CUSTOMER_OPTIONAL_FIELDS,
@@ -38,7 +40,12 @@ from src.revenium_mcp_server.common.customer_fields import (
     customer_create_schema,
 )
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
-from src.revenium_mcp_server.common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
+from src.revenium_mcp_server.common.resource_fields import (
+    UNKNOWN_FIELDS_NOTE,
+    ResourceFields,
+    contract_fields,
+)
+from src.revenium_mcp_server.product_validation_engine import plan_charge_exemption
 from src.revenium_mcp_server.schema_discovery import CustomerSchemaDiscovery
 from src.revenium_mcp_server.tools_decomposed import (
     agent_management,
@@ -53,6 +60,8 @@ from src.revenium_mcp_server.tools_decomposed.agent_management import (
 from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
     COST_CONTROL_FIELDS,
     HISTORY_FIELDS_NOTE,
+    LIST_ENTRY_EXTRA_FIELDS_NOTE,
+    PENDING_RETURN_FIELDS_NOTE,
     CostControlsManagement,
     CostControlsManager,
 )
@@ -65,7 +74,31 @@ from src.revenium_mcp_server.tools_decomposed.customer_management import (
     refuse_unknown_customer_fields,
 )
 
-from tests.unit.platform_record_keys import PLATFORM_RECORD_KEYS
+from src.revenium_mcp_server.tools_decomposed.metering_elements_management import (
+    USAGE_METER_FIELDS,
+    MeteringElementsManagement,
+)
+from src.revenium_mcp_server.tools_decomposed.product_management import (
+    PRODUCT_FIELDS,
+    ProductHierarchyManager,
+    ProductManagement,
+)
+from src.revenium_mcp_server.tools_decomposed.source_management import (
+    SOURCE_CREATE_FIELDS,
+    SOURCE_FIELDS,
+    SourceManagement,
+)
+from src.revenium_mcp_server.tools_decomposed.subscriber_credentials_management import (
+    CREDENTIAL_CREATE_FIELDS,
+    CREDENTIAL_FIELDS,
+    SubscriberCredentialsManagement,
+)
+
+from tests.unit.platform_record_keys import (
+    CATALOG_RECORD_KEYS,
+    PLATFORM_RECORD_KEYS,
+    credential_as_answered,
+)
 
 #: A snake_case spelling per customer type, with the field the platform takes.
 CUSTOMER_CASING_VARIANTS = {
@@ -489,7 +522,7 @@ PLATFORM_RESOURCE_CLASS_FIELDS = {
         "metricType", "warnThreshold", "hardLimit", "windowType", "action", "warnOnlyUntil",
         "shadowMode", "enabled", "groupBy", "filters", "notificationChannelIds",
         "notificationEmails", "aiAnomalyId", "aiAnomaly", "changeReason", "locked",
-        "confirmPerson", "warnings", "_links",
+        "confirmPerson", "warnings", "ownNumbersOnly", "_links",
     ),
 }
 
@@ -516,6 +549,91 @@ class TestEveryFieldThePlatformResourceHasIsAccepted:
         assert field in GUARDED_RESOURCE_FIELDS[resource].known()
 
 
+class TestCostControlNamedPeopleFields:
+    """BACK-8362: a budget read back is accepted, and the option the MCP cannot set is refused."""
+
+    @staticmethod
+    async def _write(client, action, arguments):
+        tool = CostControlsManagement()
+        with patch.object(tool, "get_client", new_callable=AsyncMock, return_value=client):
+            return await tool.handle_action(action, arguments)
+
+    @pytest.mark.asyncio
+    async def test_a_budget_read_back_with_own_numbers_only_reaches_the_update_unchanged(self):
+        (keys,) = PLATFORM_RECORD_KEYS["cost_controls"]
+        record = {
+            **dict.fromkeys(keys),
+            "name": "Company list",
+            "action": "BLOCK",
+            "hardLimit": 2000,
+            "ownNumbersOnly": True,
+        }
+        client = _cost_control_client()
+
+        await self._write(client, "update", {"control_id": "cc_1", "control_data": record})
+
+        client.update_cost_control.assert_awaited_once_with("cc_1", record)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [True, False])
+    @pytest.mark.parametrize("action", ["create", "update"])
+    async def test_named_people_only_is_refused_before_the_request(self, action, value):
+        client = _cost_control_client()
+        control_data = {
+            "name": "Company list",
+            "metricType": "TOTAL_COST",
+            "hardLimit": 1000,
+            "windowType": "MONTHLY",
+            "action": "BLOCK",
+            "namedPeopleOnly": value,
+        }
+
+        with pytest.raises(ToolError) as refusal:
+            await self._write(
+                client, action, {"control_id": "cc_1", "control_data": control_data}
+            )
+
+        assert refusal.value.message == (
+            "control_data.namedPeopleOnly cannot be set through the MCP, so nothing was sent. "
+            "Leave it out of control_data."
+        )
+        client.get_cost_control_by_id.assert_not_awaited()
+        client.create_cost_control.assert_not_awaited()
+        client.update_cost_control.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_own_numbers_only_on_a_create_is_refused_before_the_request(self):
+        client = _cost_control_client()
+        control_data = {
+            "name": "Company list",
+            "metricType": "TOTAL_COST",
+            "hardLimit": 1000,
+            "windowType": "MONTHLY",
+            "action": "BLOCK",
+            "ownNumbersOnly": True,
+        }
+
+        with pytest.raises(ToolError) as refusal:
+            await self._write(client, "create", {"control_data": control_data})
+
+        assert refusal.value.message == (
+            "control_data.ownNumbersOnly is only read back from a budget and cannot be set on a "
+            "create, so nothing was sent. Leave it out of control_data."
+        )
+        client.create_cost_control.assert_not_awaited()
+
+    def test_every_field_the_help_says_a_read_returns_is_accepted_back(self):
+        named_in_help = set(
+            re.findall(
+                r"\b[a-z]+[A-Z][A-Za-z]*\b",
+                PENDING_RETURN_FIELDS_NOTE + LIST_ENTRY_EXTRA_FIELDS_NOTE,
+            )
+        )
+
+        assert {"hardLimitUntil", "ownNumbersOnly"} <= named_in_help
+        assert named_in_help <= COST_CONTROL_FIELDS.known()
+
+
 class TestResourceFields:
     def test_known_fields_are_the_contract_fields_plus_the_named_omissions(self):
         fields = ResourceFields("an agent", "AgentResource", contract_omits=("extra",))
@@ -536,6 +654,38 @@ class TestResourceFields:
         assert "Did you mean: displayName?" in refusal.value.message
         assert "Did you mean: telemetryKey?" in refusal.value.message
         assert refusal.value.field == "display_name"
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            *CUSTOMER_FIELDS.values(),
+            AGENT_FIELDS,
+            COST_CONTROL_FIELDS,
+            PRODUCT_FIELDS,
+            SOURCE_FIELDS,
+            SOURCE_CREATE_FIELDS,
+            USAGE_METER_FIELDS,
+            CREDENTIAL_FIELDS,
+            CREDENTIAL_CREATE_FIELDS,
+        ],
+        ids=lambda fields: fields.contract_model,
+    )
+    def test_every_declared_guard_hashes_as_a_frozen_value(self, fields):
+        assert hash(fields) == hash(dataclasses.replace(fields))
+
+    def test_a_change_to_the_mapper_after_import_leaves_the_product_guard_as_declared(
+        self, monkeypatch
+    ):
+        accepted = PRODUCT_FIELDS.known()
+
+        monkeypatch.setitem(APIFieldMapper.PRODUCT_FIELD_MAPPING, "late_alias", "name")
+
+        assert "late_alias" not in PRODUCT_FIELDS.known()
+        assert PRODUCT_FIELDS.known() == accepted
+
+    def test_the_declared_aliases_cannot_be_changed_in_place(self):
+        with pytest.raises(TypeError):
+            PRODUCT_FIELDS.tool_aliases["late_alias"] = "name"
 
 
 def _read_back(resource, keys):
@@ -2562,3 +2712,1243 @@ class TestTheCostControlHelpNamesTheRefusal:
 
         assert UNKNOWN_FIELDS_NOTE in description
         assert UNKNOWN_FIELDS_NOTE not in HISTORY_FIELDS_NOTE
+
+
+# BACK-7681: the same refusal on manage_products, manage_sources, manage_usage_meters
+# and manage_credentials.
+
+#: The top-level properties of each hypercurrent resource class the catalog guards check,
+#: read from service/src/main/kotlin/io/hypercurrent/profitstream/service/v2/resource/
+#: <Class>.kt at develop 0c7015de (2026-12-17); _links comes from BaseResourceModel.
+CATALOG_RESOURCE_CLASS_FIELDS = {
+    "products": (
+        "id", "resourceType", "label", "created", "updated", "team", "teamId", "owner",
+        "ownerId", "sourceConfiguration", "sourceConfigurationId", "sources", "sourceIds",
+        "environment", "environmentId", "name", "version", "externalLabel", "plan",
+        "portalLabel", "externalId", "portalId", "description", "descriptionAsHTML",
+        "shortDescription", "shortDescriptionAsHTML", "published", "preview",
+        "audienceRestriction", "code", "notifyClientOnInvoice", "notificationAddressesOnInvoice",
+        "logo", "logoByteArray", "apimGroupId", "pricingDescription", "pricingDescriptionAsHTML",
+        "tags", "terms", "invoiceManagement", "paymentSource", "comingSoon", "comingSoonText",
+        "meteringModels", "notifyClientTrialAboutToExpire", "paymentConfigurationId",
+        "subscriptionCount", "tierQuotaNotificationThreshold", "displayPriority",
+        "apimConfigurationId", "performanceDefinition", "syncedToGateway",
+        "subscriptionAllowMidPeriodCancellation", "_links",
+    ),
+    "sources": (
+        "id", "resourceType", "label", "created", "updated", "name", "description", "version",
+        "descriptionAsHTML", "type", "syncedWithApiGateway", "autoDiscoveryEnabled", "resource",
+        "method", "logoURL", "devPortalLink", "sourceType", "externalId", "externalUsagePlanId",
+        "tags", "sourceClassifications", "owner", "ownerId", "team", "teamId", "environment",
+        "meteringElementDefinitions", "products", "meteringElementDefinitionIds", "meteringId",
+        "metadata", "assetUsageIdentifier", "_links",
+    ),
+    "credentials": (
+        "id", "resourceType", "label", "created", "updated", "name", "team", "teamId",
+        "organization", "organizationId", "subscriber", "subscriberId", "externalId",
+        "externalSecret", "subscriptions", "subscriptionIds", "tags", "identityProvider",
+        "_links",
+    ),
+    "usage_meters": (
+        "id", "resourceType", "label", "created", "updated", "name", "description", "type",
+        "team", "teamId", "isSystem", "_links",
+    ),
+}
+
+CATALOG_RESOURCE_FIELDS = {
+    "products": PRODUCT_FIELDS,
+    "sources": SOURCE_FIELDS,
+    "credentials": CREDENTIAL_FIELDS,
+    "usage_meters": USAGE_METER_FIELDS,
+}
+
+#: Each tool alias the catalog tools took before and map onto a platform field.
+CATALOG_ALIASES_THAT_STILL_WORK = {
+    "products": (
+        "source_ids", "notification_addresses_on_invoice", "coming_soon", "metering_models",
+        "notify_client_on_invoice", "subscription_allow_mid_period_cancellation", "owner_id",
+        "team_id", "payment_configuration_id", "payment_source",
+    ),
+    "sources": ("url",),
+}
+
+
+class TestEveryCatalogFieldThePlatformHasIsAccepted:
+    @pytest.mark.parametrize(
+        "resource, field",
+        [
+            pytest.param(resource, field, id=f"{resource}-{field}")
+            for resource, fields in CATALOG_RESOURCE_CLASS_FIELDS.items()
+            for field in fields
+        ],
+    )
+    def test_the_field_is_accepted(self, resource, field):
+        assert field in CATALOG_RESOURCE_FIELDS[resource].known()
+
+    @pytest.mark.parametrize(
+        "resource, keys",
+        [
+            param
+            for resource, keys in CATALOG_RECORD_KEYS.items()
+            for param in _read_back(resource, keys)
+        ],
+    )
+    def test_a_record_read_back_whole_is_accepted(self, resource, keys):
+        CATALOG_RESOURCE_FIELDS[resource].refuse_unknown(dict.fromkeys(keys, "unchanged"))
+
+    def test_every_catalog_resource_has_a_class_and_a_captured_record(self):
+        assert set(CATALOG_RESOURCE_CLASS_FIELDS) == set(CATALOG_RESOURCE_FIELDS)
+        assert set(CATALOG_RECORD_KEYS) == set(CATALOG_RESOURCE_FIELDS)
+
+    @pytest.mark.parametrize(
+        "resource, alias",
+        [
+            pytest.param(resource, alias, id=f"{resource}-{alias}")
+            for resource, aliases in CATALOG_ALIASES_THAT_STILL_WORK.items()
+            for alias in aliases
+        ],
+    )
+    def test_a_tool_alias_of_a_platform_field_is_accepted(self, resource, alias):
+        CATALOG_RESOURCE_FIELDS[resource].refuse_unknown({alias: "x"})
+
+    @pytest.mark.parametrize("alias", ["sla_ids", "custom_pricing_rule_ids", "setup_fees", "status"])
+    def test_a_product_alias_of_a_field_a_product_lacks_is_refused(self, alias):
+        with pytest.raises(ToolError) as refusal:
+            PRODUCT_FIELDS.refuse_unknown({alias: "x"}, container="product_data")
+
+        assert f"Field '{alias}' inside product_data is not a field of a product." in (
+            refusal.value.message
+        )
+
+    def test_a_suggestion_names_the_platform_spelling_not_the_alias(self):
+        with pytest.raises(ToolError) as refusal:
+            PRODUCT_FIELDS.refuse_unknown({"sourceIDs": ["s1"]}, container="product_data")
+
+        assert "Did you mean: sourceIds?" in refusal.value.message
+
+
+def _product_client():
+    client = MagicMock()
+    client.team_id = "team_1"
+    stored = {
+        "id": "prod_1",
+        "name": "Stored",
+        "version": "1.0.0",
+        "description": "old",
+        "shortDescription": None,
+        "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+        "plan": {
+            "type": "SUBSCRIPTION",
+            "name": "Plan",
+            "currency": "USD",
+            "period": "MONTH",
+            "tiers": [{"name": "Base", "upTo": None, "unitAmount": "0.00"}],
+        },
+    }
+    client.get_product_by_id = AsyncMock(return_value=stored)
+    client.update_product = AsyncMock(side_effect=lambda product_id, body: {"id": product_id, **body})
+    client.create_product = AsyncMock(return_value={"id": "prod_new", "name": "New"})
+    client.prepare_product_update_body = APIFieldMapper.map_product_fields
+    return client
+
+
+async def _product_action(action, arguments, client):
+    tool = ProductManagement()
+    tool.get_client = AsyncMock(return_value=client)
+    return await tool.handle_action(action, arguments)
+
+
+PRODUCT_CREATE_BASE = {
+    "name": "New",
+    "version": "1.0.0",
+    "plan": {
+        "type": "SUBSCRIPTION",
+        "name": "Plan",
+        "currency": "USD",
+        "period": "MONTH",
+        "tiers": [{"name": "Base", "upTo": None, "unitAmount": "0.00"}],
+    },
+}
+
+
+class TestProductWritesRefuseFieldsAProductDoesNotHave:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    @pytest.mark.parametrize(
+        "product_data, named",
+        [
+            ({"short_description": "x"}, "Did you mean: shortDescription?"),
+            ({"descripton": "typo field"}, "Did you mean: description?"),
+            ({"bogus_field": 1}, "Field 'bogus_field' inside product_data is not a field of a product."),
+        ],
+        ids=["snake_case", "typo", "unknown"],
+    )
+    async def test_update_is_refused_before_the_product_is_read(self, product_data, named, dry_run):
+        client = _product_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _product_action(
+                "update",
+                {"product_id": "prod_1", "product_data": product_data, "dry_run": dry_run},
+                client,
+            )
+
+        assert named in refusal.value.message
+        assert "Nothing was sent or changed." in refusal.value.message
+        client.get_product_by_id.assert_not_awaited()
+        client.update_product.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    @pytest.mark.parametrize("container", ["product_data", "resource_data"])
+    async def test_create_is_refused_before_the_request(self, container, dry_run):
+        client = _product_client()
+        data = {**PRODUCT_CREATE_BASE, "short_description": "x"}
+
+        with pytest.raises(ToolError) as refusal:
+            await _product_action("create", {container: data, "dry_run": dry_run}, client)
+
+        assert f"Field 'short_description' inside {container} is not a field of a product." in (
+            refusal.value.message
+        )
+        assert "Did you mean: shortDescription?" in refusal.value.message
+        client.create_product.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_create_with_subscription_is_refused_before_any_lookup(self):
+        client = _product_client()
+        client.get_organization_by_id = AsyncMock(return_value={"id": "org_1"})
+
+        with pytest.raises(ToolError) as refusal:
+            await ProductHierarchyManager(client).create_with_subscription(
+                {
+                    "product_data": {**PRODUCT_CREATE_BASE, "setup_fees": []},
+                    "subscription_data": {"name": "s", "clientEmailAddress": "a@b.example"},
+                }
+            )
+
+        assert "Field 'setup_fees' inside product_data is not a field of a product." in (
+            refusal.value.message
+        )
+        client.get_organization_by_id.assert_not_awaited()
+        client.create_product.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_every_documented_field_reaches_the_update(self):
+        client = _product_client()
+        product_data = {
+            "name": "Renamed",
+            "description": "new",
+            "shortDescription": "short",
+            "version": "1.0.0",
+            "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+            "published": False,
+            "tags": ["catalog"],
+            "terms": [],
+            "comingSoon": False,
+            "comingSoonText": "soon",
+            "notifyClientOnInvoice": True,
+            "notificationAddressesOnInvoice": ["billing@acme.example"],
+            "notifyClientTrialAboutToExpire": False,
+            "meteringModels": ["TRANSACTIONAL"],
+            "sourceIds": ["src_1"],
+            "externalId": "ext-1",
+            "subscriptionAllowMidPeriodCancellation": False,
+            "plan": {
+                "tiers": [{"name": "Base", "upTo": None, "unitAmount": "1.00"}],
+                "setupFees": [{"type": "SUBSCRIPTION", "name": "Onboarding Fee", "flatAmount": 499.0}],
+            },
+        }
+
+        await _product_action("update", {"product_id": "prod_1", "product_data": product_data}, client)
+
+        sent = client.update_product.await_args.args[1]
+        assert {field: sent[field] for field in product_data if field != "plan"} == {
+            field: value for field, value in product_data.items() if field != "plan"
+        }
+        assert sent["plan"]["tiers"] == product_data["plan"]["tiers"]
+        assert sent["plan"]["setupFees"] == product_data["plan"]["setupFees"]
+        assert sent["plan"]["currency"] == "USD"
+
+    @pytest.mark.asyncio
+    async def test_a_snake_case_alias_the_tool_maps_still_reaches_the_update(self):
+        client = _product_client()
+        client.put = AsyncMock(return_value={"id": "prod_1"})
+        client._add_team_id_to_params = lambda: {}
+        client._quote_path_segment = lambda segment: segment
+        client.prepare_product_update_body = lambda body: ReveniumClient.prepare_product_update_body(
+            client, body
+        )
+
+        async def update_product(product_id, body):
+            return await ReveniumClient.update_product(client, product_id, body)
+
+        client.update_product = AsyncMock(side_effect=update_product)
+
+        await _product_action(
+            "update",
+            {
+                "product_id": "prod_1",
+                "product_data": {"payment_source": "EXTERNAL_PAYMENT_NOTIFICATION", "source_ids": ["s1"]},
+            },
+            client,
+        )
+
+        sent = client.put.await_args.kwargs["data"]
+        assert sent["paymentSource"] == "EXTERNAL_PAYMENT_NOTIFICATION"
+        assert sent["sourceIds"] == ["s1"]
+        assert "payment_source" not in sent and "source_ids" not in sent
+
+    @pytest.mark.asyncio
+    async def test_a_product_read_back_whole_with_a_new_name_reaches_the_update(self):
+        (keys,) = CATALOG_RECORD_KEYS["products"]
+        client = _product_client()
+        stored = client.get_product_by_id.return_value
+        record = {**dict.fromkeys(keys), **stored, "name": "Renamed"}
+
+        await _product_action("update", {"product_id": "prod_1", "product_data": record}, client)
+
+        assert client.update_product.await_args.args[1]["name"] == "Renamed"
+
+    @pytest.mark.asyncio
+    async def test_every_field_the_product_help_lists_is_one_a_product_has(self):
+        discovery = CapabilityDiscovery.__new__(CapabilityDiscovery)
+        product_schemas = [
+            (await discovery._discover_product_capabilities())["schema"]["product_data"],
+        ]
+        fallback_text = await ProductManagement()._build_enhanced_capabilities_text(None)
+        fallback = re.findall(r"^- `(\w+)` \(", fallback_text, flags=re.MULTILINE)
+
+        named = set(fallback)
+        for schema in product_schemas:
+            named |= set(schema["required"]) | set(schema["optional"])
+
+        assert {"name", "version", "plan", "source_ids", "tags"} <= named
+        PRODUCT_FIELDS.refuse_unknown(dict.fromkeys(named))
+
+    @pytest.mark.asyncio
+    async def test_the_plan_schema_offers_the_fields_a_plan_holds_instead_of_a_product(self):
+        discovery = CapabilityDiscovery.__new__(CapabilityDiscovery)
+        product_schema = (await discovery._discover_product_capabilities())["schema"]["product_data"]
+        plan_only = {"setupFees", "ratingAggregations", "elements"}
+
+        assert plan_only <= set(product_schema["plan_schema"]["optional"])
+        assert plan_only <= contract_fields("Plan")
+        assert not plan_only & set(product_schema["optional"])
+
+    @pytest.mark.asyncio
+    async def test_the_fallback_capabilities_say_where_fees_aggregations_and_elements_go(self):
+        text = await ProductManagement()._build_enhanced_capabilities_text(None)
+
+        assert (
+            "Setup fees, rating aggregations and metering elements belong inside `plan`, as "
+            "`plan.setupFees`, `plan.ratingAggregations` and `plan.elements`; a product has none "
+            "of them at its top level."
+        ) in text
+        assert (
+            "- At least one tier required (in `plan.tiers` or `plan.ratingAggregations`), "
+            f"{plan_charge_exemption()}"
+        ) in text
+        assert "### Setup Fee Types (the `type` of each fee in `plan.setupFees`)" in text
+
+    def test_every_product_data_the_examples_show_is_accepted(self):
+        def product_data_in(value):
+            if isinstance(value, dict):
+                for key, inner in value.items():
+                    if key == "product_data" and isinstance(inner, dict):
+                        yield inner
+                    yield from product_data_in(inner)
+            elif isinstance(value, list):
+                for inner in value:
+                    yield from product_data_in(inner)
+
+        shown = list(product_data_in(ProductManagement().validator.get_examples()))
+
+        assert shown
+        for product_data in shown:
+            PRODUCT_FIELDS.refuse_unknown(product_data, container="product_data")
+
+
+def _source_client():
+    client = MagicMock()
+    client.team_id = "team_1"
+    stored = {
+        "id": "src_1",
+        "name": "Api",
+        "type": "API",
+        "version": "1.0.0",
+        "description": "old",
+        "resource": None,
+        "tags": [],
+        "metadata": "",
+        "logoURL": None,
+        "owner": {"id": "own_1"},
+        "team": {"id": "team_1"},
+    }
+    client.get_source_by_id = AsyncMock(return_value=stored)
+    client.update_source = AsyncMock(side_effect=lambda source_id, body: {"id": source_id, **body})
+    client.create_source = AsyncMock(return_value={"id": "src_new", "name": "Api"})
+    return client
+
+
+async def _source_action(action, arguments, client):
+    tool = SourceManagement()
+    tool.get_client = AsyncMock(return_value=client)
+    with patch(
+        "src.revenium_mcp_server.tools_decomposed.source_management.get_config_value",
+        return_value="own_1",
+    ):
+        return await tool.handle_action(action, arguments)
+
+
+_PLACEHOLDER_LITERAL = "{...}"
+
+
+def _source_data_literals(text):
+    """Every brace-balanced literal written after ``source_data=`` in ``text``."""
+    literals = []
+    for match in re.finditer(r"source_data=\{", text):
+        depth = 0
+        for end in range(match.end() - 1, len(text)):
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            if depth == 0:
+                literals.append(text[match.end() - 1 : end + 1])
+                break
+    return literals
+
+
+class TestSourceWritesRefuseFieldsASourceDoesNotHave:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    @pytest.mark.parametrize(
+        "source_data, named",
+        [
+            ({"logo_url": "https://x.example/l.png"}, "Did you mean: logoURL?"),
+            ({"configuration": {"url": "https://x.example"}}, "'configuration'"),
+            ({"stream_url": "wss://x.example"}, "'stream_url'"),
+        ],
+        ids=["snake_case", "configuration", "create_only_alias"],
+    )
+    async def test_update_is_refused_before_the_source_is_read(self, source_data, named, dry_run):
+        client = _source_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _source_action(
+                "update",
+                {"source_id": "src_1", "source_data": source_data, "dry_run": dry_run},
+                client,
+            )
+
+        assert named in refusal.value.message
+        assert "inside source_data is not a field of a source" in refusal.value.message
+        client.get_source_by_id.assert_not_awaited()
+        client.update_source.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    @pytest.mark.parametrize(
+        "field", ["logo_url", "authentication", "connection_string", "configuration"]
+    )
+    async def test_create_is_refused_before_the_request(self, field, dry_run):
+        client = _source_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _source_action(
+                "create",
+                {"source_data": {"name": "Api", field: "x"}, "dry_run": dry_run},
+                client,
+            )
+
+        assert f"Field '{field}' inside source_data is not a field of a source." in (
+            refusal.value.message
+        )
+        client.create_source.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_every_documented_field_reaches_the_update(self):
+        client = _source_client()
+        source_data = {
+            "name": "Renamed",
+            "description": "new",
+            "type": "API",
+            "url": "https://api.example.com",
+            "tags": ["prod"],
+            "metadata": "region=eu",
+            "sourceType": "API",
+            "syncedWithApiGateway": False,
+            "autoDiscoveryEnabled": False,
+            "sourceClassifications": [],
+            "devPortalLink": "https://dev.example.com",
+            "externalId": "ext-1",
+            "externalUsagePlanId": "plan-1",
+            "meteringElementDefinitionIds": ["el_1"],
+        }
+
+        await _source_action("update", {"source_id": "src_1", "source_data": source_data}, client)
+
+        sent = client.update_source.await_args.args[1]
+        expected = {("resource" if field == "url" else field): value for field, value in source_data.items()}
+        assert {field: sent.get(field) for field in expected} == expected
+        assert sent["meteringElementDefinitionIds"] == ["el_1"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "source_type, address_field",
+        [("API", "url"), ("STREAM", "stream_url"), ("AI", "model_endpoint")],
+    )
+    async def test_every_documented_create_field_reaches_the_create(self, source_type, address_field):
+        client = _source_client()
+        schema = await SourceManagement()._get_input_schema()
+        documented = set(schema["properties"]["source_data"]["properties"])
+        discovered = (
+            await CapabilityDiscovery.__new__(CapabilityDiscovery)._discover_source_capabilities()
+        )["schema"]["source_data"]
+        address_fields = {"url", "stream_url", "model_endpoint"}
+        values = {
+            "name": "Feed",
+            "description": "d",
+            "version": "1.0.0",
+            "type": source_type,
+            "sourceType": "API",
+            "syncedWithApiGateway": False,
+            "autoDiscoveryEnabled": False,
+            "tags": ["prod"],
+            "sourceClassifications": ["LLM"],
+            "metadata": "region=eu",
+            "logoURL": "https://logo.example.com/l.png",
+            "devPortalLink": "https://dev.example.com",
+            "externalId": "ext-1",
+            "externalUsagePlanId": "plan-1",
+        }
+        source_data = {**values, address_field: "https://feed.example.com"}
+
+        await _source_action("create", {"source_data": source_data}, client)
+
+        sent = client.create_source.await_args.args[0]
+        assert (documented | set(discovered["required"]) | set(discovered["optional"])) - (
+            address_fields
+        ) == set(values)
+        assert {field: sent.get(field) for field in values} == values
+        assert sent["resource"] == "https://feed.example.com"
+
+    @pytest.mark.asyncio
+    async def test_a_source_read_back_whole_with_a_new_name_reaches_the_update(self):
+        (keys,) = CATALOG_RECORD_KEYS["sources"]
+        client = _source_client()
+        record = {**dict.fromkeys(keys), **client.get_source_by_id.return_value, "name": "Renamed"}
+
+        await _source_action("update", {"source_id": "src_1", "source_data": record}, client)
+
+        assert client.update_source.await_args.args[1]["name"] == "Renamed"
+
+    @pytest.mark.asyncio
+    async def test_every_source_data_key_the_agent_summary_shows_is_accepted(self):
+        text = (await SourceManagement()._handle_get_agent_summary())[0].text
+        examples = [
+            literal for literal in _source_data_literals(text) if literal != _PLACEHOLDER_LITERAL
+        ]
+        shown = {key for literal in examples for key in ast.literal_eval(literal)}
+
+        assert examples, "the agent summary shows no source_data example written out"
+        assert "url" in shown
+        SOURCE_CREATE_FIELDS.refuse_unknown(dict.fromkeys(shown), container="source_data")
+
+    @pytest.mark.asyncio
+    async def test_the_validate_answer_puts_an_api_address_in_url(self):
+        result = await _source_action(
+            "validate", {"source_data": {"name": "Api", "type": "API"}}, _source_client()
+        )
+
+        text = result[0].text
+        assert "URL in metadata" not in text
+        assert "`url`" in text
+
+    @pytest.mark.asyncio
+    async def test_every_served_example_is_created_with_its_address_where_the_platform_stores_it(self):
+        templates = await _served_source_templates()
+        address_fields = {"resource", "logoURL", "devPortalLink"}
+
+        assert any(_addresses_in(template) for template in templates)
+        for template in templates:
+            client = _source_client()
+            await _source_action("create", {"source_data": template}, client)
+            sent = client.create_source.await_args.args[0]
+            addresses = _addresses_in(sent)
+            assert all(len(path) == 1 and path[0] in address_fields for path in addresses), template
+            assert {_value_at(template, path) for path in _addresses_in(template)} <= {
+                sent[path[0]] for path in addresses
+            }, template
+            assert sent.get("metadata") is None or isinstance(sent["metadata"], str), template
+
+
+_TYPED_ADDRESS_REFUSALS = [
+    (
+        {"source_data": {"name": "S", "stream_url": "wss://feed.example"}},
+        "`stream_url` is the address of a STREAM source, and this source's type is API "
+        "(the type a source gets when none is given).",
+    ),
+    (
+        {"name": "S", "stream_url": "wss://feed.example"},
+        "`stream_url` is the address of a STREAM source, and this source's type is API "
+        "(the type a source gets when none is given).",
+    ),
+    (
+        {"source_data": {"name": "S", "type": "ai", "stream_url": "wss://feed.example"}},
+        "`stream_url` is the address of a STREAM source, and this source's type is AI.",
+    ),
+    (
+        {"source_data": {"name": "S", "type": "API", "model_endpoint": "https://model.example"}},
+        "`model_endpoint` is the address of an AI source, and this source's type is API.",
+    ),
+    (
+        {
+            "source_data": {
+                "name": "S",
+                "type": "stream",
+                "stream_url": "wss://feed.example",
+                "url": "wss://other.example",
+            }
+        },
+        "`stream_url` and `url` name different addresses, and a source has one.",
+    ),
+    (
+        {"source_data": {"name": "S", "type": "ai", "model_endpoint": "https://model.example"}, "url": "https://other.example"},
+        "`model_endpoint` and `url` name different addresses, and a source has one.",
+    ),
+]
+
+_TYPED_ADDRESS_KEPT = [
+    ({"source_data": {"name": "S", "type": "stream", "stream_url": "wss://feed.example"}}, "wss://feed.example"),
+    ({"source_data": {"name": "S", "type": "STREAM"}, "stream_url": "wss://feed.example"}, "wss://feed.example"),
+    ({"source_data": {"name": "S", "type": "ai", "model_endpoint": "https://model.example"}}, "https://model.example"),
+    (
+        {"source_data": {"name": "S", "type": "stream", "stream_url": "wss://feed.example", "url": "wss://feed.example"}},
+        "wss://feed.example",
+    ),
+]
+
+
+class TestASourceAddressAliasIsSentOrRefused:
+    """A create takes a stream's address as stream_url and an AI source's as model_endpoint, never drops one."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action, dry_run", [("create", False), ("create", True), ("validate", None)], ids=["create", "dry_run", "validate"]
+    )
+    @pytest.mark.parametrize(
+        "arguments, named",
+        _TYPED_ADDRESS_REFUSALS,
+        ids=["no_type", "top_level_no_type", "stream_url_on_ai", "model_endpoint_on_api", "beside_url", "beside_top_level_url"],
+    )
+    async def test_an_address_the_create_would_drop_is_refused(self, arguments, named, action, dry_run):
+        client = _source_client()
+        call = {**arguments, **({"dry_run": dry_run} if dry_run is not None else {})}
+
+        with pytest.raises(ToolError) as refusal:
+            await _source_action(action, call, client)
+
+        assert named in refusal.value.message
+        assert "Nothing was sent or changed." in refusal.value.message
+        client.create_source.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "arguments, address", _TYPED_ADDRESS_KEPT, ids=["stream", "top_level_stream", "ai", "same_as_url"]
+    )
+    async def test_an_address_the_type_takes_is_sent_as_the_resource(self, arguments, address):
+        client = _source_client()
+
+        await _source_action("create", arguments, client)
+
+        sent = client.create_source.await_args.args[0]
+        assert sent["resource"] == address
+        assert not {"stream_url", "model_endpoint", "url"} & set(sent)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments, address", _TYPED_ADDRESS_KEPT, ids=["stream", "top_level_stream", "ai", "same_as_url"])
+    async def test_the_dry_run_shows_the_address_the_create_sends(self, arguments, address):
+        result = await _source_action("create", {**arguments, "dry_run": True}, _source_client())
+
+        assert f"- **URL:** {address}" in result[0].text
+
+
+def _addresses_in(value, path=()):
+    if isinstance(value, str):
+        return [path] if "://" in value else []
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+    return [found for key, item in items for found in _addresses_in(item, (*path, key))]
+
+
+def _value_at(value, path):
+    for key in path:
+        value = value[key]
+    return value
+
+
+async def _served_source_templates():
+    """Every source_data the manage_sources help shows: its get_examples text and the validator's templates."""
+    tool = SourceManagement()
+    text = await tool._get_examples()
+    templates = [json.loads(line)["source_data"] for line in text.splitlines() if line.startswith('{"action": "create"')]
+    validator = tool.validator
+    for schema_discovery in (validator.schema_discovery, None):
+        validator.schema_discovery = schema_discovery
+        templates += [example["template"] for example in validator.get_examples()["examples"]]
+    return templates
+
+
+def _usage_meter_client():
+    client = MagicMock()
+    client.team_id = "team_1"
+    client.auth_config = MagicMock(team_id="team_1")
+    stored = {"id": "el_1", "name": "calls", "type": "NUMBER", "description": "old"}
+    client.get_metering_element_definition_by_id = AsyncMock(return_value=stored)
+    client.update_metering_element_definition = AsyncMock(
+        side_effect=lambda element_id, body: {"id": element_id, **body}
+    )
+    client.create_metering_element_definition = AsyncMock(
+        side_effect=lambda body: {"id": "el_new", **body}
+    )
+    client.get_metering_element_definitions = AsyncMock(
+        return_value={"_embedded": {"meteringElementDefinitionResourceList": []}, "page": {"totalPages": 1}}
+    )
+    client.prepare_metering_element_update_body = lambda body: body
+    return client
+
+
+async def _usage_meter_action(action, arguments, client):
+    tool = MeteringElementsManagement()
+    tool.get_client = AsyncMock(return_value=client)
+    return await tool.handle_action(action, arguments)
+
+
+class TestUsageMeterWritesRefuseFieldsAMeterDoesNotHave:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    async def test_update_is_refused_before_the_meter_is_read(self, dry_run):
+        client = _usage_meter_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _usage_meter_action(
+                "update",
+                {"element_id": "el_1", "element_data": {"display_name": "x"}, "dry_run": dry_run},
+                client,
+            )
+
+        assert "Field 'display_name' inside element_data is not a field of a usage meter." in (
+            refusal.value.message
+        )
+        client.get_metering_element_definition_by_id.assert_not_awaited()
+        client.update_metering_element_definition.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    async def test_create_names_the_misspelling_before_the_missing_field(self, dry_run):
+        client = _usage_meter_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _usage_meter_action(
+                "create", {"element_data": {"nmae": "calls", "type": "NUMBER"}, "dry_run": dry_run}, client
+            )
+
+        assert "Did you mean: name?" in refusal.value.message
+        client.get_metering_element_definitions.assert_not_awaited()
+        client.create_metering_element_definition.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    async def test_a_template_override_is_refused_like_a_create(self, dry_run):
+        client = _usage_meter_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _usage_meter_action(
+                "create_from_template",
+                {"template_name": "shippingCost", "overrides": {"unit": "kg"}, "dry_run": dry_run},
+                client,
+            )
+
+        assert "Field 'unit' inside overrides is not a field of a usage meter." in (
+            refusal.value.message
+        )
+        client.create_metering_element_definition.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_every_documented_field_reaches_the_update_and_the_create(self):
+        client = _usage_meter_client()
+        discovered = (
+            await CapabilityDiscovery.__new__(CapabilityDiscovery)._discover_metering_element_capabilities()
+        )["schema"]["element_data"]
+        element_data = {"name": "calls2", "type": "NUMBER", "description": "API calls"}
+
+        assert set(discovered["required"]) | set(discovered["optional"]) == set(element_data)
+        await _usage_meter_action("update", {"element_id": "el_1", "element_data": element_data}, client)
+        await _usage_meter_action("create", {"element_data": dict(element_data)}, client)
+
+        assert client.update_metering_element_definition.await_args.args[1]["description"] == "API calls"
+        assert client.create_metering_element_definition.await_args.args[0]["name"] == "calls2"
+
+    @pytest.mark.asyncio
+    async def test_a_meter_read_back_whole_with_a_new_description_reaches_the_update(self):
+        (keys,) = CATALOG_RECORD_KEYS["usage_meters"]
+        client = _usage_meter_client()
+        stored = client.get_metering_element_definition_by_id.return_value
+        record = {**dict.fromkeys(keys), **stored, "description": "new"}
+
+        await _usage_meter_action("update", {"element_id": "el_1", "element_data": record}, client)
+
+        assert client.update_metering_element_definition.await_args.args[1]["description"] == "new"
+
+
+def _credential_tool_and_client():
+    client = MagicMock()
+    client.team_id = "team_1"
+    stored = {
+        "id": "cred_1",
+        "label": "Key",
+        "name": "Key",
+        "externalId": "**.7f2c",
+        "externalSecret": "****3a1zz",
+        "subscriber": {"id": "sub_1"},
+        "organization": {"id": "org_1"},
+        "tags": ["mcp-test"],
+    }
+    client.get_credential_by_id = AsyncMock(return_value=stored)
+    client.update_credential = AsyncMock(
+        side_effect=lambda credential_id, body: {**credential_as_answered(stored, body), "id": credential_id}
+    )
+    client.create_credential = AsyncMock(return_value={"id": "cred_new"})
+    tool = SubscriberCredentialsManagement(client=client)
+    tool.get_client = AsyncMock(return_value=client)
+    return tool, client
+
+
+#: The manage_credentials arguments that are not credential fields; every other
+#: property of its input schema documents a field of a credential.
+_CREDENTIAL_TOOL_ARGUMENTS = frozenset({"action", "credential_data", "credential_id", "email", "filters"})
+
+
+class TestCredentialWritesRefuseFieldsACredentialDoesNotHave:
+    @pytest.mark.asyncio
+    async def test_update_is_refused_before_the_credential_is_read(self):
+        tool, client = _credential_tool_and_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await tool.handle_action(
+                "update", {"credential_id": "cred_1", "credential_data": {"display_name": "x"}}
+            )
+
+        assert "Field 'display_name' inside credential_data is not a field of a credential." in (
+            refusal.value.message
+        )
+        client.get_credential_by_id.assert_not_awaited()
+        client.update_credential.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry_run"])
+    async def test_create_is_refused_before_the_request(self, dry_run):
+        tool, client = _credential_tool_and_client()
+        data = {
+            "label": "Key",
+            "subscriberId": "sub_1",
+            "organizationId": "org_1",
+            "externalId": "ext",
+            "externalSecret": "secret",
+            "subscription_ids": ["s1"],
+        }
+
+        with pytest.raises(ToolError) as refusal:
+            await tool.handle_action("create", {"credential_data": data, "dry_run": dry_run})
+
+        assert "Did you mean: subscriptionIds?" in refusal.value.message
+        client.create_credential.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_every_documented_field_reaches_the_update(self):
+        tool, client = _credential_tool_and_client()
+        schema = await tool._get_input_schema()
+        documented = set(schema["properties"]) - _CREDENTIAL_TOOL_ARGUMENTS
+        credential_data = {
+            "label": "Renamed",
+            "name": "Renamed",
+            "subscriberId": "sub_1",
+            "organizationId": "org_1",
+            "externalId": "ext-new",
+            "externalSecret": "secret-new",
+            "tags": ["prod"],
+            "subscriptionIds": ["s1"],
+        }
+
+        result = await tool.handle_action(
+            "update", {"credential_id": "cred_1", "credential_data": credential_data}
+        )
+
+        assert set(credential_data) >= documented
+        sent = client.update_credential.await_args.args[1]
+        assert {field: sent[field] for field in credential_data} == credential_data
+        assert "Credential update completed successfully" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_create_by_subscriber_email_and_organization_name_still_resolves(self):
+        tool, client = _credential_tool_and_client()
+        client.resolve_subscriber_email_to_id = AsyncMock(return_value="sub_1")
+        client.resolve_organization_name_to_id = AsyncMock(return_value="org_1")
+        data = {
+            "label": "Key",
+            "subscriber_email": "a@acme.example",
+            "organization_name": "Acme",
+            "externalId": "ext",
+            "externalSecret": "secret",
+        }
+
+        await tool.handle_action("create", {"credential_data": data})
+
+        sent = client.create_credential.await_args.args[0]
+        assert (sent["subscriberId"], sent["organizationId"]) == ("sub_1", "org_1")
+
+    @pytest.mark.asyncio
+    async def test_a_credential_read_back_whole_with_a_new_label_reaches_the_update(self):
+        (keys,) = CATALOG_RECORD_KEYS["credentials"]
+        tool, client = _credential_tool_and_client()
+        stored = client.get_credential_by_id.return_value
+        record = {**dict.fromkeys(keys), **stored, "label": "Renamed", "name": "Renamed"}
+
+        await tool.handle_action("update", {"credential_id": "cred_1", "credential_data": record})
+
+        assert client.update_credential.await_args.args[1]["label"] == "Renamed"
+
+
+class TestCatalogValidateRefusesWhatTheWriteRefuses:
+    """``validate`` is the step the help sends a caller to before a create, so it gives the create's verdict."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("container", ["product_data", "resource_data"])
+    async def test_a_product_field_a_product_lacks_is_refused(self, container):
+        with pytest.raises(ToolError) as refusal:
+            await _product_action(
+                "validate", {container: {**PRODUCT_CREATE_BASE, "short_description": "x"}}, _product_client()
+            )
+
+        assert f"Field 'short_description' inside {container} is not a field of a product." in (
+            refusal.value.message
+        )
+        assert "Did you mean: shortDescription?" in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_product_level_setup_fee_is_refused(self):
+        fees = [{"type": "SUBSCRIPTION", "name": "Setup Fee", "flatAmount": 100}]
+
+        with pytest.raises(ToolError) as refusal:
+            await _product_action(
+                "validate", {"product_data": {**PRODUCT_CREATE_BASE, "setupFees": fees}}, _product_client()
+            )
+
+        assert "Field 'setupFees' inside product_data is not a field of a product." in (
+            refusal.value.message
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_product_with_its_setup_fee_inside_plan_passes(self):
+        fees = [{"type": "SUBSCRIPTION", "name": "Setup Fee", "flatAmount": 100}]
+        product_data = {
+            **PRODUCT_CREATE_BASE,
+            "description": "d",
+            "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+            "plan": {**PRODUCT_CREATE_BASE["plan"], "setupFees": fees},
+        }
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        assert "Validation Passed" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_setup_fee_inside_plan_is_named_where_it_goes(self):
+        product_data = {
+            **PRODUCT_CREATE_BASE,
+            "description": "d",
+            "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+            "plan": {**PRODUCT_CREATE_BASE["plan"], "setupFees": {"name": "Setup Fee"}},
+        }
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert "plan.setupFees" in text
+        assert "Setup fees must be an array" in text
+        assert "Use 'plan': {'setupFees': [" in text
+
+    @pytest.mark.asyncio
+    async def test_a_setup_fee_without_an_amount_passes_as_the_contract_allows(self):
+        product_data = {
+            **PRODUCT_CREATE_BASE,
+            "description": "d",
+            "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+            "plan": {
+                **PRODUCT_CREATE_BASE["plan"],
+                "setupFees": [{"name": "Onboarding Fee", "type": "SUBSCRIPTION"}],
+            },
+        }
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        assert "Validation Passed" in result[0].text
+
+    @staticmethod
+    def _with_plan_fees(spelling, fees):
+        return {
+            **PRODUCT_CREATE_BASE,
+            "description": "d",
+            "paymentSource": "INVOICE_ONLY_NO_PAYMENT",
+            "plan": {**PRODUCT_CREATE_BASE["plan"], spelling: fees},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["setupFees", "setup_fees"])
+    @pytest.mark.parametrize("fees", [{}, "", "x", 0, False, {"name": "Fee"}], ids=repr)
+    async def test_setup_fees_that_are_not_a_list_are_refused_in_either_spelling(self, spelling, fees):
+        product_data = self._with_plan_fees(spelling, fees)
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert f"plan.{spelling}" in text
+        assert "Setup fees must be an array" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "fee, field, error",
+        [
+            ({"name": "Fee", "type": "SUBSCRIPTION", "amount": -5}, "flatAmount", "cannot be negative"),
+            ({"name": "Fee", "type": "SUBSCRIPTION", "flatAmount": "lots"}, "flatAmount", "must be a valid number"),
+            ({"name": "Fee", "type": "MONTHLY"}, "type", "Invalid setup fee type"),
+        ],
+        ids=["negative_amount", "amount_not_a_number", "unknown_type"],
+    )
+    async def test_a_snake_case_fee_is_checked_as_the_create_sends_it(self, fee, field, error):
+        product_data = self._with_plan_fees("setup_fees", [fee])
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert f"plan.setup_fees[0].{field}" in text
+        assert error in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["setupFees", "setup_fees"])
+    @pytest.mark.parametrize(
+        "fees",
+        [[], None, [{"name": "Fee", "type": "SUBSCRIPTION", "flatAmount": 100}]],
+        ids=["empty_list", "null", "one_fee"],
+    )
+    async def test_an_empty_null_or_valid_fee_list_passes(self, spelling, fees):
+        product_data = self._with_plan_fees(spelling, fees)
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        assert "Validation Passed" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_snake_case_fee_without_a_type_passes_since_the_create_sends_the_default(self):
+        product_data = self._with_plan_fees("setup_fees", [{"name": "Fee", "amount": 100}])
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        assert "Validation Passed" in result[0].text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["setupFees", "setup_fees"])
+    @pytest.mark.parametrize("fee_type", [["SUBSCRIPTION"], {}, 5], ids=["list", "dict", "number"])
+    async def test_a_fee_type_that_is_not_a_string_is_refused_as_invalid(self, spelling, fee_type):
+        product_data = self._with_plan_fees(spelling, [{"name": "Fee", "type": fee_type}])
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert "Validation Failed" in text
+        assert f"• **plan.{spelling}[0].type**: Invalid setup fee type" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["setupFees", "setup_fees"])
+    @pytest.mark.parametrize(
+        "fee",
+        [{}, {"name": "   ", "type": "SUBSCRIPTION"}, {"name": None, "type": "SUBSCRIPTION"}],
+        ids=["empty_fee", "blank_name", "null_name"],
+    )
+    async def test_a_fee_without_a_name_is_refused_since_the_contract_requires_one(self, spelling, fee):
+        product_data = self._with_plan_fees(spelling, [fee])
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert "Validation Failed" in text
+        assert f"• **plan.{spelling}[0].name**: Setup fee missing name" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["setupFees", "setup_fees"])
+    @pytest.mark.parametrize(
+        "name", [[], {}, 0, False, ["Fee"]], ids=["empty_list", "empty_dict", "zero", "false", "list"]
+    )
+    async def test_a_fee_name_that_is_not_text_is_refused(self, spelling, name):
+        product_data = self._with_plan_fees(spelling, [{"name": name, "type": "SUBSCRIPTION"}])
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert "Validation Failed" in text
+        assert f"• **plan.{spelling}[0].name**: Setup fee name must be text" in text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("spelling", ["setupFees", "setup_fees"])
+    @pytest.mark.parametrize(
+        "amount", ["NaN", "Infinity", float("nan"), float("inf")], ids=["nan_text", "inf_text", "nan", "inf"]
+    )
+    async def test_a_fee_amount_that_is_not_a_finite_number_is_refused(self, spelling, amount):
+        amount_key = "flatAmount" if spelling == "setupFees" else "amount"
+        fee = {"name": "Fee", "type": "SUBSCRIPTION", amount_key: amount}
+        product_data = self._with_plan_fees(spelling, [fee])
+
+        result = await _product_action("validate", {"product_data": product_data}, _product_client())
+
+        text = result[0].text
+        assert "Validation Failed" in text
+        assert f"• **plan.{spelling}[0].flatAmount**: Setup fee flatAmount must be a valid number" in text
+
+    @pytest.mark.asyncio
+    async def test_a_create_with_a_list_fee_type_is_refused_before_sending(self):
+        client = _product_client()
+        product_data = self._with_plan_fees("setup_fees", [{"name": "Fee", "type": ["SUBSCRIPTION"]}])
+
+        with pytest.raises(ToolError) as refusal:
+            await _product_action("create", {"product_data": product_data}, client)
+
+        assert "plan.setup_fees[0].type" in refusal.value.message
+        client.create_product.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_create_with_snake_case_fees_that_are_not_a_list_is_refused_before_sending(self):
+        client = _product_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await _product_action(
+                "create", {"product_data": self._with_plan_fees("setup_fees", "x")}, client
+            )
+
+        assert "plan.setup_fees" in refusal.value.message
+        client.create_product.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_source_field_a_source_lacks_is_refused(self):
+        with pytest.raises(ToolError) as refusal:
+            await _source_action(
+                "validate", {"source_data": {"name": "Api", "authentication": "x"}}, _source_client()
+            )
+
+        assert "Field 'authentication' inside source_data is not a field of a source." in (
+            refusal.value.message
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_source_with_a_top_level_connection_string_passes(self):
+        result = await _source_action(
+            "validate",
+            {"source_data": {"name": "Db", "url": "https://db.example.com"}, "connection_string": "c"},
+            _source_client(),
+        )
+
+        assert "Validation Successful" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_usage_meter_field_a_meter_lacks_is_refused(self):
+        with pytest.raises(ToolError) as refusal:
+            await _usage_meter_action(
+                "validate", {"element_data": {"nmae": "calls", "type": "NUMBER"}}, _usage_meter_client()
+            )
+
+        assert "Field 'nmae' inside element_data is not a field of a usage meter." in (
+            refusal.value.message
+        )
+        assert "Did you mean: name?" in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_valid_usage_meter_passes(self):
+        result = await _usage_meter_action(
+            "validate", {"element_data": {"name": "calls", "type": "NUMBER"}}, _usage_meter_client()
+        )
+
+        assert "Element validation completed" in result[0].text
+
+    @pytest.mark.asyncio
+    async def test_a_credential_field_a_credential_lacks_is_refused(self):
+        tool, _ = _credential_tool_and_client()
+        data = {"label": "Key", "subscriberId": "sub_1", "subscription_ids": ["s1"]}
+
+        with pytest.raises(ToolError) as refusal:
+            await tool.handle_action("validate", {"credential_data": data})
+
+        assert "Did you mean: subscriptionIds?" in refusal.value.message
+
+    @pytest.mark.asyncio
+    async def test_a_credential_update_validate_refuses_a_create_only_alias(self):
+        tool, _ = _credential_tool_and_client()
+
+        with pytest.raises(ToolError) as refusal:
+            await tool.handle_action(
+                "validate",
+                {"credential_id": "cred_1", "credential_data": {"subscriber_email": "a@acme.example"}},
+            )
+
+        assert "Field 'subscriber_email' inside credential_data is not a field of a credential." in (
+            refusal.value.message
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_credential_create_validate_takes_the_create_aliases(self):
+        tool, _ = _credential_tool_and_client()
+        data = {
+            "label": "Key",
+            "subscriber_email": "a@acme.example",
+            "organization_name": "Acme",
+            "externalId": "ext",
+        }
+
+        result = await tool.handle_action("validate", {"credential_data": data})
+
+        assert "not a field of a credential" not in result[0].text
+
+
+class TestARerunCreateSeesTheCallersArguments:
+    """``standardized_tool_execution`` runs ``handle_action`` again with the same dict after some failures."""
+
+    @pytest.mark.asyncio
+    async def test_a_top_level_connection_string_is_not_refused_on_the_second_run(self):
+        client = _source_client()
+        client.create_source = AsyncMock(side_effect=RuntimeError("socket closed"))
+        arguments = {"source_data": {"name": "Db"}, "connection_string": "postgres://db/x"}
+
+        for _ in range(2):
+            with pytest.raises(RuntimeError):
+                await _source_action("create", arguments, client)
+
+        assert client.create_source.await_count == 2
+        assert arguments == {"source_data": {"name": "Db"}, "connection_string": "postgres://db/x"}
+
+
+class TestTheCatalogHelpNamesTheRefusal:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "tool, data_argument",
+        [
+            (SourceManagement, "source_data"),
+            (MeteringElementsManagement, "element_data"),
+            (SubscriberCredentialsManagement, "credential_data"),
+        ],
+    )
+    async def test_the_data_argument_says_an_unknown_field_is_refused(self, tool, data_argument):
+        schema = await tool()._get_input_schema()
+
+        assert UNKNOWN_FIELDS_NOTE in schema["properties"][data_argument]["description"]
+
+    @pytest.mark.asyncio
+    async def test_the_product_capabilities_say_an_unknown_field_is_refused(self):
+        text = await ProductManagement()._build_enhanced_capabilities_text(None)
+
+        assert UNKNOWN_FIELDS_NOTE in text

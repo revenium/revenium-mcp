@@ -181,7 +181,7 @@ def _clear_provider_catalog_cache():
 
 
 class TestCatalogProviderAcceptance:
-    """Catalog providers are accepted on both validation paths, any casing."""
+    """Catalog providers are accepted by the live validator, any casing."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("provider", ["bedrock", "BEDROCK", "  Bedrock  "])
@@ -191,21 +191,6 @@ class TestCatalogProviderAcceptance:
             {**VALID_TX, "provider": provider}
         )
         assert not any("Invalid provider" in e for e in errors), errors
-
-    @pytest.mark.asyncio
-    async def test_catalog_provider_accepted_sync_path(self):
-        """The synchronous fast path reads the same tenant-scoped cache entry."""
-        catalog_only = "sync_path_catalog_provider"
-        assert catalog_only not in mm._STATIC_PROVIDER_BASELINE
-        await mm._refresh_provider_catalog(
-            _catalog_client(response=_catalog_response(CATALOG_PROVIDERS + [catalog_only]))
-        )
-        assert (
-            MeteringTransactionManager()._validate_transaction_inputs(
-                {**VALID_TX, "provider": catalog_only}
-            )
-            is True
-        )
 
     @pytest.mark.asyncio
     async def test_every_catalog_provider_accepted(self):
@@ -268,14 +253,6 @@ class TestGarbageProviderStillRejected:
         message = next(e for e in errors if "Invalid provider" in e)
         assert "dataforseo" not in message
         assert "vertex_ai-mistral_models" not in message
-
-    def test_garbage_rejected_sync_path(self):
-        assert (
-            MeteringTransactionManager()._validate_transaction_inputs(
-                {**VALID_TX, "provider": GARBAGE_PROVIDER}
-            )
-            is False
-        )
 
 
 class TestStaticBaselineFallback:

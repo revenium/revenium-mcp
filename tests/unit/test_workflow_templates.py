@@ -228,7 +228,7 @@ def test_the_product_setup_payload_passes_product_validation_once_filled():
             "product_name": "AI API Service",
             "pricing_model": "subscription",
             "product_description": "Hosted inference API",
-            "monthly_price": "49.00",
+            "monthly_price": 49,
         },
     )
 

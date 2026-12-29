@@ -5,13 +5,21 @@ using user-friendly terms that map to Revenium API parameters.
 """
 
 import re
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, NoReturn, Optional, Tuple
 
 from loguru import logger
 
 from ..alert_metrics import is_money_metric
+from ..alert_operators import PERCENTAGE_METRICS
 from ..common.error_handling import create_structured_validation_error
 from ..config_store import default_notification_email
+from .call_measures import (
+    clause_before,
+    measure_of_calls,
+    names_an_amount_of_money,
+    threshold_clause,
+    threshold_is_money,
+)
 
 _ORDINAL_BRIDGE_WORDS = (
     r"(?:tokens?|requests?|rate|cost|spend|spending|error|usage"
@@ -28,7 +36,170 @@ PER_SECOND_UNIT = re.compile(
 PER_SECOND_COUNTERPARTS = {
     "TOKENS_PER_MINUTE": "TOKENS_PER_SECOND",
     "REQUESTS_PER_MINUTE": "REQUESTS_PER_SECOND",
+    "REQUEST_COUNT": "REQUESTS_PER_SECOND",
 }
+PER_MINUTE_UNIT_OR_RATE = re.compile(
+    r"(?<![a-z])(?!a\s+min\s+of\b)(?:per|each|a|one|(?:per|in)\s+1)[\s_-]+min(?:ute)?s?(?![a-z])"
+    r"|per(?:[\s_-]+1[\s_-]*)?min(?:ute)?s?(?![a-z])"
+    r"|/\s*min(?:ute)?s?(?![a-z])"
+    r"|(?<![a-z])rpms?(?![a-z])"
+    r"|(?:(?<![a-z])|(?<=requests)|(?<=calls))rates?(?![a-z])(?![\s_-]+limit)",
+    re.IGNORECASE,
+)
+SINGLE_MINUTE = re.compile(
+    r"(?<![a-z])(?!min\s+of\b)min(?:ute(?:ly)?)?(?![a-z])"
+    r"|(?:/|(?<![\d.,])1)\s*m(?:ins?)?(?![a-z])"
+    r"|(?<![\d.,])(?:60|sixty)[\s_-]*s(?:ec(?:ond)?s?)?(?![a-z])",
+    re.IGNORECASE,
+)
+LONGER_WINDOW = re.compile(
+    r"hour|day|daily|week|month|quarter|year|(?<![a-z])hrs?(?![a-z])"
+    r"|\d\s*[hd](?![a-z])"
+    r"|(?:[2-9]|\d\d)[\s_-]*min(?:ute)?s?(?![a-z])",
+    re.IGNORECASE,
+)
+PER_SECOND_NAME = re.compile(
+    r"per[_-]?second(?!ary)"
+    r"|(?<![a-z])per[_-]sec(?![a-z])"
+    r"|(?<![a-z])per\s+(?!60[\s-]*s)\d[\d,]*(?:\.\d+)?[\s-]*seconds?(?!-?[a-z])"
+    r"|(?<![\w.,])(?<![a-z]-)\d(?:[\d.,]*\d)?(?:e\d+)?(?:\s*(?:k|thousand|[mb]il(?:lion)?))?[\s(-]*rps(?![_-]?[a-z])"
+    r"|(?:requests?|api\s+calls?)\s+\(?rps\)?\s+(?:exceeds?|is|are|go(?:es)?|reach(?:es)?)\b"
+    r"|(?<![a-z])rps\s+of\s+\d",
+    re.IGNORECASE,
+)
+REQUEST_COUNT_NAME = re.compile(r"request[ _]count", re.IGNORECASE)
+OTHER_MEASURE = re.compile(
+    r"cost|spend|budget|dollar|(?<![a-z])(?:usd|bill(?:s|ing)?)(?![a-z])|token|error|\$",
+    re.IGNORECASE,
+)
+
+
+_SECONDS = (
+    r"(?:(?!60(?!\d))\d[\d,]*|one|two|five|ten|fifteen|twenty|thirty)"
+    r"[\s_-]*s(?:ec(?:ond)?s?)?(?![\w-])"
+)
+_COUNTED_CALLS = r"(?:api\s+)?(?:calls?|requests?)"
+_BETWEEN_NUMBER_AND_UNIT = rf"(?:\s*(?:thousand|million|k))?(?:[\s-]*{_COUNTED_CALLS})?[\s(-]*"
+AFTER_THE_NUMBER = re.compile(_BETWEEN_NUMBER_AND_UNIT, re.IGNORECASE)
+THRESHOLD_PER_SECOND = re.compile(
+    rf"{_BETWEEN_NUMBER_AND_UNIT}"
+    rf"(?:[rq]ps(?![\w-])|[rq]\.p\.s\b|(?:per|every|each|in)\s+{_SECONDS}|/\s*{_SECONDS})",
+    re.IGNORECASE,
+)
+PER_SECOND_MEASURE = re.compile(
+    rf"(?:calls?|requests?)[\s_-]*per[\s_-]*(?:sec(?![\w-])|{_SECONDS})"
+    r"(?=\s+(?:exceeds?|is|are|goe?s?|reach(?:es)?|hits?|above|over)\b)",
+    re.IGNORECASE,
+)
+RPS_MEASURE = re.compile(
+    rf"\s*(?:the\s+|our\s+)?[rq]ps\s+(?:(?:for|of|on)\s+(?:[\w-]+\s+){{0,2}}?{_COUNTED_CALLS}\s+)?"
+    r"(?:exceeds|is|goes|reaches|hits|rises|climbs|passes)\b",
+    re.IGNORECASE,
+)
+REQUEST_RATE_LIMIT = re.compile(r"requests?[\s_-]+rate[\s_-]+limits?(?![\w-])", re.IGNORECASE)
+THE_LIMITS_OWN_NUMBER = re.compile(
+    rf"{REQUEST_RATE_LIMIT.pattern}[\s:=(,]*(?:(?:of|is|at)\s+)?[\d.,]+$", re.IGNORECASE
+)
+PER_A_PERIOD = re.compile(
+    rf"\s*(?:{_COUNTED_CALLS}\s*)?(?:/|(?:per|an?|each|every|hourly|daily|weekly|monthly)\b)",
+    re.IGNORECASE,
+)
+FEWER_THAN_THE_NUMBER = re.compile(r"(?<!no )(?<!not )\bfewer\s+than\s+[\d.,]+$", re.IGNORECASE)
+THE_NUMBER_OR_FEWER = re.compile(r"\s*(?:%\s*)?or\s+(?:fewer|less)\b(?!\s+than)", re.IGNORECASE)
+CALL_METRICS = ("REQUEST_COUNT", "REQUESTS_PER_MINUTE", "REQUESTS_PER_SECOND")
+
+
+def _asks_for_a_minute_rate(text: str) -> bool:
+    if PER_MINUTE_UNIT_OR_RATE.search(text):
+        return True
+    return bool(SINGLE_MINUTE.search(text)) and not LONGER_WINDOW.search(text)
+
+
+def _threshold_is_the_request_rate_limit(text: str) -> bool:
+    found = threshold_in_text(text)
+    return (
+        found is not None
+        and THE_LIMITS_OWN_NUMBER.search(text, 0, found.end) is not None
+        and PER_A_PERIOD.match(text, found.end) is None
+    )
+
+
+def _operator_where_fewer_is_asked_for(text: str) -> Optional[str]:
+    found = threshold_in_text(text)
+    if found is None:
+        return None
+    if FEWER_THAN_THE_NUMBER.search(text, 0, found.end):
+        return "<"
+    return "<=" if THE_NUMBER_OR_FEWER.match(text, found.end) else None
+
+
+def _threshold_is_per_second(text: str, threshold_end: int) -> bool:
+    before = clause_before(text, threshold_end)
+    if any(
+        pattern.search(before)
+        for pattern in (PER_SECOND_UNIT, PER_SECOND_NAME, PER_SECOND_MEASURE)
+    ):
+        return True
+    gap = AFTER_THE_NUMBER.match(text, threshold_end)
+    unit_start = gap.end() if gap else threshold_end
+    return bool(
+        THRESHOLD_PER_SECOND.match(text, threshold_end) or PER_SECOND_UNIT.match(text, unit_start)
+    )
+
+
+def _names_a_per_second_measure(text: str, threshold_end: int) -> bool:
+    if THRESHOLD_PER_SECOND.match(text, threshold_end) or PER_SECOND_MEASURE.search(text):
+        return True
+    return (
+        RPS_MEASURE.match(clause_before(text, threshold_end)) is not None
+        and not LONGER_WINDOW.search(text)
+        and not _asks_for_a_minute_rate(text)
+    )
+
+
+def _call_metric_in_the_unit_asked_for(metric: str, text: str) -> str:
+    """The metric for a count or rate of all calls, refusing "1000 per hour, about 0.3 rps"."""
+    found = threshold_in_text(text)
+    in_unit = _metric_in_the_unit_asked_for(metric, text)
+    if found is None:
+        return in_unit
+    if metric == "REQUEST_COUNT" and _names_a_per_second_measure(text, found.end):
+        return "REQUESTS_PER_SECOND"
+    if (
+        in_unit == "REQUESTS_PER_SECOND"
+        and LONGER_WINDOW.search(text)
+        and not _asks_for_a_minute_rate(text)
+        and not _threshold_is_per_second(text, found.end)
+    ):
+        _refuse_a_count_beside_a_per_second_rate(text)
+    return in_unit
+
+
+def _refuse_a_count_beside_a_per_second_rate(text: str) -> NoReturn:
+    raise create_structured_validation_error(
+        message=(
+            "The text asks for a number of calls over a longer period and also names seconds, "
+            "so it is not clear what to measure. Nothing was created."
+        ),
+        field="text",
+        value=text,
+        suggestions=[
+            "Leave the part about seconds out and call create_from_text again, "
+            "e.g. 'Alert when daily API calls exceed 5000' or "
+            "'Alert when API calls exceed 1000 per hour'",
+        ],
+    )
+
+
+def _metric_in_the_unit_asked_for(metric: str, text: str) -> str:
+    if PER_SECOND_UNIT.search(text):
+        return PER_SECOND_COUNTERPARTS.get(metric, metric)
+    if metric != "REQUEST_COUNT":
+        return metric
+    if PER_SECOND_NAME.search(text):
+        return "REQUESTS_PER_SECOND"
+    return "REQUESTS_PER_MINUTE" if _asks_for_a_minute_rate(text) else metric
+
 
 TOOL_METRIC_PHRASES: Dict[str, str] = {
     "tool cost": "TOOL_COST",
@@ -58,8 +229,13 @@ _MULTIPLIER_VALUES = {
 }
 _MULTIPLIER_WORDS = "|".join(sorted(_MULTIPLIER_VALUES, key=len, reverse=True))
 _MULTIPLIER = re.compile(rf"\s*({_MULTIPLIER_WORDS})\b", re.IGNORECASE)
-_PERCENT_SUFFIX = r"\s*(?:%|(?:percent|pct)\b)"
+_PERCENT = r"(?:[%％]|(?<![a-z])(?:per[\s-]*cent(?:age)?|pct)(?![a-z]))"
+_PERCENT_SUFFIX = rf"\)?[\s-]*{_PERCENT}"
 _PERCENT_AFTER_NUMBER = re.compile(_PERCENT_SUFFIX, re.IGNORECASE)
+_ANY_PERCENT = re.compile(rf"{_PERCENT}|(?<![a-z])per[\s-]*cent(?:age)?s(?![a-z])", re.IGNORECASE)
+_PERCENT_INSIDE_ANY_WORD = re.compile(
+    r"[%％]|pct|percent(?!ile)|per[\s-]+cent(?!er|ury)", re.IGNORECASE
+)
 
 
 _STANDS_APART = r"(?!\w|-(?!dollar))"
@@ -155,6 +331,28 @@ def _plain_number(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else str(value)
 
 
+LONGEST_TEXT = 2_000
+
+
+def refuse_a_very_long_text(text: str) -> None:
+    """Refuse a text no single alert needs, before any of it is read."""
+    if len(text) <= LONGEST_TEXT:
+        return
+    raise create_structured_validation_error(
+        message=(
+            f"The text is {len(text):,} characters long, and create_from_text reads at most "
+            f"{LONGEST_TEXT:,}. Nothing was created."
+        ),
+        field="text",
+        value=f"{len(text):,} characters",
+        suggestions=[
+            "Write the alert as one sentence, e.g. 'Alert when API calls exceed 1000 per day', "
+            "and call create_from_text again",
+            f"Or call create with the alert stated, e.g. {_EXPLICIT_THRESHOLD_CREATE}",
+        ],
+    )
+
+
 def refuse_an_undecided_threshold(text: str) -> None:
     """Refuse a sentence whose threshold could be any of several numbers, naming them."""
     found = threshold_in_text(text)
@@ -202,6 +400,66 @@ def threshold_read_from_text(text: str) -> NumberInText:
             "and call create_from_text again",
             f"Or call create with the threshold stated, e.g. {_EXPLICIT_THRESHOLD_CREATE}",
         ],
+    )
+
+
+def _refuse_a_percentage_beside_a_money_amount(text: str) -> None:
+    """Refuse "80% of a $1000 budget", where either number could be saved as the limit."""
+    if not _ANY_PERCENT.search(text):
+        return
+    if not any(threshold_is_money(text, found.end(1)) for found in re.finditer(_AMOUNT, text)):
+        return
+    raise create_structured_validation_error(
+        message=(
+            "The text has both a percentage and a money amount, so it is not clear which is "
+            "the limit; nothing was created. Ask for one of them."
+        ),
+        field="text",
+        value=text,
+        suggestions=[
+            "For a share of a budget, work out the amount and write only that "
+            "(80% of $1000 is $800), then call create_from_text again",
+        ],
+    )
+
+
+# Without a rule, create_from_text's keyword reader picks the metric, and it tries these first.
+_KEYWORDS_READ_BEFORE_ERROR_RATE = (
+    *TOOL_METRIC_PHRASES,
+    "token",
+    "requests per minute",
+    "request rate",
+)
+
+
+def _limit_is_a_percentage(text: str, parsed: Dict[str, Any]) -> bool:
+    if parsed["detection_rules"]:
+        return parsed.get("metric") in PERCENTAGE_METRICS
+    text_lower = text.lower()
+    return "error rate" in text_lower and not any(
+        keyword in text_lower for keyword in _KEYWORDS_READ_BEFORE_ERROR_RATE
+    )
+
+
+def _refuse_percent_wording_on_an_amount(text: str, parsed: Dict[str, Any]) -> None:
+    """Refuse percent wording that would leave an amount limit, wherever it stands in the text."""
+    if not _PERCENT_INSIDE_ANY_WORD.search(text):
+        return
+    if _limit_is_a_percentage(text, parsed):
+        return
+    found = threshold_in_text(text)
+    # A number marked as a percentage is refused on an amount by the platform rules on create.
+    if found is not None and found.is_percentage:
+        return
+    raise create_structured_validation_error(
+        message=(
+            "The limit is an amount, such as dollars, not a percentage. The text asks for a "
+            "percentage, so nothing was created. Send the amount you want: for a share of a "
+            "budget, work it out first (5% of 1,000 is 50)."
+        ),
+        field="text",
+        value=text,
+        suggestions=["State the amount you want as the threshold, such as dollars for a cost metric"],
     )
 
 
@@ -295,10 +553,10 @@ class AlertSemanticProcessor:
             # Additional mappings for cumulative usage - FIXED: Use uppercase API format
             "token usage": "TOKEN_COUNT",
             "usage": "TOKEN_COUNT",
-            "api calls": "REQUESTS_PER_MINUTE",
-            "api call": "REQUESTS_PER_MINUTE",
-            "requests": "REQUESTS_PER_MINUTE",
-            "calls": "REQUESTS_PER_MINUTE",
+            "api calls": "REQUEST_COUNT",
+            "api call": "REQUEST_COUNT",
+            "requests": "REQUEST_COUNT",
+            "calls": "REQUEST_COUNT",
             "quarterly costs": "TOTAL_COST",
             "monthly costs": "TOTAL_COST",
             "weekly costs": "TOTAL_COST",
@@ -549,6 +807,7 @@ class AlertSemanticProcessor:
             Structured alert data dictionary
         """
         logger.info(f"Parsing alert request: {text}")
+        _refuse_a_percentage_beside_a_money_amount(text)
 
         # Add conceptual guidance for ambiguous language
         conceptual_guidance = self._analyze_conceptual_intent(text.lower())
@@ -568,12 +827,17 @@ class AlertSemanticProcessor:
         }
 
         # Extract metric
-        metric = self._extract_metric(text)
+        some_calls = self._measure_of_some_calls(text)
+        metric = some_calls or self._extract_metric(text)
         if metric:
             result["metric"] = metric
 
         # Extract operator and threshold
         operator, threshold, is_percentage = self._extract_threshold(text)
+        if some_calls in ("ERROR_COUNT", "ERROR_RATE"):
+            operator = _operator_where_fewer_is_asked_for(text) or operator
+        if some_calls and operator is None:
+            operator = ">"
         if operator and threshold is not None:
             result["operator"] = operator
             result["threshold"] = threshold
@@ -617,23 +881,51 @@ class AlertSemanticProcessor:
             }
             result["detection_rules"] = [detection_rule]
 
+        _refuse_percent_wording_on_an_amount(text, result)
         return result
+
+    def _measure_of_some_calls(self, text: str) -> Optional[str]:
+        """The metric for failed or costly calls, or None when the rest of the reader decides."""
+        found = threshold_in_text(text)
+        if found is None or self._metric_named_in(text.lower()) not in (None, *CALL_METRICS):
+            return None
+        per_second = _threshold_is_per_second(text, found.end)
+        per_minute = _asks_for_a_minute_rate(threshold_clause(text, found.end))
+        measure = measure_of_calls(text, found.end, per_second or per_minute)
+        return None if per_second and measure == "TOTAL_COST" else measure
 
     def _extract_metric(self, text: str) -> Optional[str]:
         """Extract metric from natural language text."""
         text_lower = text.lower()
+        metric = self._metric_named_in(text_lower)
+        if metric is None:
+            return None
+        if metric in CALL_METRICS:
+            return _call_metric_in_the_unit_asked_for(metric, text_lower)
+        return _metric_in_the_unit_asked_for(metric, text_lower)
+
+    def _metric_named_in(self, text_lower: str) -> Optional[str]:
+        without_the_limit = REQUEST_RATE_LIMIT.sub(" ", text_lower)
+        if (
+            LONGER_WINDOW.search(text_lower)
+            and re.search(rf"\b{_COUNTED_CALLS}\b", without_the_limit)
+            and not _threshold_is_the_request_rate_limit(text_lower)
+        ):
+            text_lower = without_the_limit
 
         # Try exact matches first (longer phrases first)
         sorted_metrics = sorted(self.metric_mappings.items(), key=lambda x: len(x[0]), reverse=True)
-
         for phrase, metric in sorted_metrics:
             if phrase in text_lower:
                 logger.debug(f"Found metric: {phrase} -> {metric}")
-                if PER_SECOND_UNIT.search(text_lower):
-                    return PER_SECOND_COUNTERPARTS.get(metric, metric)
                 return metric
 
-        return None
+        if not REQUEST_COUNT_NAME.search(text_lower) or OTHER_MEASURE.search(text_lower):
+            return None
+        found = threshold_in_text(text_lower)
+        if found is not None and names_an_amount_of_money(text_lower, found.end):
+            return "TOTAL_COST" if LONGER_WINDOW.search(text_lower) else None
+        return "REQUEST_COUNT"
 
     def _extract_threshold(self, text: str) -> Tuple[Optional[str], Optional[float], bool]:
         """Extract operator, threshold value, and percentage flag from text.

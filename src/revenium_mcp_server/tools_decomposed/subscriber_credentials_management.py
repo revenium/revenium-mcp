@@ -18,7 +18,7 @@ too would split one resource's read surface across two tools.
 import json
 import operator
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar, Dict, List, Optional, Set, Union
@@ -40,6 +40,13 @@ from ..common.error_handling import (
     create_structured_missing_parameter_error,
     create_structured_validation_error,
 )
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
+from ..common.update_readback import (
+    comparable_fields,
+    describe_difference,
+    raise_unapplied,
+    unapplied_fields,
+)
 from ..common.validation import apply_filter_allowlist, validate_pagination_params
 from ..dry_run.credential_dry_run import CredentialDryRunValidator
 from ..hierarchy import (
@@ -54,6 +61,8 @@ from ..nlp.credential_nlp_processor import CredentialIntent, CredentialNLPProces
 from ..common.security_utils import obfuscate_credentials_list, obfuscate_credential_data
 from ..common.credential_external_fields import (
     EXTERNAL_FIELDS_ON_UPDATE,
+    EXTERNAL_ID,
+    EXTERNAL_SECRET,
     PLATFORM_MASK_PREFIX,
     refuse_masked_create_values,
     stored_fields_to_resend,
@@ -86,6 +95,195 @@ _CREDENTIAL_BY_ORGANIZATION_FILTER_MAP: Dict[str, str] = {
 }
 
 _CREATE_CONFIRMED_KEY = "create_confirmed"
+_UPDATE_MESSAGE_KEY = "update_message"
+_UPDATE_DONE = "Credential update completed successfully"
+
+CREDENTIAL_FIELDS = ResourceFields("a credential", "CredentialResource")
+# A create resolves a subscriber email or an organization name to the id it sends.
+CREDENTIAL_CREATE_FIELDS = replace(
+    CREDENTIAL_FIELDS,
+    tool_aliases={"subscriber_email": "subscriberId", "organization_name": "organizationId"},
+)
+
+# CredentialResource_Write.tags in the platform contract.
+_TAGS_UPDATE_RULE = (
+    "On update, a non-empty list replaces the tags and an empty or missing list keeps them."
+)
+# The platform answers a credential's external id and secret masked, so neither reads back as sent.
+_MASKED_IN_ANSWERS = frozenset({EXTERNAL_ID, EXTERNAL_SECRET})
+
+
+def _refuse_clearing_stored_tags(
+    credential_id: str, changes: Dict[str, Any], stored: Dict[str, Any]
+) -> None:
+    """Refuse an update that empties the tags of a credential that has some; the platform keeps them."""
+    if "tags" not in changes or changes["tags"] or not stored.get("tags"):
+        return
+    raise create_structured_validation_error(
+        message=(
+            f"The tags of credential {credential_id} cannot be cleared this way: the platform "
+            f'keeps {stored["tags"]!r} ("{_TAGS_UPDATE_RULE}"), so nothing was sent or changed.'
+        ),
+        field="credential_data.tags",
+        value=changes["tags"],
+        suggestions=[
+            "Leave tags out of credential_data to change the other fields",
+            "Send a non-empty list of tags to replace the stored ones",
+        ],
+    )
+
+
+# CredentialResource.label in the platform contract.
+_LABEL_RULE = "A display label. Set automatically to the credential's name."
+# The ids a credential update sends, and the record its answer shows each one as.
+_REFERENCES_ANSWERED_AS = {
+    "subscriberId": "subscriber",
+    "organizationId": "organization",
+    "teamId": "team",
+    "subscriptionIds": "subscriptions",
+}
+
+
+def _label_replaced_by_name(changes: Dict[str, Any]) -> bool:
+    return "label" in changes and "name" in changes and changes["label"] != changes["name"]
+
+
+class _LabelOutcome(Enum):
+    """What an answer shows for a label sent beside a different name."""
+
+    UPDATED = "updated"
+    REPLACED_BY_NAME = "replaced"
+    UNCONFIRMED = "unconfirmed"
+    KEPT = "kept"
+
+
+def _label_outcome(changes: Dict[str, Any], shown: Dict[str, Any]) -> Optional[_LabelOutcome]:
+    """None when the update sent no label beside a different name.
+
+    The platform's rule accounts for an answer showing the name; any other label is a value it kept.
+    """
+    if not _label_replaced_by_name(changes):
+        return None
+    if "label" not in shown:
+        return _LabelOutcome.UNCONFIRMED
+    if shown["label"] == changes["label"]:
+        return _LabelOutcome.UPDATED
+    if shown["label"] == changes["name"]:
+        return _LabelOutcome.REPLACED_BY_NAME
+    return _LabelOutcome.KEPT
+
+
+def _checked_changes(changes: Dict[str, Any], sent: Dict[str, Any]) -> Dict[str, Any]:
+    """The changes an update sent whose value an answer can confirm.
+
+    A record read back whole carries fields the platform sets itself (``updated``,
+    ``created``, ``id``); the body leaves them out, so only what was sent is checked.
+    The platform answers the external id and secret masked, and replaces a label
+    sent beside a different name with the name, so neither is checked.
+    """
+    unchecked = _MASKED_IN_ANSWERS | ({"label"} if _label_replaced_by_name(changes) else set())
+    return {
+        field: value
+        for field, value in comparable_fields(changes).items()
+        if field not in unchecked and sent.get(field) == value
+    }
+
+
+def _answer_by_sent_names(answer: Any) -> Dict[str, Any]:
+    """The answer with each id the update sends shown under the name it was sent as."""
+    if not isinstance(answer, dict):
+        return {}
+    shown = dict(answer)
+    for sent_as, answered_as in _REFERENCES_ANSWERED_AS.items():
+        if answer.get(sent_as) is None and answered_as in answer:
+            shown[sent_as] = _shown_reference(answer, sent_as, answered_as)
+    return shown
+
+
+def _shown_reference(answer: Dict[str, Any], sent_as: str, answered_as: str) -> Any:
+    if sent_as != "subscriptionIds":
+        return _returned_value(answer, sent_as, answered_as)
+    linked = _linked_subscription_ids(answer)
+    return None if linked is None else sorted(linked, key=str)
+
+
+def _unconfirmed_update_note(credential_id: str, unconfirmed: List[str]) -> str:
+    answered_as = ", ".join(_REFERENCES_ANSWERED_AS.get(field, field) for field in unconfirmed)
+    return (
+        f"Credential update sent, but not confirmed for {', '.join(unconfirmed)}: the platform's "
+        f"answer does not show {answered_as}. Use 'get' with credential_id='{credential_id}' to "
+        "see what the credential stores."
+    )
+
+
+def _label_replaced_note(sent_label: Any, stored_label: Any) -> str:
+    return (
+        f"The label {sent_label!r} was not stored: the platform sets a credential's label to its "
+        f'name ("{_LABEL_RULE}"), so the label is {stored_label!r}.'
+    )
+
+
+@dataclass(frozen=True)
+class _UpdateOutcome:
+    """What an update's answer confirms, leaves unconfirmed, or shows replaced, and the text saying so."""
+
+    message: str
+    updated_fields: List[str]
+    unconfirmed_fields: List[str]
+    replaced_fields: List[str]
+
+
+def _requested_changes(changes: Dict[str, Any], stored: Dict[str, Any]) -> Set[str]:
+    """The fields sent with a value the credential did not hold before the update.
+
+    A record read back whole and sent again carries its stored values; those ask for nothing.
+    """
+    before = _answer_by_sent_names(stored)
+    differing = unapplied_fields(changes, before)
+    return {field for field in changes if field not in before or field in differing}
+
+
+def _update_outcome(
+    credential_id: str,
+    changes: Dict[str, Any],
+    stored: Dict[str, Any],
+    sent: Dict[str, Any],
+    answer: Any,
+) -> _UpdateOutcome:
+    """Raises for a change the answer shows another value for."""
+    checked = _checked_changes(changes, sent)
+    shown = _answer_by_sent_names(answer)
+    label = _label_outcome(changes, shown)
+    differences = list(unapplied_fields(checked, shown).values())
+    if label is _LabelOutcome.KEPT:
+        differences.append(describe_difference("label", changes["label"], shown["label"]))
+    if differences:
+        raise_unapplied("credential", credential_id, differences)
+    requested = _requested_changes(changes, stored)
+    updated = [field for field in checked if field in requested and field in shown]
+    updated += [
+        field
+        for field in sorted(_MASKED_IN_ANSWERS & requested)
+        if sent.get(field) == changes[field]
+    ]
+    unconfirmed = [field for field in checked if field in requested and field not in shown]
+    replaced: List[str] = []
+    label_note: List[str] = []
+    if "label" in requested:
+        if label is _LabelOutcome.UNCONFIRMED:
+            unconfirmed.append("label")
+        elif label is _LabelOutcome.UPDATED:
+            updated.append("label")
+        elif label is _LabelOutcome.REPLACED_BY_NAME:
+            replaced.append("label")
+            label_note.append(_label_replaced_note(changes["label"], shown["label"]))
+    if unconfirmed:
+        message = " ".join([_unconfirmed_update_note(credential_id, unconfirmed), *label_note])
+    elif label_note:
+        message = " ".join(["Credential update completed.", *label_note])
+    else:
+        message = _UPDATE_DONE
+    return _UpdateOutcome(message, updated, unconfirmed, replaced)
 
 
 def _raise_if_lookup_incomplete(
@@ -116,6 +314,20 @@ def _existing_credential_error(existing: Dict[str, Any]) -> ToolError:
             "Send a different externalId to create a new credential",
         ],
         context={"existing_credential": existing},
+    )
+
+
+def _not_a_create_request_error(intent: CredentialIntent) -> ToolError:
+    return create_structured_validation_error(
+        message=(
+            f"The text was not read as a request to create a credential (read as: {intent.value}), "
+            f"so nothing was sent and no credential was created"
+        ),
+        field="text",
+        suggestions=[
+            "Leave out text and send label, subscriberId, organizationId, externalId and "
+            "externalSecret in credential_data",
+        ],
     )
 
 
@@ -452,7 +664,7 @@ class SubscriberCredentialsManagement(ToolBase):
                 },
                 "credential_data": {
                     "type": "object",
-                    "description": "Credential data object for create/update operations",
+                    "description": "Credential data object for create/update operations. " + UNKNOWN_FIELDS_NOTE,
                 },
                 # Resolver fields
                 "email": {
@@ -513,8 +725,14 @@ class SubscriberCredentialsManagement(ToolBase):
                 # If credential_id is provided, assume UPDATE validation, otherwise CREATE
                 if arguments.get("credential_id"):
                     arguments["operation_type"] = "update"
+                    CREDENTIAL_FIELDS.refuse_unknown(
+                        arguments.get("credential_data"), container="credential_data"
+                    )
                 else:
                     arguments["operation_type"] = "create"
+                    CREDENTIAL_CREATE_FIELDS.refuse_unknown(
+                        arguments.get("credential_data"), container="credential_data"
+                    )
                 result = await self.documentation_handler.validate_credential_data(arguments)
             elif action == "get_agent_summary":
                 result = await self.documentation_handler.get_agent_summary(arguments)
@@ -804,11 +1022,9 @@ class SubscriberCredentialsManagement(ToolBase):
                 next_steps=_unconfirmed_create_next_steps(credential_id),
                 action=action,
             )
-        return self.formatter.format_success_response(
-            message=f"Credential {action} completed successfully",
-            data=result,
-            action=action,
-        )
+        message = result.get(_UPDATE_MESSAGE_KEY, f"Credential {action} completed successfully")
+        data = {key: value for key, value in result.items() if key != _UPDATE_MESSAGE_KEY}
+        return self.formatter.format_success_response(message=message, data=data, action=action)
 
     async def _list_credentials(self, arguments: Dict[str, Any], *, client: ReveniumClient) -> Dict[str, Any]:
         """List subscriber credentials with pagination."""
@@ -980,6 +1196,9 @@ class SubscriberCredentialsManagement(ToolBase):
 
     async def _create_credential(self, arguments: Dict[str, Any], *, client: ReveniumClient, dry_run_validator: CredentialDryRunValidator) -> Dict[str, Any]:
         """Create new subscriber credential with enhanced NLP and dry run support."""
+        CREDENTIAL_CREATE_FIELDS.refuse_unknown(
+            arguments.get("credential_data"), container="credential_data"
+        )
         # Check for natural language input first
         text_input = arguments.get("text") or arguments.get("description")
         dry_run = arguments.get("dry_run", False)
@@ -989,12 +1208,7 @@ class SubscriberCredentialsManagement(ToolBase):
             nlp_result = await self.nlp_processor.process_natural_language(text_input)
 
             if nlp_result.intent != CredentialIntent.CREATE:
-                return {
-                    "action": "create",
-                    "error": f"Natural language input suggests '{nlp_result.intent.value}' but create action was requested",
-                    "suggestions": nlp_result.suggestions,
-                    "extracted_data": self.nlp_processor.extract_credential_data(nlp_result),
-                }
+                raise _not_a_create_request_error(nlp_result.intent)
 
             # Extract credential data from NLP result
             credential_data = self.nlp_processor.extract_credential_data(nlp_result)
@@ -1244,6 +1458,7 @@ class SubscriberCredentialsManagement(ToolBase):
                 },
             )
 
+        CREDENTIAL_FIELDS.refuse_unknown(credential_data, container="credential_data")
         logger.info(
             f"Updating credential: {credential_id} with partial data: {list(credential_data.keys())}"
         )
@@ -1279,6 +1494,7 @@ class SubscriberCredentialsManagement(ToolBase):
                 else:
                     # Pass through other fields as-is
                     converted_updates[key] = value
+            _refuse_clearing_stored_tags(credential_id, converted_updates, current_credential)
 
             # Step 4: Apply the converted updates to the current data
             merged_data.update(converted_updates)
@@ -1371,11 +1587,11 @@ class SubscriberCredentialsManagement(ToolBase):
             )
             logger.debug("Full payload: {}", redact_secret_fields(final_payload))
             updated_credential = await client.update_credential(credential_id, final_payload)
+            outcome = _update_outcome(
+                credential_id, converted_updates, current_credential, final_payload, updated_credential
+            )
 
             logger.info(f"Successfully updated credential: {credential_id}")
-
-            # Track what fields were actually updated (including auto-updated fields like name from label)
-            updated_fields = list(converted_updates.keys())
 
             # SECURITY: Obfuscate sensitive fields in updated credential before returning to user
             # This prevents API keys and secrets from being exposed in tool outputs
@@ -1387,7 +1603,10 @@ class SubscriberCredentialsManagement(ToolBase):
                 "resource_type": "subscriber_credentials",
                 "credential_id": credential_id,
                 "data": obfuscated_credential,
-                "updated_fields": updated_fields,
+                "updated_fields": outcome.updated_fields,
+                "unconfirmed_fields": outcome.unconfirmed_fields,
+                "replaced_fields": outcome.replaced_fields,
+                _UPDATE_MESSAGE_KEY: outcome.message,
                 "business_context": self.business_context.get_billing_impact_explanation(
                     "update", credential_data
                 ),

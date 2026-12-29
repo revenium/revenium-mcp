@@ -3485,6 +3485,35 @@ class TestMergedPrsValidation:
         assert "group_by='repository'" in exc.value.message
 
     @pytest.mark.asyncio
+    async def test_a_department_is_refused_and_points_at_get_pr_health(self, analytics_tool):
+        client = _vcs_client(get_vcs_prs=PER_PERSON_REPORT)
+        with pytest.raises(ToolError) as exc:
+            await _call(
+                analytics_tool, "get_merged_prs", {**MERGED_WINDOW, "department_id": 12}, client
+            )
+        assert exc.value.field == "department_id"
+        assert "counts the whole organization" in exc.value.message
+        assert "Nothing was read" in exc.value.message
+        for fact in ("get_pr_health with department_id", "cutoff date", "six months ago", "under 366 days"):
+            assert fact in exc.value.suggestions[0]
+        client.get_vcs_prs.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_gitlab_department_refusal_does_not_suggest_github_only_reads(
+        self, analytics_tool
+    ):
+        client = _vcs_client(get_vcs_prs=PER_PERSON_REPORT)
+        arguments = {**MERGED_WINDOW, "source": "gitlab", "department_id": 12}
+        with pytest.raises(ToolError) as exc:
+            await _call(analytics_tool, "get_merged_prs", arguments, client)
+        assert exc.value.field == "department_id"
+        offered = f"{exc.value.suggestions} {exc.value.examples}"
+        assert "get_pr_health" not in offered
+        assert "group_by" not in offered
+        assert "Drop department_id" in exc.value.suggestions[0]
+        client.get_vcs_prs.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_repository_grouping_needs_window_granularity(self, analytics_tool):
         with pytest.raises(ToolError) as exc:
             await analytics_tool.handle_action(

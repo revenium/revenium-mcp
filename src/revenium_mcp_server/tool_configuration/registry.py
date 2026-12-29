@@ -8,13 +8,14 @@ enabling profile-based tool loading (starter/business).
 """
 
 import json
-from typing import Dict, Any, Optional, List, Union
+from typing import Annotated, Dict, Any, Optional, List, Union
 from loguru import logger
 from fastmcp import FastMCP
 from mcp.types import TextContent, ImageContent, EmbeddedResource
-from pydantic import StrictInt
+from pydantic import StrictInt, WithJsonSchema
 
 from .config import ToolConfig
+from ..alerts.update_fidelity import read_percent_setting, with_percent_settings_read
 from ..common.change_reason import ALERT_CHANGE_REASON, COST_CONTROL_CHANGE_REASON
 from ..common.thin_tool_defaults import apply_thin_tool_defaults
 from ..common.tool_surface import TOOL_DOMAINS, ToolDomain
@@ -233,6 +234,13 @@ MANAGE_JOBS_JSON_ARGUMENTS = (
     ("metrics", "Send it as a proper JSON value."),
 )
 
+
+
+# Published as boolean or text; accepted as anything, so read_percent_setting refuses it by name
+# instead of pydantic turning 1 into true first.
+_PercentSettingArgument = Annotated[
+    Any, WithJsonSchema({"anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "null"}]})
+]
 
 
 class ToolConfigurationRegistry:
@@ -562,7 +570,7 @@ class ToolConfigurationRegistry:
             name: Optional[str] = None,
             metric: Optional[str] = None,
             threshold: Optional[Union[bool, float, str]] = None,
-            isPercentage: Optional[Union[bool, str]] = None,
+            isPercentage: _PercentSettingArgument = None,
             period: Optional[str] = None,
             period_minutes: Optional[Union[float, str]] = None,
             email: Optional[str] = None,
@@ -648,6 +656,8 @@ class ToolConfigurationRegistry:
                 "notificationAddresses": notificationAddresses,
                 "change_reason": change_reason,
             }
+            # A blank top-level setting is not given, so it must not outrank the one in `params`.
+            arguments["isPercentage"] = read_percent_setting(isPercentage, "isPercentage")
             arguments = merge_params_argument(arguments, params, "manage_alerts")
             arguments = validate_string_params(arguments, ["change_reason"], action=action)
 
@@ -681,8 +691,9 @@ class ToolConfigurationRegistry:
             arguments = preprocess_numeric_parameters(arguments, {'page': int, 'size': int})
 
             # BOOLEAN PREPROCESSING: Convert string boolean parameters to actual boolean values
-            boolean_params = ["dry_run", "enabled", "include_trend", "isPercentage", "period_totals"]
+            boolean_params = ["dry_run", "enabled", "include_trend", "period_totals"]
             arguments = preprocess_boolean_parameters(arguments, boolean_params)
+            arguments = with_percent_settings_read(arguments)
 
             # Remove None values
             arguments = {k: v for k, v in arguments.items() if v is not None}
@@ -2370,7 +2381,7 @@ class ToolConfigurationRegistry:
             control_id: Optional[_JSONScalar] = None,
             control_data: Optional[Union[dict, str]] = None,
             change_reason: Optional[_JSONScalar] = None,
-            parent_department_id: Optional[Union[int, str]] = None,
+            parent_department_id: Optional[Union[StrictInt, str]] = None,
             parent_org_unit_id: Optional[Union[int, str]] = None,
             rule_id: Optional[_JSONScalar] = None,
             include_advisory: Optional[Union[bool, str]] = None,
@@ -2396,8 +2407,10 @@ class ToolConfigurationRegistry:
             changed_by: Optional[_JSONScalar] = None,
             api_key_id: Optional[_JSONScalar] = None,
             subscriber: Optional[_JSONScalar] = None,
-            department_id: Optional[Union[int, str]] = None,
+            department_id: Optional[Union[StrictInt, str]] = None,
             blocked_now_offset: Optional[Union[StrictInt, str]] = None,
+            offset: Optional[Union[StrictInt, str]] = None,
+            direction: Optional[_JSONScalar] = None,
             page: Union[int, str] = 0,
             size: Union[int, str] = 20,
             filters: Optional[Union[dict, str]] = None,
@@ -2437,9 +2450,11 @@ class ToolConfigurationRegistry:
                 "changed_by": changed_by,
                 "api_key_id": api_key_id,
                 "subscriber": subscriber,
-                # Both kept out of string_fields for the reason parent_department_id is.
+                # These three are kept out of string_fields for the reason parent_department_id is.
                 "department_id": department_id,
                 "blocked_now_offset": blocked_now_offset,
+                "offset": offset,
+                "direction": direction,
                 "page": page,
                 "size": size,
                 "filters": filters or {},
@@ -2473,6 +2488,7 @@ class ToolConfigurationRegistry:
                     "band",
                     "sort",
                     "dimension",
+                    "direction",
                 ],
                 action=action if isinstance(action, str) else str(action),
             )

@@ -1028,6 +1028,52 @@ class TestDimensionReportPaging:
         assert "**Time groups analyzed for anomalies:** providers 14, agents 7" in text
 
 
+class TestTooLittleHistory:
+    """Each dimension's entities are counted on that dimension's own report."""
+
+    @pytest.mark.asyncio
+    async def test_a_name_shared_by_two_dimensions_is_counted_on_its_own_report(self, monkeypatch):
+        monkeypatch.delenv("REVENIUM_USE_NEW_ANALYTICS_API", raising=False)
+        client = _ReportsByPath(
+            {
+                "agents-over-time": _six_hour_buckets([20.0] * 7),
+                "cost-metric-by-organization": _six_hour_buckets([140.0]),
+            }
+        )
+
+        result = await EnhancedSpikeAnalyzer(client).analyze_temporal_anomalies(
+            "SEVEN_DAYS", include_dimensions=["agents", "customers"]
+        )
+
+        assert result["entity_history"] == {
+            "agents": {"entities": 1, "unchecked": 0},
+            "customers": {
+                "entities": 1,
+                "unchecked": 1,
+                "reason": "fewer than 3 time buckets in the period",
+            },
+        }
+        assert result["entities_analyzed"] == {"agents": 1, "customers": 1}
+
+    @pytest.mark.asyncio
+    async def test_a_partly_read_report_limits_the_reason_to_the_part_read(self, monkeypatch):
+        monkeypatch.setenv("REVENIUM_USE_NEW_ANALYTICS_API", "true")
+        buckets = _six_hour_buckets([20.0] * 25)
+        for bucket in buckets[:2]:
+            bucket["groups"].append({"groupName": "newcomer", "metrics": [{"metricResult": 5.0}]})
+
+        result = await EnhancedSpikeAnalyzer(
+            FakeReportClient(buckets, page_size=1)
+        ).analyze_temporal_anomalies("SEVEN_DAYS")
+
+        assert "providers" in result["dimensions_incomplete"]
+        assert result["entity_history"]["providers"] == {
+            "entities": 2,
+            "unchecked": 1,
+            "reason": "fewer than 3 time buckets in the part that was read",
+        }
+
+
 class TestDimensionReadCancellation:
     """A read that is cancelled while waiting for a slot leaves no coroutine behind."""
 

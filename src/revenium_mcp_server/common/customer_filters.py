@@ -1,7 +1,7 @@
 """Which filters each customer listing applies, and the text that says so.
 
-The schema in ``json_schema_validator.py`` and the ``get_customers`` help both
-read ``CUSTOMER_FILTERS_DESCRIPTION`` from here, beside the maps it describes.
+``customer_management.py`` reads ``CUSTOMER_FILTERS_DESCRIPTION`` from here, beside
+the maps it describes.
 """
 
 from typing import Any, Dict, List, Tuple

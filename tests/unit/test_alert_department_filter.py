@@ -6,10 +6,8 @@ from unittest.mock import AsyncMock
 from src.revenium_mcp_server.alerts.update_fidelity import (
     ALERT_FILTER_DIMENSIONS,
     DEPARTMENT_ALERT_BUDGET_SHAPE,
-    DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT,
     platform_rule_breach,
 )
-from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, answer, threshold_alert
 
@@ -171,13 +169,6 @@ async def test_the_capabilities_text_states_the_department_filter_limits():
     assert "Enforce a hard stop" in section and "manage_cost_controls" in section
 
 
-def test_the_schema_discovery_says_a_department_filter_counts_sub_departments_unless_told_not_to():
-    department = AlertSchemaDiscovery().get_capabilities()["filter_dimensions"]["DEPARTMENT"]
-
-    assert DEPARTMENT_INCLUDE_DESCENDANTS_DEFAULT in department["example"]
-    assert "counts as true" in department["example"]
-
-
 @pytest.mark.asyncio
 async def test_the_capabilities_text_states_every_limit_the_platform_gate_enforces():
     text = await AlertManagement()._build_enhanced_capabilities_text(None)
@@ -189,14 +180,6 @@ async def test_the_capabilities_text_states_every_limit_the_platform_gate_enforc
     assert "department alert budgets" in section
     assert "Its refusal is shown as is." in section
     assert "does not say whether" not in section
-
-
-def test_the_schema_discovery_names_the_per_person_department_alert():
-    department = AlertSchemaDiscovery().get_capabilities()["filter_dimensions"]["DEPARTMENT"]
-    description = department["description"]
-
-    assert "split per person (groupBy SUBSCRIBER)" in description
-    assert "on its own" in description
 
 
 @pytest.mark.asyncio

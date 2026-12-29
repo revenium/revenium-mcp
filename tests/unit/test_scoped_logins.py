@@ -39,6 +39,7 @@ from src.revenium_mcp_server import tool_error as tool_error_module
 from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from src.revenium_mcp_server.common.called_tool import serving_call_to
 from src.revenium_mcp_server.common.error_handling import ToolError
+from src.revenium_mcp_server.common.scoped_login_answer import SETUP_OVERVIEW_ACTIONS
 from src.revenium_mcp_server.common.team_scope_error import TeamScopeForbiddenError
 from src.revenium_mcp_server.common.tool_execution import standardized_tool_execution
 from src.revenium_mcp_server.common.tool_surface import domain_for
@@ -240,7 +241,11 @@ OPEN_ACTION_ARGUMENTS: Dict[Tuple[str, str], List[Dict[str, Any]]] = {
     ("get_cost_controls", "get_enforcement_events_summary"): [{}],
     ("get_cost_controls", "get_enforcement_events_history"): [{}],
     ("get_cost_controls", "get_enforcement_events_affected"): [{}],
+    ("get_cost_controls", "check_limits"): [{"subscriber": "ash@acme.test"}, {"department_id": 253}],
+    ("get_cost_controls", "get_enforcement_rule_roster"): [{"rule_id": "rule_1"}],
+    ("get_cost_controls", "list_blocked_people"): [{}, {"department_id": 253, "offset": 25}],
     ("get_customers", "get_coding_assistant_billing_settings"): [{"team_id": TEAM}],
+    ("get_customers", "search_directory_people"): [{"query": "ada"}],
     ("system_diagnostics", "get_usage_billing"): [{}],
     ("manage_cost_controls", "create"): [
         {
@@ -266,6 +271,9 @@ OPEN_ACTION_ARGUMENTS: Dict[Tuple[str, str], List[Dict[str, Any]]] = {
     ("get_alerts", "query"): [{"resource_type": "anomalies"}, {"resource_type": "alerts"}],
     ("get_alerts", "get_status"): [{}],
     ("get_alerts", "get_changes_summary"): [{"anomaly_id": "an_1"}],
+    ("get_alerts", "get_budget_portfolio"): [{}],
+    ("get_alerts", "get_budget_progress"): [{"anomaly_id": "an_1"}],
+    ("get_slack", "list_configurations"): [{}],
     ("get_business_analytics", "get_user_costs"): [
         {"period": "SEVEN_DAYS"},
         {
@@ -295,8 +303,9 @@ OPEN_CALLS = [
 def closed_lookups_the_answer_states(tool: str, action: str, arguments: Dict[str, Any]) -> Sent:
     """The closed requests an open action attempts and names in its answer as not available.
 
-    An anomaly's Slack channels are read from the Slack configurations, which the
-    platform closes to a Department Admin; the anomaly itself is open to them.
+    An anomaly's Slack channels are read one configuration at a time
+    (GET /configurations/slack/{id}), which the platform closes to a Department
+    Admin although it opens the list; the anomaly itself is open to them.
     """
     if (tool, action, arguments.get("resource_type")) == ("get_alerts", "get", "anomalies"):
         return [SLACK_LOOKUP]
@@ -422,7 +431,8 @@ async def test_a_department_admin_sees_an_anomaly_with_its_slack_channels_stated
     assert "Engineering budget" in text
     assert (
         f"Configuration ID: {SLACK_CONFIGURATION} (channel details are not available "
-        "to a Department Admin login)"
+        "to a Department Admin login; get_slack(action='list_configurations') lists each "
+        "configuration's workspace and channel)"
     ) in text
     assert "Details unavailable" not in text
     assert "incomplete" not in text
@@ -484,6 +494,557 @@ async def test_a_member_is_refused_the_department_admin_alert_reads_without_send
 
     assert f"get_alerts(action='{action}') is not available to a Member login" in message
     assert [request for request in platform.sent if refuses_request(MEMBER, *request)] == []
+
+
+ROSTER = f"{API}/ai/enforcement-rules/{TEAM}/roster"
+BLOCKED_PEOPLE = f"{API}/ai/enforcement-rules/{TEAM}/blocked-people"
+PEOPLE_SEARCH = f"{API}/directory/persons/search"
+BUDGET_PORTFOLIO = f"{API}/ai/alerts/budgets/portfolio"
+BUDGET_PROGRESS = f"{API}/ai/alerts/an_1/budget/progress"
+SLACK_LIST = f"{API}/configurations/slack"
+COVERAGE = f"{API}/ai/enforcement-rules/{TEAM}/coverage"
+
+MOBILE = {"id": 253, "name": "Mobile", "path": [{"id": 253, "name": "Mobile"}]}
+MOBILE_CAP = {
+    "ruleId": "r_mobile",
+    "name": "Mobile monthly cap",
+    "kind": "DEPARTMENT",
+    "metricType": "TOTAL_COST",
+    "limit": 500,
+    "used": 512.0,
+    "periodType": "MONTHLY",
+    "windowEnd": "2027-01-01T00:00:00Z",
+    "callCondition": {"scope": "ALL_CALLS", "filters": []},
+}
+BLOCKED_IN_YOUR_DEPARTMENTS = {
+    "status": "COMPUTED",
+    "notComputed": [],
+    "notComputedReason": None,
+    "asOf": "2026-12-21T09:00:00Z",
+    "covers": "YOUR_DEPARTMENTS",
+    "department": None,
+    "peopleInView": 12,
+    "blockingEveryone": [],
+    "uncountedBudgets": [],
+    "count": 1,
+    "hiddenCount": 0,
+    "limit": 25,
+    "offset": 0,
+    "nextOffset": None,
+    "people": [
+        {
+            "key": "ash@acme.test",
+            "label": "Ash Kim",
+            "email": "ash@acme.test",
+            "inDirectory": True,
+            "department": MOBILE,
+            "blockedBy": [MOBILE_CAP],
+        }
+    ],
+}
+MOBILE_PROGRESS = {
+    "alertId": "an_1",
+    "name": "Mobile monthly alert",
+    "metricType": "TOTAL_COST",
+    "currentValue": 120.0,
+    "threshold": 500.0,
+}
+SLACK_CHANNELS_A_DEPARTMENT_ADMIN_SEES = {
+    "_embedded": {
+        "slackConfigurations": [
+            {
+                "id": SLACK_CONFIGURATION,
+                "label": "Mobile alerts",
+                "name": "Mobile alerts",
+                "teamName": "Acme",
+                "channelId": "C01",
+                "channelName": "#mobile-alerts",
+            }
+        ]
+    },
+    "page": {"size": 20, "totalElements": 1, "totalPages": 1, "number": 0},
+}
+
+DEPARTMENT_ADMIN_READS = [
+    (
+        "get_cost_controls",
+        "get_enforcement_rule_roster",
+        {"rule_id": "rule_1"},
+        ("GET", ROSTER),
+        {
+            "ruleId": "rule_1",
+            "dimension": "SUBSCRIBER",
+            "rows": [{"key": "ash@acme.test", "label": "Ash Kim", "band": "BLOCKED", "checked": True}],
+            "total": 1,
+            "blockedCount": 1,
+            "warnedCount": 0,
+            "underCount": 0,
+        },
+        "Roster for rule rule_1 (SUBSCRIBER): 1 row(s) of 1 matching; over the people and departments you may "
+        "see, 1 blocked, 0 warned, 0 under.",
+    ),
+    (
+        "get_cost_controls",
+        "list_blocked_people",
+        {},
+        ("GET", BLOCKED_PEOPLE),
+        BLOCKED_IN_YOUR_DEPARTMENTS,
+        '- "Ash Kim" (ash@acme.test), department "Mobile": "Mobile monthly cap"',
+    ),
+    (
+        "get_customers",
+        "search_directory_people",
+        {"query": "ash"},
+        ("POST", PEOPLE_SEARCH),
+        [{"email": "ash@acme.test", "displayName": "Ash Kim", "department": "Mobile"}],
+        "ash@acme.test",
+    ),
+    (
+        "get_alerts",
+        "get_budget_portfolio",
+        {},
+        ("GET", BUDGET_PORTFOLIO),
+        {
+            "_embedded": {"budgetPortfolioItemResourceList": [MOBILE_PROGRESS]},
+            "page": {"size": 20, "totalElements": 1, "totalPages": 1, "number": 0},
+        },
+        "Mobile monthly alert (`an_1`)",
+    ),
+    (
+        "get_alerts",
+        "get_budget_progress",
+        {"anomaly_id": "an_1"},
+        ("GET", BUDGET_PROGRESS),
+        MOBILE_PROGRESS,
+        "Mobile monthly alert",
+    ),
+    (
+        "get_slack",
+        "list_configurations",
+        {},
+        ("GET", SLACK_LIST),
+        SLACK_CHANNELS_A_DEPARTMENT_ADMIN_SEES,
+        "**Channel:** #mobile-alerts",
+    ),
+]
+DEPARTMENT_ADMIN_READ_IDS = [action for _, action, *_ in DEPARTMENT_ADMIN_READS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, action, arguments, request_sent, body, rendered", DEPARTMENT_ADMIN_READS, ids=DEPARTMENT_ADMIN_READ_IDS
+)
+async def test_a_department_admin_is_answered_the_reads_the_platform_opens_to_them(
+    platform, tool, action, arguments, request_sent, body, rendered
+):
+    platform.answers_in_turn[request_sent[1]] = [(200, body)]
+
+    text = await call_as(platform, DEPARTMENT_ADMIN, tool, action, **arguments)
+
+    assert request_sent in platform.sent
+    assert platform.closed_attempts(DEPARTMENT_ADMIN) == []
+    assert rendered in text
+    assert "not available" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_is_told_who_is_blocked_in_their_departments(platform):
+    platform.answers_in_turn[BLOCKED_PEOPLE] = [(200, BLOCKED_IN_YOUR_DEPARTMENTS)]
+
+    text = await call_as(platform, DEPARTMENT_ADMIN, "get_cost_controls", "list_blocked_people")
+
+    assert platform.sent == [("GET", BLOCKED_PEOPLE)]
+    assert text.splitlines()[0].startswith("Blocked right now across your departments: 1 person counted one by one")
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_sees_the_slack_channels_without_fields_or_actions_withheld_from_them(platform):
+    platform.answers_in_turn[SLACK_LIST] = [(200, SLACK_CHANNELS_A_DEPARTMENT_ADMIN_SEES)]
+
+    text = await call_as(platform, DEPARTMENT_ADMIN, "get_slack", "list_configurations")
+
+    assert "#mobile-alerts" in text
+    for withheld in ("Created", "get_configuration", "set_default_configuration"):
+        assert withheld not in text
+
+
+@pytest.mark.asyncio
+async def test_a_whole_team_caller_still_sees_the_slack_detail_actions(platform):
+    platform.answers_in_turn[SLACK_LIST] = [(200, SLACK_CHANNELS_A_DEPARTMENT_ADMIN_SEES)]
+
+    text = await call_as(platform, None, "get_slack", "list_configurations")
+
+    assert "get_slack(action='get_configuration', config_id='CONFIG_ID')" in text
+    assert "manage_slack(action='set_default_configuration', config_id='CONFIG_ID')" in text
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_finding_nobody_is_told_only_their_departments_were_searched(platform):
+    platform.answers_in_turn[PEOPLE_SEARCH] = [(200, [])]
+
+    text = await call_as(platform, DEPARTMENT_ADMIN, "get_customers", "search_directory_people", query="zed")
+
+    assert (
+        'No active person whose primary department is one you administer has an email, name or last name '
+        'starting with "zed".'
+    ) in text
+    assert "No active person in the directory" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_finding_someone_is_told_the_search_covers_their_departments(platform):
+    platform.answers_in_turn[PEOPLE_SEARCH] = [(200, [{"email": "ash@acme.test", "displayName": "Ash Kim"}])]
+
+    text = await call_as(platform, DEPARTMENT_ADMIN, "get_customers", "search_directory_people", query="ash")
+
+    assert "As a Department Admin you find only people whose primary department is one you administer." in text
+
+
+@pytest.mark.asyncio
+async def test_a_whole_team_caller_finding_nobody_is_told_nobody_in_the_directory_matches(platform):
+    platform.answers_in_turn[PEOPLE_SEARCH] = [(200, [])]
+
+    text = await call_as(platform, None, "get_customers", "search_directory_people", query="zed")
+
+    assert 'No active person in the directory has an email, name or last name starting with "zed".' in text
+    assert "you administer" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_whose_team_is_not_found_is_not_sent_to_a_team_listing_they_cannot_run(platform):
+    platform.answers_in_turn[PEOPLE_SEARCH] = [(404, {"status": 404, "message": "Team not found"})]
+
+    message = await refusal_as(
+        platform, DEPARTMENT_ADMIN, "get_customers", "search_directory_people", query="ash", team_id="t_other"
+    )
+
+    assert message.startswith("Team not found: t_other")
+    assert "list(resource_type='teams')" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_department_admins_roster_404_names_a_budget_whose_figures_are_not_theirs(platform):
+    platform.answers_in_turn[ROSTER] = [(404, {"status": 404, "message": "Not found"})]
+
+    message = await refusal_as(platform, DEPARTMENT_ADMIN, "get_cost_controls", "get_enforcement_rule_roster", rule_id="rule_1")
+
+    assert message.startswith("No roster for rule rule_1")
+    assert "figures are not yours to see" in message
+
+
+@pytest.mark.asyncio
+async def test_a_department_admins_empty_portfolio_covers_their_budgets_and_suggests_no_alert_write(platform):
+    platform.answers_in_turn[BUDGET_PORTFOLIO] = [
+        (200, {"page": {"size": 20, "totalElements": 0, "totalPages": 0, "number": 0}})
+    ]
+
+    text = await call_as(platform, DEPARTMENT_ADMIN, "get_alerts", "get_budget_portfolio")
+
+    assert "No budget alerts you can read" in text
+    assert "create_cumulative_usage_alert" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_whole_team_callers_empty_portfolio_still_suggests_creating_a_budget_alert(platform):
+    platform.answers_in_turn[BUDGET_PORTFOLIO] = [
+        (200, {"page": {"size": 20, "totalElements": 0, "totalPages": 0, "number": 0}})
+    ]
+
+    text = await call_as(platform, None, "get_alerts", "get_budget_portfolio")
+
+    assert "create_cumulative_usage_alert(...)" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("argument", [{"department_id": 253}, {"blocked_now_offset": 25}])
+async def test_a_member_sending_a_subject_to_an_open_read_is_not_pointed_at_the_list_closed_to_them(platform, argument):
+    message = await refusal_as(platform, MEMBER, "get_cost_controls", "get_enforcement_rules", **argument)
+
+    assert "call list_blocked_people" not in message
+    assert "call check_limits" in message
+    assert platform.sent == []
+
+
+UNKNOWN_DEPARTMENT = {"status": 404, "message": "Department not found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login, action, arguments, path",
+    [
+        (MEMBER, "check_limits", {"department_id": 999}, COVERAGE),
+        (DEPARTMENT_ADMIN, "check_limits", {"department_id": 999}, COVERAGE),
+        (DEPARTMENT_ADMIN, "list_blocked_people", {"department_id": 999}, BLOCKED_PEOPLE),
+    ],
+)
+async def test_a_scoped_login_naming_an_unknown_department_is_not_sent_to_list_departments(
+    platform, login, action, arguments, path
+):
+    platform.answers_in_turn[path] = [(404, UNKNOWN_DEPARTMENT)]
+
+    message = await refusal_as(platform, login, "get_cost_controls", action, **arguments)
+
+    assert message.startswith("No department 999 on this team")
+    assert "list_departments" not in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["check_limits", "list_blocked_people"])
+async def test_a_department_admin_sending_a_department_id_that_is_not_a_number_is_not_sent_to_list_departments(
+    platform, action
+):
+    message = await refusal_as(platform, DEPARTMENT_ADMIN, "get_cost_controls", action, department_id="mobile")
+
+    assert "must be a numeric department id" in message
+    assert "list_departments" not in message
+    assert platform.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_whole_team_caller_naming_an_unknown_department_is_still_sent_to_list_departments(platform):
+    platform.answers_in_turn[COVERAGE] = [(404, UNKNOWN_DEPARTMENT)]
+
+    with pytest.raises(ToolError) as refused:
+        await call_as(platform, None, "get_cost_controls", "check_limits", department_id=999)
+
+    assert "get_customers(action='list_departments')" in str(refused.value.suggestions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool, action, arguments", [(tool, action, arguments) for tool, action, arguments, *_ in DEPARTMENT_ADMIN_READS],
+    ids=DEPARTMENT_ADMIN_READ_IDS,
+)
+async def test_a_member_is_refused_the_department_admin_reads_before_anything_is_sent(
+    platform, tool, action, arguments
+):
+    message = await refusal_as(platform, MEMBER, tool, action, **arguments)
+
+    assert f"{tool}(action='{action}') is not available to a Member login" in message
+    assert platform.sent == []
+
+
+SLACK_SETUP_READS = [
+    "check_new_configurations",
+    "detect_and_recommend",
+    "first_time_guidance",
+    "guided_setup",
+    "refresh_configurations",
+    "setup_status",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", SLACK_SETUP_READS)
+async def test_a_department_admin_is_refused_the_slack_setup_reads_though_they_read_only_the_open_list(
+    platform, action
+):
+    message = await refusal_as(platform, DEPARTMENT_ADMIN, "get_slack", action)
+
+    assert f"get_slack(action='{action}') is not available to a Department Admin login" in message
+    assert platform.sent == []
+
+
+def _reads_not_open_to(login: ScopedLogin) -> List[Tuple[str, str]]:
+    import asyncio
+
+    from src.revenium_mcp_server.common.tool_surface import TOOL_DOMAINS, ToolSide
+
+    reads = []
+    for domain in TOOL_DOMAINS:
+        actions = asyncio.run(get_tool_class(domain.key)()._get_supported_actions())
+        reads += [
+            (domain.read_name, action)
+            for action in actions
+            if domain.serving_side(action) is ToolSide.READ
+            and action not in ACTIONS_OPEN_TO[login].get(domain.read_name, ())
+        ]
+    return reads
+
+
+UNLISTED_READS = [(login, tool, action) for login in (MEMBER, DEPARTMENT_ADMIN) for tool, action in _reads_not_open_to(login)]
+IDS_A_READ_MAY_NEED = {
+    "control_id": "cc_1",
+    "anomaly_id": "an_1",
+    "alert_id": "al_1",
+    "config_id": SLACK_CONFIGURATION,
+    "rule_id": "rule_1",
+}
+
+
+# The arguments without which a closed read stops on its own validation before any request,
+# so neither set above would reach the login guard.
+ARGUMENTS_A_CLOSED_READ_NEEDS: Dict[Tuple[str, str], Dict[str, Any]] = {
+    ("get_cost_controls", "list_changes"): {"control_id": "cc_1"},
+    ("get_cost_controls", "list_control_changes"): {
+        "since": "2026-12-01T00:00:00Z",
+        "until": "2026-12-08T00:00:00Z",
+    },
+    ("get_cost_controls", "preview_department_group"): {"parent_department_id": 7},
+    ("get_alerts", "list_changes"): {"anomaly_id": "an_1"},
+}
+
+
+def _arguments_to_try(tool: str, action: str) -> List[Dict[str, Any]]:
+    needed = ARGUMENTS_A_CLOSED_READ_NEEDS.get((tool, action))
+    return [{}, IDS_A_READ_MAY_NEED, *([needed] if needed else [])]
+
+
+async def _sends_for_a_whole_team_caller(platform: FakePlatform, tool: str, action: str, arguments: Dict[str, Any]) -> bool:
+    try:
+        await call_as(platform, None, tool, action, **arguments)
+    except Exception:
+        pass
+    return bool(platform.sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login, tool, action", UNLISTED_READS, ids=[f"{login.name}-{tool}-{action}" for login, tool, action in UNLISTED_READS]
+)
+async def test_a_read_not_open_to_the_login_sends_nothing_to_the_platform(platform, login, tool, action):
+    """Where a whole-team caller's call with the same arguments sends a request, the login guard refuses it.
+
+    The scoped call runs first, so nothing the whole-team call caches can spare it a request.
+    """
+    expected = (
+        f"signed in to Revenium as a {login.value}"
+        if (tool, action) in SETUP_OVERVIEW_ACTIONS
+        else f"is not available to a {login.value} login"
+    )
+    for arguments in _arguments_to_try(tool, action):
+        try:
+            answer = await call_as(platform, login, tool, action, **arguments)
+        except Exception as failure:
+            answer = getattr(failure, "message", str(failure))
+        assert platform.sent == [], f"{tool}(action='{action}') sent {platform.sent} for a {login.value} login"
+        if await _sends_for_a_whole_team_caller(platform, tool, action, arguments):
+            assert expected in answer, f"{tool}(action='{action}'): {answer}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool, action", sorted(ARGUMENTS_A_CLOSED_READ_NEEDS))
+async def test_the_arguments_a_closed_read_needs_take_it_to_the_platform(platform, tool, action):
+    assert await _sends_for_a_whole_team_caller(platform, tool, action, ARGUMENTS_A_CLOSED_READ_NEEDS[(tool, action)])
+
+
+def _coverage_of(subscriber: str) -> Dict[str, Any]:
+    return {
+        "subject": {"query": subscriber, "department": None, "notes": []},
+        "verdict": {"state": "BLOCKED", "unreadRuleCount": 0, "blockingRules": [{"ruleName": "Own cap"}]},
+        "stack": [],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("login", [MEMBER, DEPARTMENT_ADMIN])
+async def test_a_scoped_login_checking_limits_gets_the_platforms_answer(platform, login):
+    platform.answers_in_turn[COVERAGE] = [(200, _coverage_of("ash@acme.test"))]
+
+    text = await call_as(platform, login, "get_cost_controls", "check_limits", subscriber="ash@acme.test")
+
+    assert platform.sent == [("GET", COVERAGE)]
+    assert "Check limits for ash@acme.test (person)" in text
+    assert "1. Own cap" in text
+    assert "not available" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_member_naming_someone_else_is_answered_about_themselves_and_told_so(platform):
+    platform.answers_in_turn[COVERAGE] = [(200, _coverage_of("ash@acme.test"))]
+
+    text = await call_as(platform, MEMBER, "get_cost_controls", "check_limits", subscriber="bo@acme.test")
+
+    assert platform.sent == [("GET", COVERAGE)]
+    assert "Check limits for ash@acme.test (person)" in text
+    assert "Answered for ash@acme.test, not for the requested bo@acme.test." in text
+
+
+@pytest.mark.asyncio
+async def test_a_member_checking_a_department_gets_the_platforms_refusal(platform):
+    platform.refused_paths[COVERAGE] = {"status": 403, "message": "Outside your departments"}
+
+    message = await refusal_as(platform, MEMBER, "get_cost_controls", "check_limits", department_id=253)
+
+    assert "Outside your departments" in message
+    assert "is not available to a Member login" not in message
+    assert platform.sent == [("GET", COVERAGE)]
+
+
+FEATURE_GATE_REFUSAL = {
+    "timestamp": "2026-12-21T09:00:00Z",
+    "status": 403,
+    "error": "403 FORBIDDEN",
+    "message": "Feature not available",
+    "path": "/profitstream/v2/api/ai/enforcement-rules/a91XJp/coverage",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login, tool, action, arguments, path, answer",
+    [
+        (MEMBER, "get_cost_controls", "check_limits", {"subscriber": "ash@acme.test"}, COVERAGE,
+         "Check limits is off for this team"),
+        (DEPARTMENT_ADMIN, "get_cost_controls", "list_blocked_people", {}, BLOCKED_PEOPLE,
+         "Check limits is off for this team"),
+        (DEPARTMENT_ADMIN, "get_customers", "search_directory_people", {"query": "ash"}, PEOPLE_SEARCH,
+         "Check limits is off for this team, and the people search is part of it"),
+    ],
+    ids=["member-check-limits", "department-admin-blocked-people", "department-admin-people-search"],
+)
+async def test_a_scoped_login_on_a_team_with_check_limits_off_is_told_so(
+    platform, login, tool, action, arguments, path, answer
+):
+    platform.answers_in_turn[path] = [(403, FEATURE_GATE_REFUSAL)]
+
+    message = await refusal_as(platform, login, tool, action, **arguments)
+
+    assert message.startswith(answer)
+    assert "may not exist" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_is_refused_progress_for_several_alerts_at_once_before_sending(platform):
+    message = await refusal_as(
+        platform, DEPARTMENT_ADMIN, "get_alerts", "get_budget_progress", anomaly_ids=["an_1", "an_2"]
+    )
+
+    assert message.startswith(
+        "get_alerts(action='get_budget_progress') with anomaly_ids is not available to a Department Admin login."
+    )
+    assert platform.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_department_admin_sending_an_empty_anomaly_ids_beside_one_anomaly_id_reads_that_budget(platform):
+    platform.answers_in_turn[BUDGET_PROGRESS] = [(200, MOBILE_PROGRESS)]
+
+    text = await call_as(
+        platform, DEPARTMENT_ADMIN, "get_alerts", "get_budget_progress", anomaly_id="an_1", anomaly_ids=[]
+    )
+
+    assert platform.sent == [("GET", BUDGET_PROGRESS)]
+    assert "Mobile monthly alert" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action, arguments",
+    [
+        ("create", {"resource_type": "anomalies", "anomaly_data": {"name": "Mobile spend", "alertType": "THRESHOLD"}}),
+        ("update", {"anomaly_id": "an_1", "anomaly_data": {"name": "Mobile spend"}}),
+        ("delete", {"anomaly_id": "an_1"}),
+        ("reset_budget", {"anomaly_id": "an_1"}),
+    ],
+)
+async def test_a_department_admin_is_refused_the_alert_writes_the_platform_opens_but_this_server_does_not(
+    platform, action, arguments
+):
+    message = await refusal_as(platform, DEPARTMENT_ADMIN, "manage_alerts", action, **arguments)
+
+    assert f"manage_alerts(action='{action}') is not available to a Department Admin login" in message
+    assert platform.sent == []
 
 
 USAGE_BY_USER = {
@@ -685,13 +1246,13 @@ async def test_a_department_admin_refusal_lists_their_writes_and_points_to_my_de
     "tool, action, arguments",
     [
         ("get_cost_controls", "list_changes", {"control_id": "cc_1"}),
-        ("get_cost_controls", "get_enforcement_rule_roster", {"rule_id": "rule_1"}),
         ("get_cost_controls", "preview_department_group", {"parent_department_id": 7}),
-        ("get_alerts", "get_budget_portfolio", {}),
+        ("get_alerts", "search_provider_api_keys", {}),
         ("get_business_analytics", "get_cost_summary", {"period": "SEVEN_DAYS"}),
         ("get_business_analytics", "list_skills", {}),
         ("get_customers", "get_pr_health_settings", {"team_id": TEAM}),
-        ("get_slack", "list_configurations", {}),
+        ("get_customers", "list_departments", {}),
+        ("get_slack", "get_configuration", {"config_id": SLACK_CONFIGURATION}),
         ("get_products", "list", {}),
     ],
 )
@@ -729,6 +1290,50 @@ async def test_a_platform_refusal_of_an_open_action_is_not_reported_as_a_missing
     assert "not found" not in message.lower()
     assert "API key" not in message
     assert f"{APP}/my-department" in message
+
+
+OPEN_ACTIONS_BY_ID = [
+    (MEMBER, "get_cost_controls", "get", {"control_id": "cc_9"}, f"{API}/ai/cost-controls/cc_9"),
+    (DEPARTMENT_ADMIN, "get_cost_controls", "get", {"control_id": "cc_9"}, f"{API}/ai/cost-controls/cc_9"),
+    (
+        DEPARTMENT_ADMIN,
+        "manage_cost_controls",
+        "update",
+        {"control_id": "cc_9", "control_data": {"hardLimit": 5}},
+        f"{API}/ai/cost-controls/cc_9",
+    ),
+    (DEPARTMENT_ADMIN, "manage_cost_controls", "delete", {"control_id": "cc_9"}, f"{API}/ai/cost-controls/cc_9"),
+    (
+        DEPARTMENT_ADMIN,
+        "get_alerts",
+        "get",
+        {"resource_type": "anomalies", "anomaly_id": "an_9"},
+        f"{API}/sources/ai/anomaly/an_9",
+    ),
+    (DEPARTMENT_ADMIN, "get_alerts", "get", {"resource_type": "alerts", "alert_id": "al_9"}, f"{API}/sources/ai/alert/al_9"),
+    (DEPARTMENT_ADMIN, "get_alerts", "get_budget_progress", {"anomaly_id": "an_1"}, BUDGET_PROGRESS),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "login, tool, action, arguments, path",
+    OPEN_ACTIONS_BY_ID,
+    ids=[f"{login.name}-{tool}-{action}-{index}" for index, (login, tool, action, *_) in enumerate(OPEN_ACTIONS_BY_ID)],
+)
+async def test_a_feature_gate_on_an_open_action_by_id_says_the_feature_is_off_not_that_the_record_is_missing(
+    platform, login, tool, action, arguments, path
+):
+    platform.answers_in_turn[path] = [(403, FEATURE_GATE_REFUSAL)]
+
+    message = await refusal_as(platform, login, tool, action, **arguments)
+
+    assert message.startswith(
+        f"Revenium did not answer {tool}(action='{action}') for your {login.value} login: a feature it "
+        "needs is off for this team (HTTP 403: Feature not available)."
+    )
+    assert "not found" not in message.lower()
+    assert "may not exist" not in message
 
 
 @pytest.mark.asyncio
@@ -997,3 +1602,14 @@ def test_every_summary_subject_the_tool_sends_is_closed_to_scoped_logins():
     assert closed_arguments("get_cost_controls", "get_enforcement_events_summary", every_subject_sent) == list(
         SUMMARY_SUBJECT_ARGUMENTS
     )
+
+
+def test_the_people_search_help_says_what_each_scoped_login_gets():
+    from src.revenium_mcp_server.tools_decomposed.directory_people import DIRECTORY_SEARCH_ACCESS_NOTE
+
+    assert "search_directory_people" in ACTIONS_OPEN_TO[DEPARTMENT_ADMIN]["get_customers"]
+    assert "search_directory_people" not in ACTIONS_OPEN_TO[MEMBER]["get_customers"]
+    assert "a Department Admin finds only people whose primary department is one they administer" in (
+        DIRECTORY_SEARCH_ACCESS_NOTE
+    )
+    assert "a Member login is refused before anything is sent" in DIRECTORY_SEARCH_ACCESS_NOTE

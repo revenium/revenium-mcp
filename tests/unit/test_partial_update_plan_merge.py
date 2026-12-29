@@ -117,7 +117,7 @@ class TestPlanWithoutTiersIsRefused:
         config = UpdateConfigs.create_products_config(client)
         with pytest.raises(ToolError) as refusal:
             await PartialUpdateHandler().update_with_merge(
-                "prod_1", {"plan": {"charge": 10}}, config
+                "prod_1", {"plan": {"name": "renamed"}}, config
             )
         assert "the product currently has no pricing tier" in refusal.value.message
         assert "would remove every pricing tier" not in refusal.value.message
@@ -229,3 +229,114 @@ class TestPlanChangeWithAFlatOnlyTierIsRefused:
         flat_priced = {**FLAT_ONLY_TIER, "unitAmount": 0}
         client = await _update_product(FLAT_ONLY_PRODUCT, {"plan": {"tiers": [flat_priced]}})
         assert client.sent["plan"]["tiers"] == [flat_priced]
+
+
+CHARGE_ONLY_PRODUCT = {
+    **STORED_PRODUCT,
+    "plan": {
+        "name": "Premium API access plan",
+        "type": "SUBSCRIPTION",
+        "currency": "USD",
+        "period": "MONTH",
+        "charge": 99,
+        "tiers": [],
+    },
+}
+
+
+class TestAPlanPricedByItsCharge:
+    """BACK-7684: a plan priced by its recurring charge has a positive charge, a billing period and no tiers."""
+
+    @pytest.mark.parametrize(
+        "change",
+        [{"charge": 120}, {"period": "YEAR", "charge": 990}, {"currency": "EUR"}, {"name": "Pro"}],
+        ids=["charge", "period", "currency", "name"],
+    )
+    @pytest.mark.asyncio
+    async def test_its_plan_can_be_updated(self, change):
+        client = await _update_product(CHARGE_ONLY_PRODUCT, {"plan": change})
+
+        ((_, body),) = client.put_bodies
+        assert body["plan"]["tiers"] == []
+        for field, value in change.items():
+            assert body["plan"][field] == value
+
+    @pytest.mark.asyncio
+    async def test_setting_a_charge_prices_a_tierless_plan(self):
+        stored = {**STORED_PRODUCT, "plan": {"name": "bare", "type": "SUBSCRIPTION", "period": "MONTH"}}
+
+        client = await _update_product(stored, {"plan": {"charge": 10}})
+
+        ((_, body),) = client.put_bodies
+        assert body["plan"]["charge"] == 10
+
+    @pytest.mark.asyncio
+    async def test_a_zero_charge_does_not_price_a_plan_whose_tiers_are_removed(self):
+        client = RecordingClient(STORED_PRODUCT)
+        config = UpdateConfigs.create_products_config(client)
+        with pytest.raises(ToolError):
+            await PartialUpdateHandler().update_with_merge(
+                "prod_1", {"plan": {"tiers": [], "charge": 0}}, config
+            )
+        assert client.put_bodies == []
+
+    @pytest.mark.parametrize("period", [None, "absent"], ids=["null", "missing"])
+    @pytest.mark.asyncio
+    async def test_a_charge_without_a_billing_period_does_not_price_a_tierless_plan(self, period):
+        plan = {"name": "bare", "type": "SUBSCRIPTION"}
+        if period != "absent":
+            plan["period"] = period
+        client = RecordingClient({**STORED_PRODUCT, "plan": plan})
+        config = UpdateConfigs.create_products_config(client)
+        with pytest.raises(ToolError):
+            await PartialUpdateHandler().update_with_merge("prod_1", {"plan": {"charge": 10}}, config)
+        assert client.put_bodies == []
+
+    @pytest.mark.asyncio
+    async def test_a_stored_charge_does_not_let_an_update_empty_the_tiers(self):
+        stored = {**STORED_PRODUCT, "plan": {**STORED_PRODUCT["plan"], "charge": 10}}
+        client = RecordingClient(stored)
+        config = UpdateConfigs.create_products_config(client)
+        with pytest.raises(ToolError) as refusal:
+            await PartialUpdateHandler().update_with_merge(
+                "prod_1", {"plan": {"tiers": []}}, config
+            )
+        assert "would remove every pricing tier" in refusal.value.message
+        assert client.put_bodies == []
+
+    @pytest.mark.asyncio
+    async def test_emptying_the_tiers_with_a_positive_charge_in_the_same_plan_prices_it_by_that_charge(self):
+        client = await _update_product(STORED_PRODUCT, {"plan": {"tiers": [], "charge": 99}})
+
+        ((_, body),) = client.put_bodies
+        assert body["plan"]["tiers"] == []
+        assert body["plan"]["charge"] == 99
+
+    @pytest.mark.asyncio
+    async def test_a_charge_on_a_none_period_does_not_price_a_tierless_plan(self):
+        client = RecordingClient(CHARGE_ONLY_PRODUCT)
+        config = UpdateConfigs.create_products_config(client)
+        with pytest.raises(ToolError):
+            await PartialUpdateHandler().update_with_merge(
+                "prod_1", {"plan": {"period": "NONE"}}, config
+            )
+        assert client.put_bodies == []
+
+    @pytest.mark.asyncio
+    async def test_the_refusal_offers_a_positive_charge_as_well_as_a_tier(self):
+        stored = {**STORED_PRODUCT, "plan": {"name": "bare", "type": "SUBSCRIPTION"}}
+        for change in ({"name": "renamed"}, {"charge": 0}):
+            client = RecordingClient(stored)
+            config = UpdateConfigs.create_products_config(client)
+            with pytest.raises(ToolError) as refusal:
+                await PartialUpdateHandler().update_with_merge("prod_1", {"plan": change}, config)
+            assert "positive plan.charge" in refusal.value.message
+            assert any("plan.charge" in hint for hint in refusal.value.suggestions)
+
+    @pytest.mark.asyncio
+    async def test_removing_every_tier_is_refused_with_a_charge_offered_too(self):
+        client = RecordingClient(STORED_PRODUCT)
+        config = UpdateConfigs.create_products_config(client)
+        with pytest.raises(ToolError) as refusal:
+            await PartialUpdateHandler().update_with_merge("prod_1", {"plan": {"tiers": []}}, config)
+        assert any("plan.charge" in hint for hint in refusal.value.suggestions)

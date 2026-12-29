@@ -6013,19 +6013,14 @@ class TestCustomerHelpIsTrue:
         from src.revenium_mcp_server.capability_manager.discovery import (
             CapabilityDiscovery,
         )
-        from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
         from src.revenium_mcp_server.schema_discovery import CustomerSchemaDiscovery
 
         discovery = CapabilityDiscovery.__new__(CapabilityDiscovery)
         discovered = await CapabilityDiscovery._discover_customer_capabilities(discovery)
         schema_capabilities = CustomerSchemaDiscovery().get_customer_capabilities()
-        schema = JSONSchemaValidator()._build_customers_schema()
 
         assert "relationships" not in discovered["resource_types"]
         assert "relationships" not in schema_capabilities["resource_types"]
-        assert "relationships" not in (
-            schema["properties"]["resource_type"]["enum"]
-        )
 
     def test_tool_description_does_not_call_users_platform_admins(self):
         assert "platform admins" not in CustomerManagement.tool_description

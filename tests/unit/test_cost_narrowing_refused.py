@@ -243,6 +243,32 @@ class TestDispatchCostActionsRefuseNarrowingTheyDoNotRead:
         assert "Nothing was read" in text
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "action, arguments", [("list_skills", {}), ("get_skill", {"skill_id": "JMwX9g4"})]
+    )
+    @pytest.mark.parametrize(
+        "dates",
+        [
+            {"start_date": "2026-09-01"},
+            {"end_date": "2026-09-30"},
+            {"start_date": "2026-09-01", "end_date": "2026-09-30"},
+            {"start_date": "2026-09-01", "period": "THIRTY_DAYS"},
+        ],
+        ids=["start", "end", "both", "start_with_a_period"],
+    )
+    async def test_the_skill_reads_refuse_dates_they_cannot_apply(
+        self, tool, action, arguments, dates
+    ):
+        with pytest.raises(ToolError) as refusal:
+            await tool.handle_action(action, {**arguments, **dates})
+
+        tool.get_client.assert_not_awaited()
+        assert refusal.value.field == next(iter(dates))
+        assert f"{action} does not take {next(iter(dates))}" in refusal.value.message
+        assert "Nothing was read" in refusal.value.message
+        assert "pass period, one of: HOUR" in refusal.value.suggestions[0]
+
+    @pytest.mark.asyncio
     async def test_refusal_names_the_reports_that_apply_filters(self, tool):
         text = await _refusal(
             tool.handle_action(

@@ -566,11 +566,6 @@ class AlertManager:
             if webhook_configs:
                 result_text += f"\n  • Webhooks: {len(webhook_configs)} configured"
 
-        # Add percentage flag if relevant
-        is_percentage = alert.get("isPercentage", False)
-        if is_percentage:
-            result_text += "\n\n**Note:** Threshold is configured as a percentage value"
-
         # Add trigger persistence duration if available
         trigger_duration = alert.get("triggerAfterPersistsDuration")
         if trigger_duration:

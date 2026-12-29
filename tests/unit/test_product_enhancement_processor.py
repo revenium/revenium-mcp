@@ -1,8 +1,6 @@
 """Unit tests for ProductEnhancementProcessor and ProductValidator.get_examples.
 
 Covers:
-- ProductEnhancementProcessor._validate_setup_fee_configuration (fee types, amount bounds)
-- ProductEnhancementProcessor._generate_setup_fee_suggestions (high/low fee detection)
 - ProductEnhancementProcessor._handle_ambiguous_pricing (clarification response)
 - ProductEnhancementProcessor._handle_single_value_pricing (setup mention vs plain)
 - ProductEnhancementProcessor._handle_no_values_detected (no amounts)
@@ -35,7 +33,7 @@ def _make_client(**overrides):
     return client
 
 
-def _make_processor(client=None, nlp_processor=None, has_nlp=True):
+def _make_processor(client=None, has_nlp=True):
     """Build a ProductEnhancementProcessor with mocked internals."""
     if client is None:
         client = _make_client()
@@ -43,12 +41,10 @@ def _make_processor(client=None, nlp_processor=None, has_nlp=True):
     proc.client = client
     proc.ucm_helper = None
     if has_nlp:
-        proc.nlp_processor = nlp_processor or MagicMock()
         proc.template_library = MagicMock()
         proc.error_handler = MagicMock()
         proc.clarification_engine = MagicMock()
     else:
-        proc.nlp_processor = None
         proc.template_library = None
         proc.error_handler = None
         proc.clarification_engine = None
@@ -103,22 +99,22 @@ class TestProductValidatorGetExamples:
         flat = result["flat_fee_example"]
         assert flat["type"] == "flat_pricing"
         assert flat["copy_paste_ready"] is True
-        tiers = flat["template"]["product_data"]["plan"]["tiers"]
-        assert len(tiers) == 1
-        assert tiers[0]["up_to"] is None
-        assert tiers[0]["flat_amount"] == "79.99"
+        plan = flat["template"]["product_data"]["plan"]
+        assert plan["charge"] == 79.99
+        assert plan["tiers"] == []
 
     @patch(
         "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
     )
-    def test_get_examples_hybrid_has_unit_and_flat_amount(self, mock_engine_cls):
+    def test_get_examples_hybrid_has_a_setup_fee_and_a_per_unit_tier(self, mock_engine_cls):
         mock_engine_cls.get_working_example.return_value = {}
         v = self._make_validator()
         result = v.get_examples()
-        hybrid = result["hybrid_pricing_example"]
-        tier = hybrid["template"]["product_data"]["plan"]["tiers"][0]
-        assert "unit_amount" in tier
-        assert "flat_amount" in tier
+        plan = result["hybrid_pricing_example"]["template"]["product_data"]["plan"]
+        (tier,) = plan["tiers"]
+        assert tier["unit_amount"] == "0.01"
+        assert "flat_amount" not in tier
+        assert plan["setupFees"] == [{"name": "Setup Fee", "type": "SUBSCRIPTION", "flatAmount": 199}]
 
     @patch(
         "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
@@ -188,228 +184,6 @@ class TestProductValidatorGetExamples:
 
 
 # ===========================================================================
-# _validate_setup_fee_configuration
-# ===========================================================================
-
-
-class TestValidateSetupFeeConfiguration:
-    """Tests for ProductEnhancementProcessor._validate_setup_fee_configuration."""
-
-    def test_valid_subscription_type(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 50.0, "name": "Setup"}
-        )
-        assert result["valid"] is True
-        assert result["errors"] == []
-        assert "per subscription" in result["enhanced_data"]["description"].lower()
-
-    def test_valid_organization_type(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "ORGANIZATION", "flatAmount": 100.0, "name": "Org Setup"}
-        )
-        assert result["valid"] is True
-        assert "per customer organization" in result["enhanced_data"]["description"].lower()
-        assert result["enhanced_data"]["business_rule"] == "One-time fee per customer organization"
-
-    def test_invalid_type_fails(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "INVALID", "flatAmount": 50.0}
-        )
-        assert result["valid"] is False
-        assert any("Invalid setup fee type" in e for e in result["errors"])
-
-    def test_none_type_fails(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": None, "flatAmount": 50.0}
-        )
-        assert result["valid"] is False
-
-    def test_zero_amount_fails(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 0}
-        )
-        assert result["valid"] is False
-        assert any("greater than 0" in e for e in result["errors"])
-
-    def test_negative_amount_fails(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": -10}
-        )
-        assert result["valid"] is False
-
-    def test_very_high_amount_warns(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 150000}
-        )
-        assert result["valid"] is True
-        assert any(">$100,000" in w for w in result["warnings"])
-
-    def test_very_low_amount_warns(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 0.50}
-        )
-        assert result["valid"] is True
-        assert any("<$1" in w for w in result["warnings"])
-
-    def test_non_numeric_amount_fails(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": "not_a_number"}
-        )
-        assert result["valid"] is False
-        assert any("Invalid setup fee amount" in e for e in result["errors"])
-
-    def test_missing_flat_amount_uses_default_zero(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration({"type": "SUBSCRIPTION"})
-        assert result["valid"] is False
-        assert any("greater than 0" in e for e in result["errors"])
-
-    def test_enhanced_data_has_validation_timestamp(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 25.0}
-        )
-        assert "validation_timestamp" in result["enhanced_data"]
-        assert result["enhanced_data"]["validation_status"] == "valid"
-
-    def test_invalid_result_has_invalid_status(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "BAD", "flatAmount": -5}
-        )
-        assert result["enhanced_data"]["validation_status"] == "invalid"
-
-    def test_subscription_type_business_rule(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 10.0}
-        )
-        assert result["enhanced_data"]["business_rule"] == "Fee charged for each subscription"
-
-    def test_existing_description_preserved(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "ORGANIZATION", "flatAmount": 50.0, "description": "Onboarding fee"}
-        )
-        assert "Onboarding fee" in result["enhanced_data"]["description"]
-        assert "per customer organization" in result["enhanced_data"]["description"].lower()
-
-    def test_amount_exactly_one_no_warning(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 1.0}
-        )
-        assert result["valid"] is True
-        assert len(result["warnings"]) == 0
-
-    def test_amount_exactly_100000_no_warning(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "SUBSCRIPTION", "flatAmount": 100000}
-        )
-        assert result["valid"] is True
-        assert len(result["warnings"]) == 0
-
-    def test_both_type_and_amount_invalid(self):
-        proc = _make_processor()
-        result = proc._validate_setup_fee_configuration(
-            {"type": "WRONG", "flatAmount": "abc"}
-        )
-        assert result["valid"] is False
-        assert len(result["errors"]) == 2
-
-
-# ===========================================================================
-# _generate_setup_fee_suggestions
-# ===========================================================================
-
-
-class TestGenerateSetupFeeSuggestions:
-    """Tests for ProductEnhancementProcessor._generate_setup_fee_suggestions."""
-
-    def test_high_amount_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("some text", detected_amount=5000.0)
-        assert any("High setup fee" in s for s in result)
-
-    def test_low_amount_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("some text", detected_amount=10.0)
-        assert any("Low setup fee" in s for s in result)
-
-    def test_no_amount_no_amount_suggestions(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("some text")
-        assert not any("High setup fee" in s or "Low setup fee" in s for s in result)
-
-    def test_customer_keyword_triggers_org_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("setup for each customer account")
-        assert any("ORGANIZATION" in s for s in result)
-
-    def test_organization_keyword_triggers_org_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("fee per organization")
-        assert any("ORGANIZATION" in s for s in result)
-
-    def test_subscription_keyword_triggers_sub_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("fee per subscription plan")
-        assert any("SUBSCRIPTION type setup fee" in s or "subscriptions/plans" in s for s in result)
-
-    def test_service_keyword_triggers_sub_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("activation fee for the service")
-        assert any("subscriptions/plans" in s for s in result)
-
-    def test_always_includes_general_guidance(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("random text")
-        assert any("SUBSCRIPTION type" in s and "most common" in s for s in result)
-        assert any("ORGANIZATION type" in s for s in result)
-        assert any("clarify_pricing" in s for s in result)
-
-    def test_amount_boundary_1001_is_high(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("text", detected_amount=1001.0)
-        assert any("High setup fee" in s for s in result)
-
-    def test_amount_boundary_49_is_low(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("text", detected_amount=49.0)
-        assert any("Low setup fee" in s for s in result)
-
-    def test_amount_50_is_neither_high_nor_low(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("text", detected_amount=50.0)
-        assert not any("High setup fee" in s or "Low setup fee" in s for s in result)
-
-    def test_amount_1000_is_neither_high_nor_low(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("text", detected_amount=1000.0)
-        assert not any("High setup fee" in s or "Low setup fee" in s for s in result)
-
-    def test_client_keyword_triggers_org_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("setup fee for the client")
-        assert any("ORGANIZATION" in s for s in result)
-
-    def test_company_keyword_triggers_org_suggestion(self):
-        proc = _make_processor()
-        result = proc._generate_setup_fee_suggestions("per company activation")
-        assert any("ORGANIZATION" in s for s in result)
-
-
-# ===========================================================================
 # _handle_ambiguous_pricing
 # ===========================================================================
 
@@ -470,6 +244,7 @@ class TestHandleAmbiguousPricing:
     @pytest.mark.asyncio
     async def test_ucm_capabilities_ignored(self):
         proc = _make_processor()
+        proc.ucm_helper = MagicMock()
         # ucm_capabilities param is suppressed; should still work
         result = await proc._handle_ambiguous_pricing("t", [_detected_value(1)], {"foo": "bar"})
         assert result["ucm_status"] == "UCM Integration: Active"
@@ -637,7 +412,7 @@ class TestHandleNoValuesDetected:
     async def test_next_steps_populated(self):
         proc = _make_processor()
         result = await proc._handle_no_values_detected("text", {})
-        assert len(result["next_steps"]) == 3
+        assert len(result["next_steps"]) == 4
 
     @pytest.mark.asyncio
     async def test_required_information_in_guidance(self):

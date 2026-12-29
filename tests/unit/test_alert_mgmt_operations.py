@@ -1810,7 +1810,7 @@ DAILY_TOTALS = {
 }
 EMPTY_TEAM_TEXT = (
     "**Budget Progress Portfolio**\n\n"
-    "No budget alerts on the team your credentials resolve to (other teams you can read may have "
+    "No budget alerts you can read on the team your credentials resolve to (other teams you can read may have "
     "some). Create one with `create_cumulative_usage_alert(...)` to start tracking period spend."
 )
 PORTFOLIO_ROW = {
@@ -1958,7 +1958,27 @@ class TestBudgetPortfolioPeriodTotals:
         )
         assert "No budget on this page." in text
         assert "NOT_CALCULATED 2 (the budget cannot be calculated; the items leave it out)" in text
-        assert "No budget alerts on the team" not in text
+        assert "No budget alerts you can read" not in text
+
+    @pytest.mark.asyncio
+    async def test_an_empty_page_past_the_first_is_not_read_as_no_budget_alerts(self, alert_mgmt, mock_client):
+        text = await self._text_for(alert_mgmt, mock_client, {"page": 3}, rows=())
+
+        assert "No budget alert on page 3" in text
+        assert "page=0" in text
+        assert "No budget alerts you can read" not in text
+
+    @pytest.mark.asyncio
+    async def test_a_later_page_of_an_empty_portfolio_does_not_point_at_page_0(self, alert_mgmt, mock_client):
+        self._portfolio(mock_client, rows=())
+        mock_client._extract_pagination_info = MagicMock(
+            return_value={"number": 3, "totalPages": 0, "totalElements": 0}
+        )
+
+        text = _text(await alert_mgmt._handle_get_budget_portfolio(mock_client, {"page": 3}))
+
+        assert "No budget alerts you can read" in text
+        assert "page=0" not in text
 
     @pytest.mark.asyncio
     async def test_an_empty_totals_list_says_there_is_nothing_to_total(self, alert_mgmt, mock_client):
@@ -3729,3 +3749,75 @@ def test_the_api_key_filter_guidance_names_exactly_the_provider_lists():
     for name in (*PROVIDER_METRICS, *PROVIDER_FILTER_DIMENSIONS):
         assert name in API_KEY_FILTER_GUIDANCE
     assert "a token metric" not in API_KEY_FILTER_GUIDANCE
+
+
+@pytest.mark.asyncio
+class TestAlertsSelfTest:
+    @staticmethod
+    async def _self_test(ucm_helper=None):
+        tools = AlertManagement(ucm_helper)
+        tools.get_client = AsyncMock()
+        return _text(await tools.handle_action("test_ucm_integration", {}))
+
+    @pytest.mark.parametrize("auth_mode", ["clerk", "api_key"])
+    async def test_a_hosted_server_says_the_built_in_lists_are_expected(
+        self, monkeypatch, auth_mode
+    ):
+        monkeypatch.setenv("AUTH_MODE", auth_mode)
+
+        text = await self._self_test()
+
+        assert text == (
+            "**Alerts self-test**\n"
+            "\n"
+            "**Result**: Alerts use the built-in lists of alert types, metrics and operators. "
+            "This is expected on a server where each caller signs in or sends their own "
+            "API key. There is nothing you need to do.\n"
+        )
+
+    async def test_an_own_server_whose_service_did_not_start_says_what_to_check(self, monkeypatch):
+        monkeypatch.setenv("AUTH_MODE", "env")
+
+        assert await self._self_test() == (
+            "**Alerts self-test**\n"
+            "\n"
+            "**Result**: The capability service did not start on this server, so alerts use the "
+            "built-in lists of alert types, metrics and operators.\n"
+            "\n"
+            "**What to check**:\n"
+            "- `REVENIUM_API_KEY` is set to your full Revenium API key.\n"
+            "- `REVENIUM_TEAM_ID` is set to your team's ID. Without it, the server looks the team "
+            "up with your API key, and that can fail.\n"
+            "- If both are right, look in the server's log for an error written when it started.\n"
+            "\n"
+            "Then restart the server.\n"
+        )
+
+    async def test_a_running_service_answers_as_before(self, monkeypatch):
+        monkeypatch.setenv("AUTH_MODE", "env")
+        helper = MagicMock()
+        helper.get_capabilities = AsyncMock(
+            return_value={
+                "alert_types": ["THRESHOLD", "CUMULATIVE_USAGE"],
+                "metrics": {"cost": ["TOTAL_COST", "A", "B", "C"], "tokens": ["TOKEN_COUNT"]},
+                "operators": ["GREATER_THAN"],
+            }
+        )
+
+        assert await self._self_test(helper) == (
+            "**UCM Integration Test Results**\n"
+            "\n"
+            "**UCM Helper**: Available\n"
+            "**UCM Capabilities**: Successfully retrieved\n"
+            "**Alert Types**: 2 types\n"
+            "**Metrics**: 2 categories\n"
+            "**Operators**: 1 operators\n"
+            "\n"
+            "**Sample UCM Metrics**:\n"
+            "- **cost**: TOTAL_COST, A, B...\n"
+            "- **tokens**: TOKEN_COUNT\n"
+            "\n"
+            "**Diagnosis**:\n"
+            "- UCM integration is working correctly\n"
+            "- Enhanced metrics should be available in get_capabilities()\n"
+        )

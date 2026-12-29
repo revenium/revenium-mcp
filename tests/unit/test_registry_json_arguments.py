@@ -766,6 +766,11 @@ class TestArgumentsTheHelpNamesAreAccepted:
                 "_register_manage_cost_controls",
                 "cost_controls_management.py",
             ),
+            (
+                "manage_cost_controls",
+                "_register_manage_cost_controls",
+                "blocked_people.py",
+            ),
         ],
     )
     async def test_every_input_the_handler_reads_is_declared(

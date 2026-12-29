@@ -21,7 +21,6 @@ from mcp.types import TextContent
 from src.revenium_mcp_server.api_field_mapper import APIFieldMapper
 from src.revenium_mcp_server.client import ReveniumAPIError
 from src.revenium_mcp_server.tools_decomposed.product_management import (
-    CreatePayload,
     ProductHierarchyManager,
     ProductManagement,
     ProductManager,
@@ -1694,13 +1693,11 @@ class TestDryRunHandlers:
         product_manager = MagicMock()
         product_manager.client.team_id = "team_1"
         product_manager.prepare_create_payload = AsyncMock(
-            return_value=CreatePayload(
-                body={"name": "P", "version": "1.0", "plan": {"type": "SUBSCRIPTION"}}
-            )
+            return_value={"name": "P", "version": "1.0", "plan": {"type": "SUBSCRIPTION"}}
         )
         arguments = {"product_data": {"name": "P"}}
-        result = await mgmt._handle_create_dry_run(arguments, product_manager, None)
-        product_manager.prepare_create_payload.assert_awaited_once_with(arguments, None)
+        result = await mgmt._handle_create_dry_run(arguments, product_manager)
+        product_manager.prepare_create_payload.assert_awaited_once_with(arguments)
         assert "DRY RUN MODE" in result[0].text
         assert "Validation Successful" in result[0].text
         assert "**Plan Type:** SUBSCRIPTION" in result[0].text
@@ -1710,14 +1707,13 @@ class TestDryRunHandlers:
         """BACK-4662: the preview says what the real create would send."""
         mgmt = ProductManagement()
         product_manager = _create_preview_manager()
-        default = await mgmt._handle_create_dry_run({"name": "P"}, product_manager, None)
+        default = await mgmt._handle_create_dry_run({"name": "P"}, product_manager)
         assert "**Published:** False" in default[0].text
         assert "**Data sources:** none" in default[0].text
 
         named = await mgmt._handle_create_dry_run(
             {"product_data": {**_complete_product("P"), "published": True, "source_ids": ["own"]}},
             product_manager,
-            None,
         )
         assert "**Published:** True" in named[0].text
         assert "**Data sources:** own" in named[0].text
@@ -1747,7 +1743,7 @@ class TestDryRunHandlers:
             },
         }
         result = await mgmt._handle_create_dry_run(
-            {"product_data": product_data}, _create_preview_manager(), None
+            {"product_data": product_data}, _create_preview_manager()
         )
         assert "Validation Successful" in result[0].text
         assert "**Data sources:** own" in result[0].text
@@ -1764,7 +1760,7 @@ class TestDryRunHandlers:
             )
         )
         with pytest.raises(ToolError) as exc_info:
-            await mgmt._handle_create_dry_run({"product_data": {}}, product_manager, None)
+            await mgmt._handle_create_dry_run({"product_data": {}}, product_manager)
         assert "name is required" in exc_info.value.message
 
     @pytest.mark.asyncio
@@ -1786,10 +1782,14 @@ class TestDryRunHandlers:
     @pytest.mark.asyncio
     async def test_delete_dry_run(self):
         mgmt = ProductManagement()
-        result = await mgmt._handle_delete_dry_run({"product_id": "p1"})
+        manager = _preview_manager("p1")
+        manager.client.delete_product = AsyncMock()
+        result = await mgmt._handle_delete_dry_run({"product_id": "p1"}, manager)
         assert "DRY RUN MODE" in result[0].text
         assert "p1" in result[0].text
         assert "cannot be undone" in result[0].text
+        manager.client.get_product_by_id.assert_awaited_once_with("p1")
+        manager.client.delete_product.assert_not_awaited()
 
 
 # ===========================================================================

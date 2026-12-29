@@ -797,19 +797,8 @@ class TestRemovedRoutesGetTheUnknownActionAnswer:
         assert not _times_named("validate", repr(unknown.value.examples))
 
 
-class TestProductSchemaOffersOnlyRoutedActions:
-    """BACK-4848: the products schema offered create_from_description, which no route reached."""
-
-    async def test_every_action_the_products_schema_offers_is_advertised_by_the_tool(self):
-        from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
-
-        schema_actions = JSONSchemaValidator().schemas["manage_products"]["properties"]["action"][
-            "enum"
-        ]
-        advertised = set(await _advertised("manage_products"))
-
-        assert "create_from_description" not in schema_actions
-        assert sorted(set(schema_actions) - advertised) == []
+class TestCreateFromDescriptionIsNotAProductAction:
+    """BACK-4848: no route reaches create_from_description."""
 
     async def test_create_from_description_gets_the_unknown_action_answer(
         self, monkeypatch, tmp_path
