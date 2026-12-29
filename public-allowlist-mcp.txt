@@ -2,6 +2,7 @@ src/revenium_mcp_server/
 /tests/
 /scripts/
 .github/workflows/secret-scan.yml
+.github/workflows/publish.yml
 pyproject.toml
 .env.example
 .gitignore

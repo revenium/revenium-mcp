@@ -4,7 +4,11 @@ from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, Mapping
 
 from ..common.error_handling import create_structured_validation_error
-from .update_fidelity import refuse_unsupported_alert_fields, threshold_number
+from .update_fidelity import (
+    read_percent_setting,
+    refuse_unsupported_alert_fields,
+    threshold_number,
+)
 
 _DISPATCH_ARGUMENTS = frozenset({"action", "resource_type", "page", "size"})
 _OFF_SWITCHES = frozenset({"dry_run"})
@@ -106,15 +110,7 @@ def refuse_unhonoured_arguments(action: str, arguments: Mapping[str, Any]) -> No
 
 def quick_action_is_percentage(arguments: Mapping[str, Any]) -> bool:
     """The caller's ``isPercentage``, or False when it was not given."""
-    value = arguments.get("isPercentage", False)
-    if isinstance(value, bool):
-        return value
-    raise create_structured_validation_error(
-        message=f"isPercentage must be true or false, got {value!r}",
-        field="isPercentage",
-        value=value,
-        suggestions=["Send isPercentage=true for a percentage threshold such as an error rate"],
-    )
+    return bool(read_percent_setting(arguments.get("isPercentage"), "isPercentage"))
 
 
 def quick_action_threshold(arguments: Mapping[str, Any], default: float) -> float:

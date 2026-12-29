@@ -13,6 +13,7 @@ from loguru import logger
 
 from .constants import DEFAULT_BASE_URL
 from .log_context import mask_secret_values, secret_field_values
+from .platform_api_key import sendable_api_key
 from .platform_lockout import lockout_message, platform_lockouts, stated_wait_seconds
 
 
@@ -58,8 +59,11 @@ class AutoDiscoveryService:
         Args:
             api_key: Revenium API key
             base_url: Optional custom base URL (defaults to production)
+
+        Raises:
+            RefusedApiKeyError: If no request header can carry the key
         """
-        self.api_key = api_key
+        self.api_key = sendable_api_key(api_key)
         self.base_url = base_url or DEFAULT_BASE_URL
         self.timeout = 5.0  # 5-second timeout as specified
 
@@ -233,15 +237,17 @@ class AutoDiscoveryService:
 
         Raises:
             AutoDiscoveryError: If validation fails
+            RefusedApiKeyError: If no request header can carry the configured key
         """
         logger.debug("🧪 Testing discovered configuration...")
+        api_key = sendable_api_key(config["REVENIUM_API_KEY"])
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout) as client:
                 # Test products endpoint as validation
                 response = await client.get(
                     f"{self.base_url}/profitstream/v2/api/products",
-                    headers={"x-api-key": config["REVENIUM_API_KEY"]},
+                    headers={"x-api-key": api_key},
                     params={"teamId": config["REVENIUM_TEAM_ID"], "page": 0, "size": 1},
                 )
 
@@ -253,7 +259,7 @@ class AutoDiscoveryService:
                 else:
                     raise AutoDiscoveryError(
                         f"Configuration validation failed: {response.status_code} - "
-                        f"{_body_without_secrets(response, self.api_key, config.get('REVENIUM_API_KEY'))}"
+                        f"{_body_without_secrets(response, self.api_key, api_key)}"
                     )
 
         except httpx.TimeoutException:
@@ -274,6 +280,7 @@ async def discover_revenium_config(api_key: str, base_url: Optional[str] = None)
 
     Raises:
         AutoDiscoveryError: If discovery fails
+        RefusedApiKeyError: If no request header can carry the key
     """
     service = AutoDiscoveryService(api_key, base_url)
     return await service.discover_configuration()
@@ -290,6 +297,7 @@ async def test_discovered_config(config: Dict[str, str]) -> bool:
 
     Raises:
         AutoDiscoveryError: If validation fails
+        RefusedApiKeyError: If no request header can carry the key
     """
     api_key = config.get("REVENIUM_API_KEY")
     base_url = config.get("REVENIUM_BASE_URL")

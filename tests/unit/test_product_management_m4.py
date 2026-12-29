@@ -4,8 +4,7 @@ Targets previously-uncovered branches across:
   - ProductManager (list, get, create, update, delete)
   - ProductValidator (get_capabilities, get_examples, validate_configuration)
   - ProductEnhancementProcessor (create_simple, get_templates,
-    suggest_template, clarify_pricing, _validate_setup_fee_configuration,
-    _generate_setup_fee_suggestions)
+    suggest_template, clarify_pricing)
   - ProductHierarchyManager (get_subscriptions, get_related_credentials,
     _validate_create_with_subscription_parameters, _validate_required_fields,
     create_with_subscription)
@@ -251,81 +250,24 @@ class TestProductManagerCreate:
 
         assert "product_data" in exc_info.value.message.lower()
 
+    @pytest.mark.parametrize(
+        "description",
+        ["An api service for REST calls", "A subscription plan for teams", "xyz"],
+    )
     @pytest.mark.asyncio
-    async def test_create_with_description_fallback_api_keyword(self):
-        """description mode with no nlp_processor — 'api' keyword triggers name."""
+    async def test_create_refuses_a_description_without_a_plan_instead_of_guessing_one(
+        self, description
+    ):
+        """No name or $0 plan is made up for a description sent without a plan."""
         client = _make_client()
-        client._extract_embedded_data.return_value = []
         manager = ProductManager(client)
 
-        with patch(
-            "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value",
-            return_value=None,
-        ):
-            with patch(
-                "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
-            ) as MockVE:
-                MockVE.validate_for_mcp.return_value = {
-                    "isError": False,
-                    "content": [{"text": "OK"}],
-                }
-                result = await manager.create_product(
-                    {"description": "An api service for REST calls"}, enhancement_processor=None
-                )
+        with pytest.raises(ToolError) as refused:
+            await manager.create_product({"description": description})
 
-        assert result["action"] == "create"
-        call_args = client.create_product.call_args[0][0]
-        assert call_args["name"] == "API Service"
-
-    @pytest.mark.asyncio
-    async def test_create_with_description_subscription_keyword(self):
-        """description mode — 'subscription' keyword produces Subscription Plan name."""
-        client = _make_client()
-        client._extract_embedded_data.return_value = []
-        manager = ProductManager(client)
-
-        with patch(
-            "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value",
-            return_value=None,
-        ):
-            with patch(
-                "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
-            ) as MockVE:
-                MockVE.validate_for_mcp.return_value = {
-                    "isError": False,
-                    "content": [{"text": "OK"}],
-                }
-                result = await manager.create_product(
-                    {"description": "A subscription plan for teams"}, enhancement_processor=None
-                )
-
-        call_args = client.create_product.call_args[0][0]
-        assert call_args["name"] == "Subscription Plan"
-
-    @pytest.mark.asyncio
-    async def test_create_description_falls_back_to_custom_product(self):
-        """Short single-word description without api/subscription → Custom Product."""
-        client = _make_client()
-        client._extract_embedded_data.return_value = []
-        manager = ProductManager(client)
-
-        with patch(
-            "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value",
-            return_value=None,
-        ):
-            with patch(
-                "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
-            ) as MockVE:
-                MockVE.validate_for_mcp.return_value = {
-                    "isError": False,
-                    "content": [{"text": "OK"}],
-                }
-                result = await manager.create_product(
-                    {"description": "xyz"}, enhancement_processor=None
-                )
-
-        call_args = client.create_product.call_args[0][0]
-        assert call_args["name"] == "Custom Product"
+        assert refused.value.field == "description"
+        assert "A description does not set a price" in refused.value.message
+        client.create_product.assert_not_called()
 
 
 # ===========================================================================
@@ -520,145 +462,6 @@ class TestProductValidator:
 
 
 # ===========================================================================
-# ProductEnhancementProcessor._validate_setup_fee_configuration
-# ===========================================================================
-
-
-class TestValidateSetupFeeConfiguration:
-    def _make_processor(self):
-        client = _make_client()
-        processor = ProductEnhancementProcessor(client)
-        return processor
-
-    def test_valid_subscription_fee(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Setup", "type": "SUBSCRIPTION", "flatAmount": 50.0}
-        )
-
-        assert result["valid"] is True
-        assert result["errors"] == []
-        assert result["enhanced_data"]["business_rule"] == "Fee charged for each subscription"
-
-    def test_valid_organization_fee(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Onboarding", "type": "ORGANIZATION", "flatAmount": 100.0}
-        )
-
-        assert result["valid"] is True
-        assert "per customer organization" in result["enhanced_data"]["description"]
-
-    def test_invalid_type(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Fee", "type": "UNKNOWN_TYPE", "flatAmount": 50.0}
-        )
-
-        assert result["valid"] is False
-        assert any("UNKNOWN_TYPE" in e for e in result["errors"])
-
-    def test_zero_amount_invalid(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Fee", "type": "SUBSCRIPTION", "flatAmount": 0}
-        )
-
-        assert result["valid"] is False
-        assert any("greater than 0" in e for e in result["errors"])
-
-    def test_negative_amount_invalid(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Fee", "type": "SUBSCRIPTION", "flatAmount": -10}
-        )
-
-        assert result["valid"] is False
-
-    def test_high_amount_triggers_warning(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Big Fee", "type": "SUBSCRIPTION", "flatAmount": 150000.0}
-        )
-
-        assert result["valid"] is True  # Not an error, just a warning
-        assert any("very high" in w for w in result["warnings"])
-
-    def test_low_amount_triggers_warning(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Tiny Fee", "type": "SUBSCRIPTION", "flatAmount": 0.50}
-        )
-
-        assert result["valid"] is True
-        assert any("very low" in w for w in result["warnings"])
-
-    def test_non_numeric_amount_invalid(self):
-        processor = self._make_processor()
-        result = processor._validate_setup_fee_configuration(
-            {"name": "Fee", "type": "SUBSCRIPTION", "flatAmount": "not_a_number"}
-        )
-
-        assert result["valid"] is False
-        assert any("Invalid setup fee amount" in e for e in result["errors"])
-
-
-# ===========================================================================
-# ProductEnhancementProcessor._generate_setup_fee_suggestions
-# ===========================================================================
-
-
-class TestGenerateSetupFeeSuggestions:
-    def _make_processor(self):
-        client = _make_client()
-        return ProductEnhancementProcessor(client)
-
-    def test_high_amount_suggests_organization_type(self):
-        processor = self._make_processor()
-        suggestions = processor._generate_setup_fee_suggestions(
-            "setup fee for client", detected_amount=1500.0
-        )
-
-        combined = " ".join(suggestions)
-        assert "ORGANIZATION" in combined
-
-    def test_low_amount_suggests_subscription_type(self):
-        processor = self._make_processor()
-        suggestions = processor._generate_setup_fee_suggestions(
-            "subscription setup fee", detected_amount=10.0
-        )
-
-        combined = " ".join(suggestions)
-        assert "SUBSCRIPTION" in combined
-
-    def test_customer_keyword_in_text(self):
-        processor = self._make_processor()
-        suggestions = processor._generate_setup_fee_suggestions(
-            "onboarding fee per customer organization"
-        )
-
-        combined = " ".join(suggestions)
-        assert "ORGANIZATION" in combined
-
-    def test_subscription_keyword_in_text(self):
-        processor = self._make_processor()
-        suggestions = processor._generate_setup_fee_suggestions(
-            "setup fee per subscription plan"
-        )
-
-        combined = " ".join(suggestions)
-        assert "SUBSCRIPTION" in combined
-
-    def test_always_includes_general_guidance(self):
-        processor = self._make_processor()
-        suggestions = processor._generate_setup_fee_suggestions("generic text")
-
-        combined = " ".join(suggestions)
-        assert "SUBSCRIPTION type" in combined
-        assert "ORGANIZATION type" in combined
-
-
-# ===========================================================================
 # ProductEnhancementProcessor.create_simple
 # ===========================================================================
 
@@ -675,7 +478,7 @@ class TestCreateSimple:
         assert "name" in exc_info.value.message.lower()
 
     @pytest.mark.asyncio
-    async def test_monthly_price_is_the_plans_flat_amount(self):
+    async def test_monthly_price_is_the_plans_charge(self):
         client = _make_client()
         client._extract_embedded_data.return_value = [{"id": "src_1"}]
         client.create_product = AsyncMock(return_value={"id": "p_new", "name": "Monthly API"})
@@ -694,10 +497,10 @@ class TestCreateSimple:
             )
 
         assert result["id"] == "p_new"
-        call_args = client.create_product.call_args[0][0]
-        tier = call_args["plan"]["tiers"][0]
-        assert tier["flat_amount"] == "29.99"
-        assert "unit_amount" not in tier
+        plan = client.create_product.call_args[0][0]["plan"]
+        assert plan["charge"] == 29.99
+        assert plan["period"] == "MONTH"
+        assert plan["tiers"] == []
 
     @pytest.mark.asyncio
     async def test_usage_based_quick_create_is_refused_before_any_write(self):

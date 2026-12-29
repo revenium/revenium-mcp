@@ -1,0 +1,155 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags: ["v*"]
+  # A pull request that changes this workflow rehearses it: it builds and scans, and cannot publish.
+  pull_request:
+    paths: [".github/workflows/publish.yml"]
+  workflow_dispatch:
+    inputs:
+      inject_eicar:
+        description: "Add the EICAR anti-virus test file to the build; the scan must then fail"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Check the tag against the package version and main
+        if: github.event_name == 'push'
+        run: |
+          version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match version ${version} in pyproject.toml"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag ${GITHUB_REF_NAME} points at a commit that is not on main"
+            exit 1
+          fi
+
+      - name: Build the wheel and the source archive
+        run: |
+          python -m pip install build==1.6.1
+          python -m build
+
+      - name: Add the EICAR test file
+        if: inputs.inject_eicar
+        run: printf '%s%s%s' 'X5O!P%@AP[4\PZX54(P^)7CC)7}$' 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$' 'H+H*' > dist/eicar.com
+
+      # Uploaded before twine is installed, so that nothing it brings in runs
+      # while the files can still change. Only the two distributions are checked
+      # below: the EICAR file of a rehearsal has to reach the scan, not stop there.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+      - name: Check the package metadata
+        run: |
+          python -m pip install twine==7.0.0
+          python -m twine check --strict dist/*.whl dist/*.tar.gz
+
+  scan:
+    name: Malware scan
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      # The hosted image is scanned at the same commit; move both pins together.
+      - uses: revenium/.github/malware-scan@24230a826a71f533f16a512a331e677e2456d40a
+        with:
+          path: dist
+          lockfiles: |
+            uv.lock
+
+  publish:
+    name: Upload to PyPI
+    needs: scan
+    if: github.event_name == 'push' && github.repository == 'revenium/revenium-mcp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # PyPI's trusted publisher is registered for this file's name and this environment's name;
+    # renaming either makes PyPI refuse the upload.
+    environment:
+      name: pypi
+      url: https://pypi.org/project/revenium-mcp/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: malware-scan-report
+          path: malware-scan-report/
+
+      - name: Check that every file to upload is the one that was scanned
+        run: |
+          for file in dist/*; do
+            sha256="$(sha256sum "${file}" | cut -d ' ' -f 1)"
+            if ! jq --exit-status --arg name "$(basename "${file}")" --arg sha256 "${sha256}" \
+              'any(.files[]; .sha256 == $sha256 and (.path | split("/") | last) == $name)' \
+              malware-scan-report/report.json; then
+              echo "::error::${file} (sha256 ${sha256}) is not in the scan report"
+              exit 1
+            fi
+          done
+
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+
+  release:
+    name: GitHub Release with the scan report
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: malware-scan-report
+          path: malware-scan-report/
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" malware-scan-report/report.json \
+            --verify-tag \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "Published to https://pypi.org/project/revenium-mcp/${GITHUB_REF_NAME#v}/ after the malware scan in report.json."

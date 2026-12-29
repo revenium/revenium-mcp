@@ -261,12 +261,7 @@ class SourceSchemaDiscovery(BaseSchemaDiscovery):
                     "autoDiscoveryEnabled": True,
                     "tags": ["production", "api", "enterprise"],
                     "sourceClassifications": ["external", "third-party"],
-                    "metadata": {
-                        "environment": "production",
-                        "owner": "data-team@company.com",
-                        "sla": "99.9%",
-                        "rate_limit": "1000/hour",
-                    },
+                    "metadata": "environment=production, owner=data-team@company.com, sla=99.9%, rate_limit=1000/hour",
                     "logoURL": "https://company.com/logo.png",
                     "devPortalLink": "https://developer.company.com/api",
                     "externalId": "ext_api_12345",
@@ -279,18 +274,16 @@ class SourceSchemaDiscovery(BaseSchemaDiscovery):
         """Get API-specific integration examples."""
         return [
             {
-                "name": "REST API with Metadata",
-                "description": "API source with comprehensive metadata configuration",
+                "name": "REST API with Documentation",
+                "description": "API source with its address and documentation link",
                 "use_case": "Well-documented API integration",
                 "template": {
                     "name": "Well-Documented REST API",
-                    "description": "REST API source with comprehensive metadata",
+                    "description": "REST API source with its address and documentation link",
                     "version": "1.2.0",
                     "type": "API",
-                    "metadata": {
-                        "endpoint": "https://api.example.com/v1",
-                        "documentation": "https://docs.example.com/api",
-                    },
+                    "url": "https://api.example.com/v1",
+                    "devPortalLink": "https://docs.example.com/api",
                 },
             }
         ]
@@ -307,11 +300,7 @@ class SourceSchemaDiscovery(BaseSchemaDiscovery):
                     "description": "Real-time event data stream",
                     "version": "1.0.0",
                     "type": "STREAM",
-                    "metadata": {
-                        "protocol": "websocket",
-                        "format": "json",
-                        "throughput": "10000/sec",
-                    },
+                    "metadata": "protocol=websocket, format=json, throughput=10000/sec",
                 },
             }
         ]
@@ -328,11 +317,7 @@ class SourceSchemaDiscovery(BaseSchemaDiscovery):
                     "description": "AI model predictions and insights",
                     "version": "1.0.0",
                     "type": "AI",
-                    "metadata": {
-                        "model_type": "classification",
-                        "framework": "tensorflow",
-                        "accuracy": "95.2%",
-                    },
+                    "metadata": "model_type=classification, framework=tensorflow, accuracy=95.2%",
                 },
             }
         ]
@@ -377,7 +362,7 @@ class SourceSchemaDiscovery(BaseSchemaDiscovery):
         """Add type-specific suggestions."""
         suggestions = {
             "API": [
-                "Consider adding endpoint URL in metadata",
+                "Give the endpoint address in `url`, which the platform stores as `resource`",
                 "Add rate limiting details if applicable",
                 "Include API documentation links",
             ],

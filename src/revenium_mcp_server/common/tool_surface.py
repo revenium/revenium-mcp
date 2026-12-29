@@ -508,8 +508,9 @@ TOOL_DOMAINS: Tuple[ToolDomain, ...] = (
         read_name="get_cost_controls",
         read_description=(
             "Lists and reads spend limits, their change history, the enforcement events and "
-            "rules they produce, and who is blocked now and by which rules, in enforcement order "
-            "(action check_limits). "
+            "rules they produce, whether one person or department is blocked now and by which "
+            "rules, in enforcement order (action check_limits), and everyone a budget is blocking "
+            "right now (action list_blocked_people). "
             "Not for changing limits; manage_cost_controls does that."
         ),
         write_name="manage_cost_controls",

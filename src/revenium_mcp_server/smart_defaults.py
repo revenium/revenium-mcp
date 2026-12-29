@@ -87,9 +87,8 @@ class SmartDefaultsEngine:
                     {
                         "rule_type": "RELATIVE_CHANGE",
                         "metric": "total_cost",
-                        "operator": "INCREASES_BY",
+                        "operator": "PERCENT_INCREASE",
                         "value": 50,
-                        "is_percentage": True,
                         "comparison_period": "ONE_DAY",
                         "trigger_after_persists_duration": "FIVE_MINUTES",
                     }

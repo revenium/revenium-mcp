@@ -37,7 +37,8 @@ For the last 7 or 30 days, call `get_business_analytics` with these arguments, p
 
 - For each spike: when it happened, how large it was in dollars, and which provider, model, customer, API key or agent it came from.
 - For 7 or 30 days: the new sources of cost, with the date each one first cost money.
-- If no spike was found, say so plainly and name the threshold that was used.
+- If no spike was found, say so plainly and name the threshold that was used. Say this only for the dimensions the result says were checked.
+- Name every dimension the result says was not checked, partly checked, partly read or not read, and give its reason.
 - Use only figures the result contains.
 
 ## 4. Offer the next step

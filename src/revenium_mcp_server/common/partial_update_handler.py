@@ -381,7 +381,7 @@ class PartialUpdateHandler:
         holds_lock: bool = False,
     ) -> _UpdatePlan:
         self._require_update_arguments(resource_id, partial_data, config, action_context)
-        stored_before = await self._read_current(resource_id, config)
+        stored_before = await self.read_current(resource_id, config)
         record = record_name(config.resource_type, resource_id)
         if holds_lock:
             self._recent_writes.observe_read(scope, record, _lagging_read_of(stored_before))
@@ -421,14 +421,29 @@ class PartialUpdateHandler:
             payload=payload,
         )
 
-    async def _read_current(self, resource_id: str, config: UpdateConfig) -> Dict[str, Any]:
+    async def read_current(self, resource_id: str, config: UpdateConfig) -> Dict[str, Any]:
+        """The stored record an update merges onto; a missing one fails as its get action does.
+
+        A delete preview reads through here too, so it refuses a missing record
+        with the update preview's error.
+        """
         logger.debug(f"Fetching current {config.resource_type} data for ID: {resource_id}")
         try:
             current_data = await asyncio.wait_for(
                 config.get_method(resource_id), timeout=UPDATE_CALL_TIMEOUT_SECONDS
             )
         except asyncio.TimeoutError:
-            raise self._timeout_error()
+            raise ToolError(
+                message=(
+                    f"Reading the {config.resource_type} {resource_id} timed out after "
+                    f"{UPDATE_CALL_TIMEOUT_SECONDS} seconds"
+                ),
+                error_code=ErrorCodes.API_TIMEOUT,
+                suggestions=[
+                    "Try the operation again",
+                    "Check if the API is experiencing high load",
+                ],
+            )
 
         if not current_data:
             raise create_resource_not_found_error(
@@ -478,7 +493,7 @@ class PartialUpdateHandler:
         if not not_echoed:
             return {}, {}
         try:
-            read_back = await self._read_current(resource_id, config)
+            read_back = await self.read_current(resource_id, config)
         except Exception as error:
             logger.warning(
                 f"The {config.resource_type} {resource_id} was updated but could not be read "

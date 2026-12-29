@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "revenium-mcp"
-version = "0.15.1"
+version = "0.16.0"
 description = "Model Context Protocol (MCP) server for Revenium API monitoring, analytics, and AI spending management"
 readme = "README.md"
 license = "MIT"
@@ -110,6 +110,9 @@ dev = [
     # checked-in baseline. Bump this pin in the same PR that regenerates the
     # baseline so local and CI keep agreeing.
     "mypy>=1.20.0,<1.21.0",
+    # rpds-py 2026.12.2 stubs use Python 3.12-only syntax, while mypy checks this
+    # project as Python 3.11. Lift when the project raises its mypy target.
+    "rpds-py<2026.12",
     "types-aiofiles",
     "types-psutil",
     "pre-commit>=3.0.0",

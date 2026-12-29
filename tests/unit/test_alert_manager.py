@@ -148,6 +148,10 @@ class TestExtractThresholdCondition:
 
     def test_percentage_threshold(self, manager):
         alert = {"anomaly": {"operatorType": "LESS_THAN", "threshold": 5, "isPercentage": True}}
+        assert manager._extract_threshold_condition(alert) == "< 5"
+
+    def test_error_rate_threshold_is_a_percentage(self, manager):
+        alert = {"anomaly": {"operatorType": "LESS_THAN", "threshold": 5, "metricType": "ERROR_RATE"}}
         assert manager._extract_threshold_condition(alert) == "< 5%"
 
     def test_large_number_formatting_millions(self, manager):
@@ -1081,7 +1085,7 @@ class TestAlertValuesKeepTheirUnits:
     def test_a_percentage_threshold_still_measures_the_cost_in_dollars(self, manager):
         alert = _fired_alert(35.5, 20, "TOTAL_COST", isPercentage=True)
         assert manager._extract_triggered_value(alert) == "$35.50"
-        assert manager._extract_threshold_condition(alert) == "> 20%"
+        assert manager._extract_threshold_condition(alert) == "> $20.00"
 
     def test_percent_increase_condition_reads_in_words(self, manager):
         alert = _fired_alert(35.5, 20, "TOTAL_COST", operatorType="PERCENT_INCREASE")
@@ -1108,3 +1112,15 @@ class TestAlertValuesKeepTheirUnits:
         text = result[0].text
         assert "Condition: > $1,000.00" in text
         assert "Triggered Value: $1,023.49" in text
+
+
+@pytest.mark.asyncio
+async def test_an_alert_event_carries_no_note_about_the_percent_setting(manager):
+    client = MagicMock()
+    client.get_alert_by_id = AsyncMock(
+        return_value={**_fired_alert(35.5, 20, "TOTAL_COST"), "id": "alert-1", "isPercentage": True}
+    )
+
+    result = await manager.get_alert(client, "alert-1")
+
+    assert "configured as a percentage" not in result[0].text

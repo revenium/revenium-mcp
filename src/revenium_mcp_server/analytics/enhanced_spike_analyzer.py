@@ -23,6 +23,7 @@ from .simple_cost_analyzer import RankedReportRead, SimpleCostAnalyzer
 from .statistical_anomaly_detector import (
     DIMENSION_ENTITY_TYPES,
     ENTITY_TYPE_NOUNS,
+    MIN_POINTS_FOR_BASELINE,
     SENSITIVITY_THRESHOLDS,
     NEW_ENTITY,
     DetectionSeries,
@@ -212,9 +213,13 @@ class EnhancedSpikeAnalyzer:
         collection = await self._collect_temporal_data(period, include_dimensions)
 
         # Step 2: Build entity-time matrix
-        entity_time_matrix = self._build_entity_time_matrix(
-            collection.data, rollup_dimensions=collection.capped.keys()
-        )
+        figures_by_dimension = {
+            dimension: self._build_entity_time_matrix(
+                {dimension: report}, rollup_dimensions=collection.capped.keys()
+            )
+            for dimension, report in collection.data.items()
+        }
+        entity_time_matrix = self._join_checked_entities(figures_by_dimension)
 
         # Step 3: Detect entity-level temporal anomalies
         entity_anomalies = await self._detect_entity_anomalies(
@@ -246,6 +251,7 @@ class EnhancedSpikeAnalyzer:
             incomplete=collection.incomplete,
             new_entity_detection=new_entity_detection,
             bucket_counts=bucket_counts,
+            entity_history=self._history_by_dimension(figures_by_dimension, collection),
         )
 
     async def _collect_temporal_data(
@@ -405,6 +411,52 @@ class EnhancedSpikeAnalyzer:
 
         self.logger.info(f"Built entity-time matrix with {len(entity_time_matrix)} entities")
         return entity_time_matrix
+
+    @staticmethod
+    def _has_enough_history(costs: List[Tuple[str, float]]) -> bool:
+        """Whether the costs cover enough different points in time to look for an anomaly in."""
+        return len({timestamp for timestamp, _ in costs}) >= MIN_POINTS_FOR_BASELINE
+
+    def _join_checked_entities(
+        self, figures_by_dimension: Dict[str, Dict[str, List[Tuple[str, float]]]]
+    ) -> Dict[str, List[Tuple[str, float]]]:
+        """One entity-time matrix of the entities with enough history in their own report.
+
+        The matrix is keyed by name alone, so a whole-period total left in would
+        read as a spike of an entity that has the same name in another report.
+        """
+        self.entity_dimension_map = {}
+        entity_time_matrix: Dict[str, List[Tuple[str, float]]] = {}
+        for dimension, figures in figures_by_dimension.items():
+            for entity_name, costs in figures.items():
+                if not self._has_enough_history(costs):
+                    continue
+                self.entity_dimension_map[entity_name] = dimension
+                entity_time_matrix.setdefault(entity_name, []).extend(costs)
+        return entity_time_matrix
+
+    def _history_by_dimension(
+        self,
+        figures_by_dimension: Dict[str, Dict[str, List[Tuple[str, float]]]],
+        collection: TemporalCollection,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Per dimension read, how many entities its report names, how many could not be checked, and why."""
+        history: Dict[str, Dict[str, Any]] = {}
+        for dimension, figures in figures_by_dimension.items():
+            unchecked = sum(not self._has_enough_history(costs) for costs in figures.values())
+            history[dimension] = {"entities": len(figures), "unchecked": unchecked}
+            if unchecked:
+                history[dimension]["reason"] = self._too_little_history_reason(
+                    dimension, collection
+                )
+        return history
+
+    @staticmethod
+    def _too_little_history_reason(dimension: str, collection: TemporalCollection) -> str:
+        if isinstance(collection.data[dimension], dict):
+            return "the report gives one cost for the whole period"
+        part = "part that was read" if dimension in collection.incomplete else "period"
+        return f"fewer than {MIN_POINTS_FOR_BASELINE} time buckets in the {part}"
 
     def _process_time_series_data(
         self,
@@ -588,7 +640,7 @@ class EnhancedSpikeAnalyzer:
         entity_anomalies = []
 
         for entity_name, time_data in entity_time_matrix.items():
-            if len(time_data) < 3:
+            if len(time_data) < MIN_POINTS_FOR_BASELINE:
                 self.logger.debug(f"Insufficient data for {entity_name}: {len(time_data)}")
                 continue
 
@@ -639,6 +691,7 @@ class EnhancedSpikeAnalyzer:
         incomplete: Optional[Dict[str, str]] = None,
         new_entity_detection: Optional[Dict[str, Any]] = None,
         bucket_counts: Optional[Dict[str, int]] = None,
+        entity_history: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Format temporal anomaly results with optional new entity data.
 
@@ -655,6 +708,8 @@ class EnhancedSpikeAnalyzer:
             not_read: Dimensions whose report could not be read, with the reason
             incomplete: Dimensions whose report was read in part, with what was left out
             new_entity_detection: What new-entity detection examined, or why it could not run
+            entity_history: What _history_by_dimension counted; entities_analyzed
+                comes from it when it is given
 
         Returns:
             Formatted results with anomalies and optional new entity data
@@ -664,6 +719,9 @@ class EnhancedSpikeAnalyzer:
         entities_analyzed = {}
         for dimension in include_dimensions:
             if dimension in not_read:
+                continue
+            if entity_history is not None:
+                entities_analyzed[dimension] = entity_history[dimension]["entities"]
                 continue
             # Count entities from this dimension based on entity_dimension_map
             dimension_entities = {
@@ -732,6 +790,8 @@ class EnhancedSpikeAnalyzer:
             result["dimensions_not_read"] = not_read
         if incomplete:
             result["dimensions_incomplete"] = incomplete
+        if entity_history is not None:
+            result["entity_history"] = entity_history
 
         return result
 

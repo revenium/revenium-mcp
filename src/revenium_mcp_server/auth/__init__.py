@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from ..config_store import get_config_value
 from ..constants import DEFAULT_BASE_URL
+from ..platform_api_key import sendable_api_key
 from .caller_scope import CallerScope
 
 
@@ -46,14 +47,16 @@ class EnvironmentType(str, Enum):
 class AuthConfig(BaseModel):
     """Authentication configuration model."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     api_key: Optional[str] = Field(
         None,
+        repr=False,
         description="Revenium API key. Exactly one of api_key / clerk_jwt must be set.",
     )
     clerk_jwt: Optional[str] = Field(
         None,
+        repr=False,
         description=(
             "Verified Clerk access token forwarded downstream as Bearer. "
             "Exactly one of api_key / clerk_jwt must be set."
@@ -87,7 +90,7 @@ class AuthConfig(BaseModel):
             raise ValueError("API key cannot be empty")
         if len(v.strip()) < 10:
             raise ValueError("API key appears to be too short")
-        return v.strip()
+        return sendable_api_key(v)
 
     @field_validator("clerk_jwt")
     @classmethod
@@ -205,6 +208,7 @@ class ConfigManager:
         api_key = get_config_value("REVENIUM_API_KEY")
         if not api_key:
             raise AuthenticationError("REVENIUM_API_KEY environment variable is required")
+        api_key = sendable_api_key(api_key)
 
         team_id = get_config_value("REVENIUM_TEAM_ID")
         if not team_id:

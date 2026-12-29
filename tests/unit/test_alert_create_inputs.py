@@ -1,5 +1,7 @@
 """BACK-4707: alert windows, the persist wait, refusal wording and a zero threshold."""
 
+import copy
+from enum import Enum
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -8,9 +10,12 @@ from src.revenium_mcp_server.alerts.alert_periods import (
     PLATFORM_REFUSED_PERIODS,
     accepted_period_durations,
 )
+from src.revenium_mcp_server.alerts.update_fidelity import ordered_periods_for
 from src.revenium_mcp_server.auth import AuthConfig
+from src.revenium_mcp_server.capability_manager.static_capabilities import static_capabilities
 from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from src.revenium_mcp_server.common.error_handling import ToolError
+from src.revenium_mcp_server.generated import hypercurrent_models
 from src.revenium_mcp_server.generated.hypercurrent_models import PeriodDuration
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, answer, threshold_alert
@@ -39,8 +44,57 @@ def _alert_with_window(period_duration: str, alert_type: str = "THRESHOLD"):
     }
 
 
+def _alert_of_kind(alert_type: str, data_source: str, period_duration: str):
+    request = _alert_with_window(period_duration, alert_type)
+    request["anomaly_data"]["dataSource"] = data_source
+    if alert_type == "RELATIVE_CHANGE":
+        request["anomaly_data"]["operatorType"] = "INCREASES_BY"
+    return request
+
+
+async def _windows_listed_for(alert_type: str, data_source: str):
+    capabilities = await static_capabilities("alerts")
+    by_kind = capabilities["period_durations_by_alert_type_and_data_source"]
+    return by_kind[alert_type].get(data_source, [])
+
+
+@pytest.fixture
+def contract_periods(monkeypatch):
+    """Replace the contract's PeriodDuration values for one test."""
+
+    def replace(names):
+        contract = Enum("PeriodDuration", {name: name for name in names})
+        monkeypatch.setattr(hypercurrent_models, "PeriodDuration", contract)
+        accepted_period_durations.cache_clear()
+
+    yield replace
+    accepted_period_durations.cache_clear()
+
+
 @pytest.mark.asyncio
 class TestAlertWindows:
+    @pytest.mark.parametrize(
+        "period_duration", [*(member.value for member in PeriodDuration), "TEN_MINUTES", "ONE_DAY"]
+    )
+    @pytest.mark.parametrize("data_source", ["SDK", "PROVIDER"])
+    @pytest.mark.parametrize("alert_type", ["THRESHOLD", "CUMULATIVE_USAGE", "RELATIVE_CHANGE"])
+    async def test_create_accepts_exactly_the_windows_listed_for_the_kind(
+        self, alert_type, data_source, period_duration
+    ):
+        listed = await _windows_listed_for(alert_type, data_source)
+        platform = FakeAnomalyPlatform()
+        create = _tools_over(platform).handle_action(
+            "create", _alert_of_kind(alert_type, data_source, period_duration)
+        )
+
+        if period_duration in listed:
+            await create
+            assert [body["periodDuration"] for body in platform.created_bodies] == [period_duration]
+        else:
+            with pytest.raises(ToolError):
+                await create
+            assert platform.created_bodies == []
+
     async def test_a_thirty_day_window_is_created(self):
         platform = FakeAnomalyPlatform()
 
@@ -85,6 +139,61 @@ def test_accepted_periods_are_the_platform_tracking_periods():
     contract = {member.value for member in PeriodDuration}
     assert set(PLATFORM_REFUSED_PERIODS) <= contract
     assert set(PLATFORM_REFUSED_PERIODS.values()) <= contract
+
+
+@pytest.mark.asyncio
+async def test_the_capability_list_offers_the_accepted_periods():
+    capabilities = await static_capabilities("alerts")
+
+    assert capabilities["period_durations"] == [
+        "FIFTEEN_MINUTES",
+        "THIRTY_MINUTES",
+        "ONE_HOUR",
+        "TWELVE_HOURS",
+        "THIRTY_DAYS",
+        "DAILY",
+        "WEEKLY",
+        "MONTHLY",
+        "QUARTERLY",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_window_added_to_the_contract_is_listed_and_accepted(contract_periods):
+    contract_periods(
+        ["FIFTEEN_MINUTES", "ONE_HOUR", "SIX_HOURS", "THIRTY_DAYS", "DAILY", "WEEKLY", "MONTHLY"]
+    )
+    platform = FakeAnomalyPlatform()
+
+    await _tools_over(platform).handle_action("create", _alert_with_window("SIX_HOURS"))
+    with pytest.raises(ToolError):
+        await _tools_over(platform).handle_action(
+            "create", _alert_with_window("SIX_HOURS", "CUMULATIVE_USAGE")
+        )
+
+    assert [body["periodDuration"] for body in platform.created_bodies] == ["SIX_HOURS"]
+    assert "SIX_HOURS" in (await static_capabilities("alerts"))["period_durations"]
+    assert await _windows_listed_for("THRESHOLD", "SDK") == [
+        "FIFTEEN_MINUTES",
+        "ONE_HOUR",
+        "SIX_HOURS",
+        "DAILY",
+        "WEEKLY",
+        "MONTHLY",
+        "THIRTY_DAYS",
+    ]
+
+
+def test_windows_are_still_listed_when_the_contract_has_no_monthly(contract_periods):
+    contract_periods(["ONE_HOUR", "THIRTY_DAYS", "DAILY", "WEEKLY", "QUARTERLY"])
+
+    assert ordered_periods_for("THRESHOLD", "SDK") == [
+        "ONE_HOUR",
+        "THIRTY_DAYS",
+        "DAILY",
+        "WEEKLY",
+        "QUARTERLY",
+    ]
 
 
 def _alert_waiting_fifteen_minutes() -> FakeAnomalyPlatform:
@@ -412,7 +521,9 @@ class TestNullAndEmptyUpdateInputs:
     @pytest.mark.parametrize("stored_flag", [True, False])
     @pytest.mark.parametrize("spelling", ["is_percentage", "isPercentage"])
     async def test_a_null_percent_flag_keeps_the_stored_flag(self, spelling, stored_flag, cleared):
-        platform = FakeAnomalyPlatform([threshold_alert("a1", isPercentage=stored_flag)])
+        platform = FakeAnomalyPlatform(
+            [threshold_alert("a1", metricType="ERROR_RATE", isPercentage=stored_flag)]
+        )
 
         dry, live = await self._preview_and_update(platform, {spelling: cleared})
 
@@ -650,3 +761,141 @@ class TestAnAddressLongerThanMailAllows:
 
         assert failed is False
         assert platform.created_bodies[-1]["notificationAddresses"] == [address]
+
+
+def _direct_create(alert_type="CUMULATIVE_USAGE", **fields):
+    return {
+        "email": ADDRESS,
+        "anomaly_data": {
+            "name": "Spend",
+            "alertType": alert_type,
+            "metricType": "TOTAL_COST",
+            "threshold": 1000,
+            **fields,
+        },
+    }
+
+
+def _rules_create(rule_type="CUMULATIVE_USAGE", time_window=None, **fields):
+    rule = {"rule_type": rule_type, "metric": "total_cost", "operator": ">", "value": 1000}
+    if time_window is not None:
+        rule["time_window"] = time_window
+    return {
+        "email": ADDRESS,
+        "anomaly_data": {"name": "Spend", "detection_rules": [rule], **fields},
+    }
+
+
+async def _created(request):
+    platform = FakeAnomalyPlatform()
+    await _tools_over(platform).handle_action("create", copy.deepcopy(request))
+    return platform.created_bodies[-1]
+
+
+async def _refusals(request):
+    platform = FakeAnomalyPlatform()
+    texts = []
+    for action in ("validate", "create"):
+        refused, text = await answer(
+            _tools_over(platform).handle_action(action, copy.deepcopy(request))
+        )
+        assert refused is True
+        texts.append(text)
+    assert platform.created_bodies == []
+    return texts
+
+
+@pytest.mark.asyncio
+class TestThePeriodACreateNames:
+    @pytest.mark.parametrize("build", [_direct_create, _rules_create], ids=["direct", "rules"])
+    @pytest.mark.parametrize(
+        "period, stored",
+        [("daily", "DAILY"), ("weekly", "WEEKLY"), ("monthly", "MONTHLY"), ("quarterly", "QUARTERLY")],
+    )
+    async def test_a_budget_is_stored_with_the_period_asked_for(self, build, period, stored):
+        platform = FakeAnomalyPlatform()
+        request = {**build(), "period": period}
+
+        preview = await answer(_tools_over(platform).handle_action("validate", copy.deepcopy(request)))
+        await _tools_over(platform).handle_action("create", copy.deepcopy(request))
+
+        assert f'"periodDuration": "{stored}"' in preview[1]
+        assert platform.created_bodies[-1]["periodDuration"] == stored
+        assert "period" not in platform.created_bodies[-1]
+
+    @pytest.mark.parametrize(
+        "request_body, first, second",
+        [
+            (_direct_create(period="monthly", periodDuration="WEEKLY"), "period 'monthly'", "periodDuration 'WEEKLY'"),
+            (_rules_create(period="monthly", periodDuration="WEEKLY"), "period 'monthly'", "periodDuration 'WEEKLY'"),
+            (_rules_create(time_window="weekly", period="monthly"), "period 'monthly'", "time_window 'weekly'"),
+            (
+                _direct_create(trackingPeriod="weekly", periodDuration="MONTHLY"),
+                "trackingPeriod 'weekly'",
+                "periodDuration 'MONTHLY'",
+            ),
+        ],
+        ids=["direct", "rules", "rule-window", "tracking-period"],
+    )
+    async def test_two_periods_that_disagree_are_refused(self, request_body, first, second):
+        for text in await _refusals(request_body):
+            assert f"{first} and {second} disagree; send one of them. Nothing was created." in text
+
+    @pytest.mark.parametrize(
+        "request_body, stored",
+        [
+            (_rules_create(time_window="monthly", periodDuration="monthly"), "MONTHLY"),
+            (_rules_create(period="monthly", periodDuration="monthly"), "MONTHLY"),
+            (_rules_create("THRESHOLD", "24h", periodDuration="24h"), "DAILY"),
+            (_rules_create("THRESHOLD", "24h", periodDuration="TWENTY_FOUR_HOURS"), "DAILY"),
+            (_rules_create("THRESHOLD", "7d", periodDuration="SEVEN_DAYS"), "WEEKLY"),
+            (_rules_create("THRESHOLD", "1h", periodDuration="one_hour"), "ONE_HOUR"),
+            (_rules_create("THRESHOLD", "24h", periodDuration="twenty-four-hours"), "DAILY"),
+            (_rules_create("THRESHOLD", "7d", periodDuration="seven days"), "WEEKLY"),
+        ],
+    )
+    async def test_one_period_spelled_two_ways_is_created(self, request_body, stored):
+        assert (await _created(request_body))["periodDuration"] == stored
+
+    @pytest.mark.parametrize(
+        "request_body, stored",
+        [
+            (_rules_create(trackingPeriod="monthly"), "MONTHLY"),
+            (_direct_create(trackingPeriod="Monthly"), "MONTHLY"),
+            (_direct_create("THRESHOLD", trackingPeriod="ONE_HOUR"), "ONE_HOUR"),
+            (_direct_create("THRESHOLD", period="weekly"), "WEEKLY"),
+            (_direct_create(tracking_period="monthly"), "MONTHLY"),
+            (_rules_create(tracking_period="monthly"), "MONTHLY"),
+            (_rules_create("THRESHOLD", period="7d"), "WEEKLY"),
+            (_rules_create("THRESHOLD", periodDuration="TWENTY_FOUR_HOURS"), "DAILY"),
+            (_rules_create(time_window="  ", period="monthly"), "MONTHLY"),
+        ],
+    )
+    async def test_every_period_field_is_stored(self, request_body, stored):
+        assert (await _created(request_body))["periodDuration"] == stored
+
+    @pytest.mark.parametrize("build", [_direct_create, _rules_create], ids=["direct", "rules"])
+    @pytest.mark.parametrize("fields", [{}, {"period": ""}, {"period": "  "}, {"trackingPeriod": 0}])
+    async def test_a_budget_with_no_period_is_still_daily(self, build, fields):
+        assert (await _created(build(**fields)))["periodDuration"] == "DAILY"
+
+    @pytest.mark.parametrize("alert_type", ["CUMULATIVE_USAGE", "THRESHOLD"])
+    async def test_a_period_the_alert_cannot_take_is_refused(self, alert_type):
+        for text in await _refusals(_direct_create(alert_type, period="hourly")):
+            assert f"period 'hourly' is not valid for a {alert_type} alert" in text
+            assert "Nothing was created." in text
+
+    @pytest.mark.parametrize("period", ["5m", "one_minute"])
+    async def test_a_refused_rule_period_is_quoted_as_sent(self, period):
+        for text in await _refusals(_rules_create("THRESHOLD", period=period)):
+            assert f"period '{period}' is not valid" in text
+
+
+@pytest.mark.asyncio
+class TestTheWebhookADirectCreateNames:
+    async def test_a_named_webhook_reaches_the_platform(self):
+        body = await _created(_direct_create(webhookConfigurations=["wh-1"]))
+        assert body["webhookConfigurations"] == ["wh-1"]
+
+    async def test_a_null_webhook_is_created_without_one(self):
+        assert "webhookConfigurations" not in await _created(_direct_create(webhookConfigurations=None))

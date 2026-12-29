@@ -5,7 +5,7 @@ debug_auto_discovery tool (enhanced_server.py lines 442-454) to ensure 100% cons
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
@@ -20,13 +20,15 @@ from ..auth.claims_middleware import current_tenant_context
 from ..common.default_slack_configuration import DEFAULT_SLACK_CONFIG_ENV, get_default_slack_config_id
 from ..config_store import get_config_value, get_environment_value
 from ..endpoint_registry import _resolved_app_base_url, _use_new_api, get_endpoint_path
+from ..platform_api_key import sendable_api_key
 
 # Connectivity-probe status values (the "status" key of the api_connectivity dict):
 #   success           - the probe completed a real read (HTTP 200)
 #   permission_denied - the key authenticated but the read was forbidden (HTTP 403)
 #   failed            - the key was rejected (401, see API_AUTH_REJECTED_MESSAGE) or the
 #                       endpoint returned another error status
-#   error             - the request never completed (network/transport failure)
+#   error             - the request never completed (network/transport failure), or the
+#                       configured key was refused before it was sent
 #   not_attempted     - no API key was configured, so nothing was probed
 API_READ_FORBIDDEN_MESSAGE = (
     "The API refused to let this key read data (HTTP 403). The platform returns the "
@@ -87,7 +89,7 @@ class EnvironmentVariableStatus:
     """Status information for an environment variable."""
 
     name: str
-    value: Optional[str]
+    value: Optional[str] = field(repr=False)
     is_set: bool
     is_sensitive: bool
     display_value: str
@@ -254,7 +256,7 @@ class EnvironmentVariableValidator:
         try:
             import httpx
 
-            api_key = os.getenv("REVENIUM_API_KEY")
+            api_key = (os.getenv("REVENIUM_API_KEY") or "").strip()
             from ..constants import DEFAULT_BASE_URL
             base_url = (
                 _resolved_app_base_url()
@@ -265,6 +267,7 @@ class EnvironmentVariableValidator:
             api_result = {"status": "not_attempted", "error": None, "response": None}
 
             if api_key:
+                api_key = sendable_api_key(api_key)
                 # Use a simple business endpoint that should work with basic API key authentication
                 # This is more reliable than health endpoints which may not exist
                 endpoint = get_endpoint_path("data_connected")

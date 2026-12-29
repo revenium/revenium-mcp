@@ -9,6 +9,15 @@ from src.revenium_mcp_server.auth import (
     AuthConfig, ConfigManager, EnvironmentType,
     get_auth_config, get_auth_headers, get_team_id, ensure_authenticated
 )
+from src.revenium_mcp_server.config_store import DiscoveredConfig
+from src.revenium_mcp_server.onboarding.env_validation import EnvironmentVariableStatus
+from tests.unit._helpers_malformed_api_key import (
+    clean_key,
+    key_broken_by,
+    leaked_key_parts,
+    refusal_text,
+    short_key,
+)
 
 
 class TestAuthConfig:
@@ -289,6 +298,19 @@ class TestUtilityFunctions:
         assert config.timeout > 0
 
 
+class TestConfigurationDoesNotOutliveItsTest:
+    """The two tests run in file order: the first leaves a configuration loaded for the second to find."""
+
+    def test_one_test_loads_a_configuration(self, monkeypatch):
+        monkeypatch.setenv("REVENIUM_API_KEY", "key_of_the_earlier_test")
+        monkeypatch.setenv("REVENIUM_TEAM_ID", "team_of_the_earlier_test")
+
+        assert get_auth_config().api_key == "key_of_the_earlier_test"
+
+    def test_the_next_test_reads_its_own_environment(self, mock_env_vars):
+        assert get_auth_config().api_key == "test_api_key_12345"
+
+
 class TestAuthConfigClerkJwt:
     def test_clerk_jwt_headers_use_bearer(self):
         cfg = AuthConfig(
@@ -345,3 +367,63 @@ class TestAuthConfigClerkJwt:
         assert copy.team_id == cfg.team_id
         assert copy.tenant_id == cfg.tenant_id
         assert copy.environment == cfg.environment
+
+
+BAD_FORMAT = "Invalid Revenium API key format"
+
+
+class TestCredentialsAreNotPrinted:
+    """Assertions compare word numbers, so a failure here does not print the key either."""
+
+    @pytest.mark.parametrize(
+        ("refused_key", "reason"),
+        [
+            pytest.param(lambda: key_broken_by("line_feed"), BAD_FORMAT, id="line_feed"),
+            pytest.param(lambda: key_broken_by("nul"), BAD_FORMAT, id="nul"),
+            pytest.param(lambda: key_broken_by("space"), BAD_FORMAT, id="inner_space"),
+            pytest.param(
+                lambda: key_broken_by("non_ascii_letter"), BAD_FORMAT, id="non_ascii_letter"
+            ),
+            pytest.param(short_key, "too short", id="too_short"),
+        ],
+    )
+    def test_a_refused_key_is_not_quoted(self, refused_key, reason):
+        refusal = refusal_text(lambda: AuthConfig(api_key=refused_key(), team_id="team_123"))
+
+        leaked = leaked_key_parts(refusal)
+        assert leaked == []
+        assert reason in refusal
+
+    @pytest.mark.parametrize(
+        "build_settings",
+        [
+            pytest.param(
+                lambda: AuthConfig(api_key=clean_key(), team_id="team_123"),
+                id="auth_config_with_a_key",
+            ),
+            pytest.param(
+                lambda: AuthConfig(clerk_jwt=clean_key(), team_id="team_123"),
+                id="auth_config_with_a_sign_in",
+            ),
+            pytest.param(lambda: DiscoveredConfig(api_key=clean_key()), id="discovered_config"),
+            pytest.param(
+                lambda: EnvironmentVariableStatus(
+                    name="REVENIUM_API_KEY",
+                    value=clean_key(),
+                    is_set=True,
+                    is_sensitive=True,
+                    display_value="SET (hidden)",
+                    category="core",
+                    description="API key",
+                    required=True,
+                    auto_discoverable=False,
+                ),
+                id="environment_variable_status",
+            ),
+        ],
+    )
+    def test_printed_settings_show_no_credential(self, build_settings):
+        settings = build_settings()
+
+        leaked = leaked_key_parts(f"{settings!r} {settings!s}")
+        assert leaked == []

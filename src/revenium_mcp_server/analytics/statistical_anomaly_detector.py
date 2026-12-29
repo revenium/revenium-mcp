@@ -22,6 +22,8 @@ SENSITIVITY_THRESHOLDS = {
     "aggressive": 1.5,  # 1.5 standard deviations (86.6% confidence)
 }
 
+MIN_POINTS_FOR_BASELINE = 3
+
 # How a cost source entered the window: no cost in the comparison period at all,
 # or none in at least half of its buckets
 NEW_ENTITY = "new_entity"
@@ -97,7 +99,7 @@ class StatisticalAnomalyDetector:
         Returns:
             List of (time_index, AnomalyResult) tuples for detected anomalies
         """
-        if len(time_values) < 3:
+        if len(time_values) < MIN_POINTS_FOR_BASELINE:
             self.logger.debug(f"Insufficient data points for {entity_name}: {len(time_values)}")
             return []
 

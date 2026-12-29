@@ -7,7 +7,6 @@ import pytest
 from src.revenium_mcp_server.auth import AuthConfig
 from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from src.revenium_mcp_server.common.error_handling import ErrorCodes, ToolError
-from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, threshold_alert
 from tests.unit._helpers_registered_closures import call_through_the_boundary
@@ -337,7 +336,7 @@ class TestTheRegisteredTool:
         platform.update_anomaly.assert_not_awaited()
 
 
-class TestTheAlertSchemasDocumentChangeReason:
+class TestTheAlertToolDocumentsChangeReason:
     @pytest.mark.asyncio
     async def test_the_input_schema_declares_change_reason_inside_anomaly_data(self):
         anomaly_data = (await AlertManagement()._get_input_schema())["properties"]["anomaly_data"]
@@ -346,13 +345,6 @@ class TestTheAlertSchemasDocumentChangeReason:
         assert change_reason["maxLength"] == 500
         assert "never returned" in change_reason["description"]
         assert "changes nothing" in change_reason["description"]
-
-    def test_the_validator_schema_declares_change_reason_inside_anomaly_data(self):
-        schema = JSONSchemaValidator().schemas["manage_alerts"]
-        change_reason = schema["properties"]["anomaly_data"]["properties"]["changeReason"]
-
-        assert change_reason["maxLength"] == 500
-        assert "never returned" in change_reason["description"]
 
     @pytest.mark.asyncio
     async def test_the_capabilities_name_change_reason_on_create_and_update(self):

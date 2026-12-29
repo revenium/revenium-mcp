@@ -2440,7 +2440,7 @@ wheels = [
 
 [[package]]
 name = "revenium-mcp"
-version = "0.15.1"
+version = "0.16.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -2475,6 +2475,7 @@ dev = [
     { name = "pytest-socket" },
     { name = "pytest-xdist" },
     { name = "redis" },
+    { name = "rpds-py" },
     { name = "ruff" },
     { name = "types-aiofiles" },
     { name = "types-psutil" },
@@ -2535,6 +2536,7 @@ requires-dist = [
     { name = "redis", marker = "extra == 'dev'", specifier = "<8.2" },
     { name = "redis", marker = "extra == 'test'", specifier = "<8.2" },
     { name = "requests-mock", marker = "extra == 'test'", specifier = ">=1.10.0" },
+    { name = "rpds-py", marker = "extra == 'dev'", specifier = "<2026.12" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4.0" },
     { name = "structlog", specifier = ">=23.0.0" },
     { name = "types-aiofiles", marker = "extra == 'dev'" },

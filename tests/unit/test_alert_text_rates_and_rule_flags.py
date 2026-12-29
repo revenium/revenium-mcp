@@ -37,8 +37,8 @@ def test_a_count_of_calls_maps_to_a_metric_the_platform_accepts(processor, text)
     parsed = processor.parse_alert_request(text)
     api_data = InputValidator.convert_to_api_format(parsed)
 
-    assert parsed["metric"] == "REQUESTS_PER_MINUTE"
-    assert api_data["metricType"] == "REQUESTS_PER_MINUTE"
+    assert parsed["metric"] == "REQUEST_COUNT"
+    assert api_data["metricType"] == "REQUEST_COUNT"
 
 
 @pytest.mark.parametrize(

@@ -263,22 +263,6 @@ class TestSourceManagerCreate:
         assert data["resource"] == "https://api.example.com"
 
     @pytest.mark.asyncio
-    async def test_create_source_moves_authentication_to_configuration(self, source_manager, mock_client):
-        """Create moves top-level authentication into configuration."""
-        mock_client.create_source.return_value = {"id": "s_new"}
-
-        await source_manager.create_source({
-            "source_data": {
-                "name": "Secure API",
-                "type": "api",
-                "authentication": {"type": "bearer", "token": "abc"},
-            }
-        })
-
-        data = mock_client.create_source.call_args[0][0]
-        assert data["configuration"]["authentication"]["type"] == "bearer"
-
-    @pytest.mark.asyncio
     async def test_create_source_adds_owner_id_when_available(self, source_manager, mock_client):
         """Create adds ownerId from config store when available."""
         mock_client.create_source.return_value = {"id": "s_new"}
@@ -577,9 +561,12 @@ class TestSourceManagementHandleAction:
 
     @pytest.mark.asyncio
     async def test_delete_dry_run_returns_preview(self, source_mgmt):
-        """Delete with dry_run=True returns warning preview."""
+        """Delete with dry_run=True reads the source and returns a warning preview."""
         with patch.object(source_mgmt, "get_client", new_callable=AsyncMock) as mock_gc:
-            mock_gc.return_value = MagicMock()
+            mock_client = MagicMock()
+            mock_client.get_source_by_id = AsyncMock(return_value={"id": "s1", "name": "Stored"})
+            mock_client.delete_source = AsyncMock()
+            mock_gc.return_value = mock_client
 
             result = await source_mgmt.handle_action(
                 "delete",
@@ -589,6 +576,9 @@ class TestSourceManagementHandleAction:
         assert len(result) >= 1
         assert "DRY RUN" in result[0].text
         assert "cannot be undone" in result[0].text.lower()
+        assert "s1 (Stored)" in result[0].text
+        mock_client.get_source_by_id.assert_awaited_once_with("s1")
+        mock_client.delete_source.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_create_auto_generates_api_source_fields(self, source_mgmt):
@@ -680,7 +670,7 @@ class TestSourceManagementHandleAction:
         assert body["sourceType"] == "API"
 
     @pytest.mark.asyncio
-    async def test_create_log_line_redacts_connection_string_and_authentication(
+    async def test_create_log_line_redacts_connection_string_and_url(
         self, source_mgmt
     ):
         """BACK-4662: credentials the create path now forwards never reach the log."""
@@ -695,7 +685,6 @@ class TestSourceManagementHandleAction:
                         "name": "DB",
                         "type": "api",
                         "url": "https://user:url-secret-456@api.example.com",
-                        "authentication": {"type": "bearer", "token": "auth-secret-789"},
                     },
                 },
             )
@@ -704,11 +693,10 @@ class TestSourceManagementHandleAction:
 
         logged = "".join(str(message) for message in captured)
         assert "SOURCE DEBUG" in logged
-        for secret in ("conn-secret-123", "url-secret-456", "auth-secret-789"):
+        for secret in ("conn-secret-123", "url-secret-456"):
             assert secret not in logged
         # The platform still receives every field.
         assert body["configuration"]["connection_string"] == "postgres://u:conn-secret-123@db/x"
-        assert body["configuration"]["authentication"]["token"] == "auth-secret-789"
         assert body["resource"] == "https://user:url-secret-456@api.example.com"
 
     @pytest.mark.asyncio
@@ -1060,23 +1048,14 @@ class TestSourceFieldsTheCreateKeeps:
         assert "Not stored by the platform: sourceType (stored as 'UNKNOWN')." in text
 
     @pytest.mark.asyncio
-    async def test_a_dropped_url_metadata_and_authentication_are_named(self, source_mgmt):
+    async def test_a_dropped_url_and_metadata_are_named(self, source_mgmt):
         _, text = await self._create(
             source_mgmt,
-            {
-                "name": "Api",
-                "url": "https://api.example.com",
-                "metadata": "a=1",
-                "authentication": {"type": "bearer", "token": "auth-secret-789"},
-            },
+            {"name": "Api", "url": "https://api.example.com", "metadata": "a=1"},
             {"id": "s1", "name": "Api", "type": "API", "resource": None, "metadata": ""},
         )
 
-        assert (
-            "Not stored by the platform: authentication, metadata (stored as ''), "
-            "url (stored as None)." in text
-        )
-        assert "auth-secret-789" not in text.split("Not stored by the platform", 1)[1].split("\n")[0]
+        assert "Not stored by the platform: metadata (stored as ''), url (stored as None)." in text
 
     @pytest.mark.asyncio
     async def test_a_list_the_platform_empties_is_named(self, source_mgmt):

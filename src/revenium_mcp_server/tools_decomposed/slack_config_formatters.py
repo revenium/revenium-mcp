@@ -11,13 +11,14 @@ from typing import Any, Dict, List
 from mcp.types import TextContent
 
 from ..agent_friendly.response_formatting import is_past_last_page, past_last_page_sentence
+from ..auth.scoped_login_refusal import caller_may_run
 from ..common.default_slack_configuration import HOSTED_DEFAULT_LIFETIME_NOTE
 
 
 def format_configurations_list(
     response: Dict[str, Any], page: int, size: int = 20
 ) -> List[TextContent]:
-    """Format configurations list response."""
+    """Format configurations list response, suggesting only the actions the caller may run."""
     configurations = response.get("content", [])
     total_elements = response.get("totalElements", 0)
     total_pages = response.get("totalPages", 0)
@@ -32,13 +33,15 @@ def format_configurations_list(
         ]
 
     if not configurations:
+        add_one = (
+            "\n\n**To add a configuration:**\nUse `get_slack(action='initiate_oauth')` to start setup."
+            if caller_may_run("get_slack", "initiate_oauth")
+            else ""
+        )
         return [
             TextContent(
                 type="text",
-                text="# No Slack Configurations Found\n\n"
-                "No Slack configurations are currently set up.\n\n"
-                "**To add a configuration:**\n"
-                "Use `get_slack(action='initiate_oauth')` to start setup.",
+                text="# No Slack Configurations Found\n\nNo Slack configurations are currently set up." + add_one,
             )
         ]
 
@@ -63,14 +66,15 @@ def format_single_config_summary(config: Dict[str, Any], index: int) -> str:
     # Use correct API field names from the actual response
     channel_name = config.get("channelName", "N/A")
     team_name = config.get("teamName") or config.get("team", {}).get("label", "Unknown Workspace")
-    created_date = config.get("created", "Unknown")
+    created = config.get("created")
+    created_line = f"- **Created:** {created}\n" if created else ""
 
     return (
         f"## {index}. {name}\n"
         f"- **ID:** `{config_id}`\n"
         f"- **Workspace:** {team_name}\n"
         f"- **Channel:** {channel_name}\n"
-        f"- **Created:** {created_date}\n\n"
+        f"{created_line}\n"
     )
 
 
@@ -94,13 +98,20 @@ def format_pagination_info(page: int, total_pages: int, size: int = 20) -> str:
     return result
 
 
+_USAGE_HINTS = (
+    ("get_slack", "get_configuration", "- View details: `get_slack(action='get_configuration', config_id='CONFIG_ID')`\n"),
+    (
+        "manage_slack",
+        "set_default_configuration",
+        "- Set as default: `manage_slack(action='set_default_configuration', config_id='CONFIG_ID')`\n",
+    ),
+)
+
+
 def format_usage_instructions() -> str:
-    """Format usage instructions."""
-    return (
-        "\n**Usage:**\n"
-        "- View details: `get_slack(action='get_configuration', config_id='CONFIG_ID')`\n"
-        "- Set as default: `manage_slack(action='set_default_configuration', config_id='CONFIG_ID')`\n"
-    )
+    """The follow-up actions on a listed configuration the caller may run; nothing when none are."""
+    hints = [hint for tool, action, hint in _USAGE_HINTS if caller_may_run(tool, action)]
+    return "\n**Usage:**\n" + "".join(hints) if hints else ""
 
 
 def format_configuration_details(

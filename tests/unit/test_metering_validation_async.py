@@ -3,7 +3,7 @@
 Covers _validate_fast_checks, _validate_required_fields, _validate_numeric_fields,
 _validate_string_fields, _validate_optional_fields, _validate_boolean_fields,
 _validate_float_fields, _validate_timestamp_fields, _validate_special_fields,
-_validate_transaction_inputs_async, and _validate_transaction_inputs_with_details.
+and _validate_transaction_inputs_async.
 """
 
 import pytest
@@ -1132,24 +1132,18 @@ class TestValidateTransactionInputsAsync:
 
 
 # ===========================================================================
-# _validate_transaction_inputs_with_details
+# _validate_transaction_inputs_async: verdicts per field
 # ===========================================================================
 
 
-class TestValidateTransactionInputsWithDetails:
-
-    @pytest.mark.asyncio
-    async def test_valid_inputs_returns_valid_true(self):
-        mgr = _mgr()
-        result = await mgr._validate_transaction_inputs_with_details(VALID_TX.copy())
-        assert result["valid"] is True
-        assert "All inputs are valid" in result["message"]
+@pytest.mark.usefixtures("bypass_response_cache")
+class TestLiveValidatorVerdicts:
 
     @pytest.mark.asyncio
     async def test_old_subscriber_format_short_circuits(self):
         mgr = _mgr()
         args = {**VALID_TX, "subscriber_email": "old@test.com"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "subscriber" in result["message"].lower() or "SUBSCRIBER" in result["message"]
 
@@ -1157,7 +1151,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_task_id_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "task_id": "t1"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "task_id" in result["message"]
         # Regression: the API silently ignores task_id, it does not 400 — the
@@ -1169,7 +1163,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_negative_tokens_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "input_tokens": -5}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "positive" in result["message"].lower()
 
@@ -1177,7 +1171,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_string_token_converted(self):
         mgr = _mgr()
         args = {**VALID_TX, "input_tokens": "1000"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is True
         assert args["input_tokens"] == 1000
 
@@ -1185,14 +1179,14 @@ class TestValidateTransactionInputsWithDetails:
     async def test_non_convertible_string_token(self):
         mgr = _mgr()
         args = {**VALID_TX, "duration_ms": "slow"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
 
     @pytest.mark.asyncio
     async def test_model_injection_chars_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "model": "gpt<4"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "invalid characters" in result["message"].lower()
 
@@ -1200,7 +1194,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_empty_model_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "model": "  "}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
 
     @pytest.mark.asyncio
@@ -1208,22 +1202,21 @@ class TestValidateTransactionInputsWithDetails:
         mgr = _mgr()
         for op_type in ["CHAT", "COMPLETION", "EMBEDDING", "FINE_TUNING", "MODERATION"]:
             args = {**VALID_TX, "operation_type": op_type}
-            result = await mgr._validate_transaction_inputs_with_details(args)
+            result = await mgr._validate_transaction_inputs_async(args)
             assert result["valid"] is True, f"Failed for {op_type}"
 
     @pytest.mark.asyncio
-    async def test_operation_type_invalid_value(self):
+    async def test_unlisted_operation_type_is_accepted(self):
         mgr = _mgr()
         args = {**VALID_TX, "operation_type": "INVALID_OP"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
-        assert result["valid"] is False
-        assert "operation_type" in result["message"]
+        result = await mgr._validate_transaction_inputs_async(args)
+        assert result["valid"] is True
 
     @pytest.mark.asyncio
     async def test_is_streamed_string_coercion(self):
         mgr = _mgr()
         args = {**VALID_TX, "is_streamed": "true"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is True
         assert args["is_streamed"] is True
 
@@ -1231,14 +1224,14 @@ class TestValidateTransactionInputsWithDetails:
     async def test_is_streamed_invalid_string(self):
         mgr = _mgr()
         args = {**VALID_TX, "is_streamed": "maybe"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
 
     @pytest.mark.asyncio
     async def test_optional_string_too_long(self):
         mgr = _mgr()
         args = {**VALID_TX, "organization_name": "x" * 501}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Too long" in result["message"]
 
@@ -1246,7 +1239,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_optional_string_injection_chars(self):
         mgr = _mgr()
         args = {**VALID_TX, "agent": "bot&evil"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "invalid characters" in result["message"].lower()
 
@@ -1254,7 +1247,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_quality_score_out_of_range(self):
         mgr = _mgr()
         args = {**VALID_TX, "response_quality_score": 2.0}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "between 0.0 and 1.0" in result["message"]
 
@@ -1262,7 +1255,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_quality_score_string_conversion(self):
         mgr = _mgr()
         args = {**VALID_TX, "response_quality_score": "0.5"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is True
         assert args["response_quality_score"] == 0.5
 
@@ -1270,7 +1263,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_timestamp_missing_z_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "request_time": "2025-06-16T15:30:45.123"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Z" in result["message"]
 
@@ -1278,14 +1271,14 @@ class TestValidateTransactionInputsWithDetails:
     async def test_timestamp_malformed_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "response_time": "not-a-dateZ"}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
 
     @pytest.mark.asyncio
     async def test_time_to_first_token_negative(self):
         mgr = _mgr()
         args = {**VALID_TX, "time_to_first_token": -1}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "non-negative" in result["message"].lower()
 
@@ -1293,7 +1286,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_time_to_first_token_too_large(self):
         mgr = _mgr()
         args = {**VALID_TX, "time_to_first_token": 60001}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Too large" in result["message"]
 
@@ -1306,21 +1299,11 @@ class TestValidateTransactionInputsWithDetails:
             "response_quality_score": 5.0,
             "is_streamed": "maybe",
         }
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Validation Error" in result["message"]
         # Should include quick fixes
         assert "Quick Fixes" in result["message"]
-
-    @pytest.mark.asyncio
-    async def test_combination_warnings_on_success(self):
-        mgr = _mgr()
-        args = {**VALID_TX, "response_quality_score": 0.9}
-        result = await mgr._validate_transaction_inputs_with_details(args)
-        assert result["valid"] is True
-        # May include progressive enhancement suggestions
-        if "is_streamed" in result["message"]:
-            assert "suggestions" in result["message"].lower() or "Enhancement" in result["message"]
 
     @pytest.mark.asyncio
     async def test_exception_caught_returns_error(self):
@@ -1328,7 +1311,7 @@ class TestValidateTransactionInputsWithDetails:
         with patch.object(
             mgr, "_check_for_old_subscriber_format", side_effect=RuntimeError("kaboom")
         ):
-            result = await mgr._validate_transaction_inputs_with_details(VALID_TX.copy())
+            result = await mgr._validate_transaction_inputs_async(VALID_TX.copy())
         assert result["valid"] is False
         assert "kaboom" in result["message"]
 
@@ -1336,7 +1319,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_over_10m_tokens_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "output_tokens": 10_000_001}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "too large" in result["message"].lower() or "Value too large" in result["message"]
 
@@ -1344,7 +1327,7 @@ class TestValidateTransactionInputsWithDetails:
     async def test_model_too_long_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "model": "m" * 201}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Too long" in result["message"]
 
@@ -1352,6 +1335,6 @@ class TestValidateTransactionInputsWithDetails:
     async def test_non_int_token_type_rejected(self):
         mgr = _mgr()
         args = {**VALID_TX, "input_tokens": 3.14}
-        result = await mgr._validate_transaction_inputs_with_details(args)
+        result = await mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Expected integer" in result["message"]

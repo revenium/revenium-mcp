@@ -119,6 +119,41 @@ DEPARTMENT_REPORT = {
 }
 
 
+def _department_row(name, department_id, dollars, money):
+    return {
+        "groupName": name,
+        "departmentId": department_id,
+        "metrics": [{"metricType": "SAVING_COST_MONTHLY", "metricResult": dollars}],
+        "findings": [
+            {
+                "assistant": "claude-code",
+                "checkId": "cache-rebuild",
+                "title": "Cache rebuilds",
+                "money": money,
+                "dollars": dollars,
+                "countedDollars": dollars,
+            }
+        ],
+    }
+
+
+INCOMPLETE_DEPARTMENT_REPORT = {
+    **DEPARTMENT_REPORT,
+    "_embedded": {
+        "items": [
+            _department_row("Warehouse", "d3", 3000, "$3,000"),
+            _department_row("Accounting", "d2", 40, "$40"),
+        ]
+    },
+    "page": {"number": 0, "size": 20, "totalElements": 2, "totalPages": 1},
+    "departmentsComplete": False,
+    "departmentNotes": [
+        "Not counted by department, so department figures are at least what is shown: "
+        "Claude Code: Old model versions."
+    ],
+}
+
+
 @pytest.fixture
 def tool():
     with patch(
@@ -148,7 +183,9 @@ async def _refusal(tool, arguments, client):
 
 class TestFixturesMatchTheContract:
     @pytest.mark.parametrize(
-        "report", [_person_report([_person_row(1, 1210)]), DEPARTMENT_REPORT], ids=["person", "department"]
+        "report",
+        [_person_report([_person_row(1, 1210)]), DEPARTMENT_REPORT, INCOMPLETE_DEPARTMENT_REPORT],
+        ids=["person", "department", "incomplete-department"],
     )
     def test_each_fixture_validates_against_the_generated_model(self, report):
         ApiV2AnalyticsAiAssistantsSavingsFindingsGetResponse.model_validate(report)
@@ -280,6 +317,43 @@ class TestDepartmentLevel:
         assert "do not add up to the totals above" in text
         assert "Page 1 of 3, 3 departments in all." in text
         assert "Pass page=1 size=1 for the next page." in text
+
+    @pytest.mark.asyncio
+    async def test_incomplete_departments_keep_their_order_and_ask_for_one_warning(self, tool):
+        text = await _answer(tool, {}, _client(INCOMPLETE_DEPARTMENT_REPORT))
+        assert "1. Warehouse: $3,000 a month" in text
+        assert "2. Accounting: $40 a month" in text
+        assert "ranked by its own amount" in text
+        assert "**Outside the ranked departments**" in text
+        assert "do not add up to the totals above" in text
+        assert "name the largest or smallest when asked" in text
+        assert "number 1 is the largest" in text
+        assert text.count("may be low") == 1
+        assert "can be named as the largest" not in text
+        assert "never re-sort" not in text
+        assert "rows are incomplete" not in text
+
+    @pytest.mark.asyncio
+    async def test_incomplete_departments_with_no_leftover_rows_still_ask_for_one_warning(self, tool):
+        report = {**INCOMPLETE_DEPARTMENT_REPORT, "departmentLeftovers": []}
+        text = await _answer(tool, {}, _client(report))
+        assert "1. Warehouse: $3,000 a month" in text
+        assert "**Outside the ranked departments**" not in text
+        assert text.count("may be low") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "completeness", [{"departmentsComplete": True}, {}], ids=["complete", "not-stated"]
+    )
+    async def test_departments_not_marked_incomplete_stay_numbered_and_ranked(self, tool, completeness):
+        report = {
+            key: value for key, value in DEPARTMENT_REPORT.items() if key != "departmentsComplete"
+        }
+        text = await _answer(tool, {}, _client({**report, **completeness}))
+        assert "1. Engineering: $900 a month" in text
+        assert "ranked by its own amount" in text
+        assert "**Outside the ranked departments**" in text
+        assert "may be low" not in text
 
     @pytest.mark.asyncio
     async def test_a_setup_that_is_not_ready_is_stated(self, tool):

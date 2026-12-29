@@ -8,13 +8,14 @@ discovered from the API without manipulating environment variables.
 import asyncio
 import os
 import threading
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Tuple
 
 from loguru import logger
 
 from . import platform_lockout
 from .constants import DEFAULT_BASE_URL
+from .platform_api_key import RefusedApiKeyError, sendable_api_key
 from .saved_notification_email import SavedNotificationEmail, saved_notification_email
 
 if TYPE_CHECKING:
@@ -48,8 +49,13 @@ def _signed_in_caller_for(env_var_name: str) -> Optional["TenantContext"]:
 
 
 def _discovery_credential() -> Tuple[Optional[str], str]:
-    """The key and platform address env-mode discovery sends /users/me with."""
-    return os.getenv("REVENIUM_API_KEY"), os.getenv("REVENIUM_BASE_URL") or DEFAULT_BASE_URL
+    """The key and platform address env-mode discovery sends /users/me with; no key when it is malformed."""
+    base_url = os.getenv("REVENIUM_BASE_URL") or DEFAULT_BASE_URL
+    try:
+        return sendable_api_key(os.getenv("REVENIUM_API_KEY") or ""), base_url
+    except RefusedApiKeyError as refusal:
+        logger.warning(f"Auto-discovery is off because of REVENIUM_API_KEY: {refusal}")
+        return None, base_url
 
 
 def _caller_identity_value(caller: "TenantContext", env_var_name: str) -> Optional[str]:
@@ -70,7 +76,7 @@ class DiscoveredConfig:
     owner_id: Optional[str] = None
     default_email: Optional[str] = None
     default_slack_config_id: Optional[str] = None
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     base_url: Optional[str] = None
     app_base_url: Optional[str] = None
 
@@ -173,7 +179,7 @@ class ConfigurationStore:
             # Check if we have an API key
             api_key, base_url = _discovery_credential()
             if not api_key:
-                logger.info("No API key available for auto-discovery")
+                logger.info("No usable API key for auto-discovery")
                 return
 
             logger.debug("Attempting configuration auto-discovery...")

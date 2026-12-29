@@ -761,6 +761,86 @@ class TestCreateOfAnExistingExternalId:
         assert "already existed" not in result[0].text
 
 
+class TestCreateFromASentence:
+    UNREAD_SENTENCE = "Set up authentication for bob@acme.com with key AbCd12345"
+    COMPLETE_DATA = {
+        "label": "New Key",
+        "subscriberId": "sub_1",
+        "organizationId": "org_1",
+        "externalId": "ext_key",
+        "externalSecret": "secret123",
+    }
+
+    @staticmethod
+    def _platform(cred_tool, created=None):
+        cred_tool.client.team_id = "team_1"
+        cred_tool.client.resolve_subscriber_email_to_id = AsyncMock(return_value="sub_1")
+        cred_tool.client.resolve_organization_name_to_id = AsyncMock(return_value="org_1")
+        cred_tool.client.create_credential = AsyncMock(return_value=created)
+        return cred_tool.client
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            pytest.param({"text": UNREAD_SENTENCE}, id="advertised wording"),
+            pytest.param(
+                {"text": "Update the credential for bob@acme.com"}, id="another intent"
+            ),
+            pytest.param(
+                {"text": UNREAD_SENTENCE, "credential_data": COMPLETE_DATA},
+                id="beside complete data",
+            ),
+            pytest.param({"text": UNREAD_SENTENCE, "dry_run": True}, id="dry run"),
+        ],
+    )
+    async def test_a_sentence_not_read_as_a_create_is_refused_and_nothing_is_sent(
+        self, cred_tool, arguments
+    ):
+        platform = self._platform(cred_tool)
+
+        with pytest.raises(ToolError) as exc:
+            await cred_tool.handle_action("create", arguments)
+
+        assert exc.value.error_code == ErrorCodes.VALIDATION_ERROR
+        assert exc.value.field == "text"
+        assert "nothing was sent" in exc.value.message
+        assert "no credential was created" in exc.value.message
+        assert "abcd12345" not in _rendered(exc.value).lower()
+        assert exc.value.value is None
+        platform.resolve_subscriber_email_to_id.assert_not_awaited()
+        platform.resolve_organization_name_to_id.assert_not_awaited()
+        platform.create_credential.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_sentence_read_as_a_create_still_creates_the_credential(self, cred_tool):
+        platform = self._platform(
+            cred_tool,
+            created={
+                "id": "new_1",
+                "label": "api key",
+                "subscriber": {"id": "sub_1"},
+                "organization": {"id": "org_1"},
+                "externalSecret": "abcd12345678",
+            },
+        )
+
+        result = await cred_tool.handle_action(
+            "create",
+            {
+                "text": "Create API key for bob@acme.com at techcorp with secret abcd12345678",
+                "credential_data": {"externalId": "ext_key"},
+            },
+        )
+
+        platform.create_credential.assert_awaited_once()
+        sent = platform.create_credential.await_args.args[0]
+        assert sent["subscriberId"] == "sub_1"
+        assert sent["organizationId"] == "org_1"
+        assert sent["externalId"] == "ext_key"
+        assert "Credential create completed successfully" in result[0].text
+
+
 class TestCreatePreviewHeading:
     """BACK-4738: a dry run is a preview, never headed as a completed create."""
 

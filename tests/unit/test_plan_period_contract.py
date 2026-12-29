@@ -184,10 +184,13 @@ class TestOtherCreatePathsRefuseIt:
 
     @pytest.mark.asyncio
     async def test_a_weekly_description_is_refused_instead_of_sent(self):
+        product_data = _product("WEEK")
+        del product_data["description"]
         message, client = await _refusal(
             "create",
             {
-                "description": "A weekly subscription for API access at $10 per week",
+                "description": "A weekly subscription for API access",
+                "product_data": product_data,
                 "dry_run": False,
             },
         )

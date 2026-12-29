@@ -68,6 +68,7 @@ from ..alerts.quick_actions import (
 from ..alerts.semantic_processor import (
     TOOL_METRIC_PHRASES,
     refuse_a_filter_read_from_text,
+    refuse_a_very_long_text,
     refuse_an_undecided_threshold,
     threshold_read_from_text,
 )
@@ -85,6 +86,7 @@ from ..alerts.update_fidelity import (
     TOOL_DIMENSION_METRICS,
     advertised_metric_types,
     advertised_metrics,
+    periods_by_alert_type_and_data_source,
     platform_periods_for,
     refuse_negative_threshold,
     refuse_stored_alert_rule_breach,
@@ -93,7 +95,13 @@ from ..alerts.update_fidelity import (
     tool_dimension_note,
     tool_metric_guidance,
     unsupported_alert_fields_note,
+    agreed_percent_setting,
+    with_percent_settings_read,
+    percent_setting_turned_off_note,
+    without_percent_setting_on_an_amount,
 )
+from ..auth.auth_mode import credentials_are_per_request
+from ..auth.scoped_login_refusal import caller_may_run
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.change_history import CHANGE_AUTHOR_NOTE, CHANGE_ENTRY_FIELDS_NOTE
 from ..common.change_reason import (
@@ -339,7 +347,7 @@ get_changes_summary(anomaly_id="anom_123")      # Who created the alert rule, wh
 _ALERT_TYPE_DESCRIPTIONS = {
     AlertType.THRESHOLD.value: "real-time spike detection on a metric crossing a threshold",
     AlertType.CUMULATIVE_USAGE.value: "budget / quota tracking across a billing period",
-    AlertType.RELATIVE_CHANGE.value: "trend detection — alert when a metric increases or decreases by a percentage",
+    AlertType.RELATIVE_CHANGE.value: "trend detection: alert on a change by a percentage (PERCENT_INCREASE/PERCENT_DECREASE) or by an amount such as dollars (INCREASES_BY/DECREASES_BY)",
 }
 
 
@@ -380,18 +388,62 @@ async def _put_switched(
     return await put_anomaly(client, anomaly_id, body, _NOTHING_WAS[action])
 
 
+def _refuse_a_contradicted_percent_setting(
+    arguments: Dict[str, Any], anomaly_data: Dict[str, Any]
+) -> None:
+    """Refuse a create whose flat percent setting anomaly_data contradicts, instead of dropping it."""
+    flat = arguments.get("isPercentage")
+    if flat is None:
+        return
+    agreed_percent_setting(
+        [
+            ("isPercentage", flat),
+            ("anomaly_data.isPercentage", anomaly_data.get("isPercentage")),
+            ("anomaly_data.is_percentage", anomaly_data.get("is_percentage")),
+        ],
+        "created",
+    )
+
+
+def _switched_body(stored: Dict[str, Any], enabled: bool) -> Dict[str, Any]:
+    """The stored alert with `enabled` changed and no percent setting left on an amount."""
+    return without_percent_setting_on_an_amount({**stored, "enabled": enabled})
+
+
+def _note_paragraph(note: Optional[str]) -> str:
+    return f"\n\n{note}" if note else ""
+
+
+def _noted_line(line: str, note: Optional[str]) -> str:
+    return f"{line}. {note}" if note else line
+
+
+_BULK_LINES_LISTED = 10
+
+
+def _first_lines(lines: List[str], rest_label: str) -> str:
+    listed = "\n".join(lines[:_BULK_LINES_LISTED])
+    if len(lines) <= _BULK_LINES_LISTED:
+        return listed
+    return f"{listed}\n... and {len(lines) - _BULK_LINES_LISTED} {rest_label}"
+
+
 async def _put_enabled(
     client: ReveniumClient,
     anomaly_id: str,
     stored: Dict[str, Any],
     enabled: bool,
     action: str,
-) -> Dict[str, Any]:
-    """PUT the stored alert back with only `enabled` changed, once the platform's rules pass on it."""
-    body = {**stored, "enabled": enabled}
+) -> Tuple[Dict[str, Any], Optional[str]]:
+    """PUT the stored alert back switched, once the platform's rules pass on it.
+
+    Answers the platform's alert, and the note when a percent setting was turned off.
+    """
+    body = _switched_body(stored, enabled)
     refuse_stored_alert_rule_breach(body, stored, action)
     try:
-        return await _put_switched(client, anomaly_id, body, action)
+        updated = await _put_switched(client, anomaly_id, body, action)
+        return updated, percent_setting_turned_off_note(stored)
     except ValidationError as e:
         raise_refusal(e.format_user_message(), error_code=e.error_code, field=e.details.get("field"))
 
@@ -718,11 +770,29 @@ def _format_budget_notice(entry: Dict[str, Any]) -> Optional[str]:
 
 EMPTY_BUDGET_PORTFOLIO = (
     "**Budget Progress Portfolio**\n\n"
-    "No budget alerts on the team your credentials resolve to "
-    "(other teams you can read may have some). Create one with "
-    "`create_cumulative_usage_alert(...)` to start tracking "
-    "period spend."
+    "No budget alerts you can read on the team your credentials resolve to "
+    "(other teams you can read may have some)."
 )
+CREATE_A_BUDGET_ALERT_HINT = " Create one with `create_cumulative_usage_alert(...)` to start tracking period spend."
+
+
+def _empty_budget_portfolio() -> str:
+    """The empty portfolio, suggesting a budget alert only to a caller who may create one."""
+    if caller_may_run("manage_alerts", "create_cumulative_usage_alert"):
+        return EMPTY_BUDGET_PORTFOLIO + CREATE_A_BUDGET_ALERT_HINT
+    return EMPTY_BUDGET_PORTFOLIO
+
+
+def _empty_budget_portfolio_page(page: Any, total: Any) -> Optional[str]:
+    """What an empty page after the first says when the portfolio itself is not known to be empty."""
+    if str(page).strip() in ("", "0") or total == 0:
+        return None
+    return (
+        "**Budget Progress Portfolio**\n\n"
+        f"No budget alert on page {one_line(page, 20)}; read page=0 for the first ones."
+    )
+
+
 PERIOD_TOTALS_HEADING = "**Totals per budget period**"
 PERIOD_TOTALS_SCOPE_NOTE = (
     "Over every budget on the team your credentials resolve to that you can read, on every page, "
@@ -863,6 +933,30 @@ def _coded_refusal(error: ReveniumAPIError, anomaly_id: Any) -> Optional[ToolErr
     )
 
 
+_SELF_TEST_BUILT_IN_LISTS_EXPECTED = """**Alerts self-test**
+
+**Result**: Alerts use the built-in lists of alert types, metrics and operators. This is expected on a server where each caller signs in or sends their own API key. There is nothing you need to do.
+"""
+
+_SELF_TEST_SERVICE_NOT_STARTED = """**Alerts self-test**
+
+**Result**: The capability service did not start on this server, so alerts use the built-in lists of alert types, metrics and operators.
+
+**What to check**:
+- `REVENIUM_API_KEY` is set to your full Revenium API key.
+- `REVENIUM_TEAM_ID` is set to your team's ID. Without it, the server looks the team up with your API key, and that can fail.
+- If both are right, look in the server's log for an error written when it started.
+
+Then restart the server.
+"""
+
+
+def _self_test_without_capability_service() -> str:
+    if credentials_are_per_request():
+        return _SELF_TEST_BUILT_IN_LISTS_EXPECTED
+    return _SELF_TEST_SERVICE_NOT_STARTED
+
+
 def _quick_threshold_label(threshold: Any, is_percentage: bool) -> str:
     return f"{threshold}%" if is_percentage else str(threshold)
 
@@ -889,7 +983,7 @@ class AlertManagement(ToolBase, SlackPromptingMixin):
     """
 
     tool_name = "manage_alerts"
-    tool_description = "AI spending alerts and anomaly monitoring with three alert types: (1) Spike Detection - create_threshold_alert for real-time monitoring, (2) Budget Threshold - create_cumulative_usage_alert for period tracking, (3) Relative Change - create with alertType RELATIVE_CHANGE and INCREASES_BY/DECREASES_BY operators for trend detection. Supports persistence-based triggering with triggerAfterPersistsDuration. Use get_examples() for comprehensive usage guidance."
+    tool_description = "AI spending alerts and anomaly monitoring with three alert types: (1) Spike Detection - create_threshold_alert for real-time monitoring, (2) Budget Threshold - create_cumulative_usage_alert for period tracking, (3) Relative Change - create with alertType RELATIVE_CHANGE and PERCENT_INCREASE/PERCENT_DECREASE (percent) or INCREASES_BY/DECREASES_BY (amount) operators for trend detection. Supports persistence-based triggering with triggerAfterPersistsDuration. Use get_examples() for comprehensive usage guidance."
     business_category = "Revenium Cost Alert Functionality"
     tool_type = ToolType.ANALYTICS
     tool_version = "2.0.0"
@@ -1797,7 +1891,11 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
         create checks run after it, in AnomalyManager.prepare_create.
         """
         refuse_unsupported_alert_fields(arguments, "created")
+        arguments = with_percent_settings_read(arguments)
         anomaly_data = arguments.get("anomaly_data")
+        if isinstance(anomaly_data, dict):
+            anomaly_data = with_percent_settings_read(anomaly_data, "anomaly_data.")
+            _refuse_a_contradicted_percent_setting(arguments, anomaly_data)
         # The MCP signature and the get_examples payloads document these
         # alert fields as flat top-level kwargs, so callers routinely pass
         # them that way — fold every one of them into anomaly_data so the
@@ -1812,6 +1910,8 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
         # values like "" are forwarded to the backend rather than
         # silently dropped at the MCP layer — let the API surface the
         # error instead of pretending the caller never sent the field.
+        # isPercentage is the exception to both: a flat value that disagrees
+        # with the nested one is refused, and a blank one counts as not given.
         flat_fields = (
             "name",
             "alertType",
@@ -1929,6 +2029,8 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
             if field in arguments:
                 direct_params[field] = arguments[field]
 
+        direct_params = with_percent_settings_read(direct_params)
+
         # Merge anomaly_data with direct parameters (direct params win)
         if anomaly_data:
             if not isinstance(anomaly_data, dict):
@@ -1942,6 +2044,11 @@ Comprehensive AI anomaly detection and alert management for the Revenium platfor
                     },
                 )
                 raise_structured_error(error)
+            anomaly_data = with_percent_settings_read(anomaly_data, "anomaly_data.")
+            if "isPercentage" in direct_params:
+                anomaly_data = {
+                    key: value for key, value in anomaly_data.items() if key != "is_percentage"
+                }
             # Start with anomaly_data, then override with direct params
             final_update_data = {**anomaly_data, **direct_params}
         elif direct_params:
@@ -2290,9 +2397,9 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
 - Performance alerts: `create_threshold_alert(...)`
 
 ### **Need Trend/Change Detection?** → Relative Change
-- Cost increase alerts: `create` with `alertType: RELATIVE_CHANGE`, `operatorType: INCREASES_BY`
-- Cost decrease alerts: `create` with `alertType: RELATIVE_CHANGE`, `operatorType: DECREASES_BY`
-- Percentage-based monitoring over daily, weekly, or monthly periods"""
+- Cost increase alerts: `create` with `alertType: RELATIVE_CHANGE`, `operatorType: PERCENT_INCREASE` (percent) or `INCREASES_BY` (amount, such as dollars)
+- Cost decrease alerts: `create` with `alertType: RELATIVE_CHANGE`, `operatorType: PERCENT_DECREASE` (percent) or `DECREASES_BY` (amount, such as dollars)
+- Change monitoring over daily, weekly, or monthly periods"""
 
         # Get metrics using single source of truth with UCM integration
         try:
@@ -2378,6 +2485,14 @@ A rule list or query takes filters with {RULE_LIST_FILTERS_NOTE}
             "Alerts already stored with either operator keep listing and rendering "
             "normally; change the operator with update before you switch one on or "
             "off.\n"
+        )
+
+        text += "\n\n## **Available Windows** (periodDuration)\n"
+        for alert_type, periods_by_data_source in periods_by_alert_type_and_data_source().items():
+            for data_source, periods in periods_by_data_source.items():
+                text += f"- **{alert_type}**, dataSource {data_source}: {', '.join(periods)}\n"
+        text += (
+            "\nWith periodDuration, a new alert that leaves dataSource out takes the SDK windows.\n"
         )
 
         # Filter operators are a separate vocabulary from the operatorType values
@@ -2487,54 +2602,47 @@ The `triggerAfterPersistsDuration` parameter enables sophisticated alert behavio
         self,
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """Test UCM integration status and capabilities."""
+        if not self.ucm_helper:
+            return [TextContent(type="text", text=_self_test_without_capability_service())]
+
         result_text = "**UCM Integration Test Results**\n\n"
+        result_text += "**UCM Helper**: Available\n"
 
-        # Test UCM helper availability
-        if self.ucm_helper:
-            result_text += "**UCM Helper**: Available\n"
+        # Test UCM capabilities call
+        try:
+            ucm_capabilities = await self.ucm_helper.get_capabilities("alerts")
+            if ucm_capabilities:
+                result_text += "**UCM Capabilities**: Successfully retrieved\n"
+                result_text += (
+                    f"**Alert Types**: {len(ucm_capabilities.get('alert_types', []))} types\n"
+                )
+                result_text += (
+                    f"**Metrics**: {len(ucm_capabilities.get('metrics', {}))} categories\n"
+                )
+                result_text += (
+                    f"**Operators**: {len(ucm_capabilities.get('operators', []))} operators\n"
+                )
 
-            # Test UCM capabilities call
-            try:
-                ucm_capabilities = await self.ucm_helper.get_capabilities("alerts")
-                if ucm_capabilities:
-                    result_text += "**UCM Capabilities**: Successfully retrieved\n"
-                    result_text += (
-                        f"**Alert Types**: {len(ucm_capabilities.get('alert_types', []))} types\n"
-                    )
-                    result_text += (
-                        f"**Metrics**: {len(ucm_capabilities.get('metrics', {}))} categories\n"
-                    )
-                    result_text += (
-                        f"**Operators**: {len(ucm_capabilities.get('operators', []))} operators\n"
-                    )
-
-                    # Show sample metrics
-                    metrics = ucm_capabilities.get("metrics", {})
-                    if metrics:
-                        result_text += "\n**Sample UCM Metrics**:\n"
-                        for category, metric_list in list(metrics.items())[
-                            :2
-                        ]:  # Show first 2 categories
-                            result_text += f"- **{category}**: {', '.join(metric_list[:3])}{'...' if len(metric_list) > 3 else ''}\n"
-                else:
-                    result_text += "**UCM Capabilities**: Retrieved but empty\n"
-            except ToolError:
-                # Re-raise ToolError exceptions without modification
-                # This preserves helpful error messages with specific suggestions
-                raise
-            except Exception as e:
-                result_text += f"**UCM Capabilities**: Failed to retrieve - {str(e)}\n"
-        else:
-            result_text += "**UCM Helper**: Not available\n"
-            result_text += "**Reason**: UCM helper was not passed to AlertManagement constructor\n"
+                # Show sample metrics
+                metrics = ucm_capabilities.get("metrics", {})
+                if metrics:
+                    result_text += "\n**Sample UCM Metrics**:\n"
+                    for category, metric_list in list(metrics.items())[
+                        :2
+                    ]:  # Show first 2 categories
+                        result_text += f"- **{category}**: {', '.join(metric_list[:3])}{'...' if len(metric_list) > 3 else ''}\n"
+            else:
+                result_text += "**UCM Capabilities**: Retrieved but empty\n"
+        except ToolError:
+            # Re-raise ToolError exceptions without modification
+            # This preserves helpful error messages with specific suggestions
+            raise
+        except Exception as e:
+            result_text += f"**UCM Capabilities**: Failed to retrieve - {str(e)}\n"
 
         result_text += "\n**Diagnosis**:\n"
-        if self.ucm_helper:
-            result_text += "- UCM integration is working correctly\n"
-            result_text += "- Enhanced metrics should be available in get_capabilities()\n"
-        else:
-            result_text += "- UCM helper is None - check introspection registration\n"
-            result_text += "- Falling back to static capabilities\n"
+        result_text += "- UCM integration is working correctly\n"
+        result_text += "- Enhanced metrics should be available in get_capabilities()\n"
 
         return [TextContent(type="text", text=result_text)]
 
@@ -2988,8 +3096,8 @@ create(
                         type="text",
                         text="""**Relative Change Alert Examples**
 
-These alerts detect percentage-based changes over time periods.
-Use INCREASES_BY or DECREASES_BY operators with daily, weekly, or monthly periods.
+These alerts detect changes over time periods, daily, weekly, or monthly.
+PERCENT_INCREASE and PERCENT_DECREASE compare a percentage; INCREASES_BY and DECREASES_BY compare an amount, such as dollars.
 
 ## **Daily Cost Increase Detection**
 ```json
@@ -2999,7 +3107,7 @@ Use INCREASES_BY or DECREASES_BY operators with daily, weekly, or monthly period
     "name": "Daily Cost Increase Alert",
     "alertType": "RELATIVE_CHANGE",
     "metricType": "TOTAL_COST",
-    "operatorType": "INCREASES_BY",
+    "operatorType": "PERCENT_INCREASE",
     "threshold": 20,
     "isPercentage": true,
     "periodDuration": "DAILY",
@@ -3016,7 +3124,7 @@ Use INCREASES_BY or DECREASES_BY operators with daily, weekly, or monthly period
     "name": "Weekly Cost Drop Alert",
     "alertType": "RELATIVE_CHANGE",
     "metricType": "TOTAL_COST",
-    "operatorType": "DECREASES_BY",
+    "operatorType": "PERCENT_DECREASE",
     "threshold": 30,
     "isPercentage": true,
     "periodDuration": "WEEKLY",
@@ -3032,8 +3140,8 @@ Use INCREASES_BY or DECREASES_BY operators with daily, weekly, or monthly period
   "anomaly_data": {
     "name": "Monthly Token Increase Alert",
     "alertType": "RELATIVE_CHANGE",
-    "metricType": "INPUT_TOKENS",
-    "operatorType": "INCREASES_BY",
+    "metricType": "INPUT_TOKEN_COUNT",
+    "operatorType": "PERCENT_INCREASE",
     "threshold": 50,
     "isPercentage": true,
     "periodDuration": "MONTHLY",
@@ -3052,7 +3160,7 @@ Use INCREASES_BY or DECREASES_BY operators with daily, weekly, or monthly period
       {
         "rule_type": "RELATIVE_CHANGE",
         "metric": "total_cost",
-        "operator": "INCREASES_BY",
+        "operator": "PERCENT_INCREASE",
         "value": 25,
         "time_window": "weekly"
       }
@@ -3063,19 +3171,11 @@ Use INCREASES_BY or DECREASES_BY operators with daily, weekly, or monthly period
 }
 ```
 
-## **Using Natural Language**
-```json
-{
-  "action": "create_from_text",
-  "text": "alert me when costs increase by 20% daily"
-}
-```
-
 **Key Points**:
-- Valid operators: INCREASES_BY, DECREASES_BY
+- Valid operators: PERCENT_INCREASE, PERCENT_DECREASE (percentage); INCREASES_BY, DECREASES_BY (amount)
 - Valid periods: DAILY, WEEKLY, MONTHLY, QUARTERLY
 - Periods outside the valid list above are refused, never clamped; create_from_text turns a sub-daily phrase into DAILY
-- Use `isPercentage: true` for percentage-based thresholds""",
+- `PERCENT_INCREASE` and `PERCENT_DECREASE` take a percentage; `INCREASES_BY` and `DECREASES_BY` take an amount, such as dollars for a cost metric. Only ERROR_RATE and QUALITY_RATE limits are percentages.""",
                     )
                 ]
 
@@ -3194,6 +3294,8 @@ update(
 update(
     anomaly_id="5jXPdv",
     anomaly_data={
+        "metric_type": "error_rate",
+        "threshold": 5,
         "is_percentage": true  # Converts to isPercentage
     }
 )
@@ -3313,7 +3415,7 @@ The update action supports user-friendly parameter names that are automatically 
 | `metric_type` | `metricType` | `"metric_type": "total_cost"` |
 | `operator_type` | `operatorType` | `"operator_type": "greater_than"` |
 | `period_minutes` | `periodDuration` | `"period_minutes": 15` |
-| `is_percentage` | `isPercentage` | `"is_percentage": true` |
+| `is_percentage` | `isPercentage` | `"metric_type": "error_rate", "is_percentage": true` |
 | `trigger_after_persists_duration` | `triggerAfterPersistsDuration` | `"trigger_after_persists_duration": "FIFTEEN_MINUTES"` |
 
 ### **Period Minutes Conversion**
@@ -3361,7 +3463,7 @@ update(
 ## **Quick Start**
 - `get_examples(alert_type="budget_threshold")` - Budget/quota examples with filtering
 - `get_examples(alert_type="threshold")` - Real-time monitoring examples with filtering
-- `get_examples(alert_type="relative_change")` - Trend detection with INCREASES_BY/DECREASES_BY
+- `get_examples(alert_type="relative_change")` - Trend detection with PERCENT_INCREASE/PERCENT_DECREASE (percent) or INCREASES_BY/DECREASES_BY (amount)
 - `get_examples(alert_type="update")` - How to update existing alerts (including Slack setup)
 
 ## **Alert Type Decision**
@@ -3382,10 +3484,10 @@ update(
 - Example: "Alert when cost per 15 minutes exceeds $200"
 
 ### **Relative Change** (RELATIVE_CHANGE)
-- Detects percentage-based changes over time
-- Uses INCREASES_BY or DECREASES_BY operators
+- Detects changes over time
+- PERCENT_INCREASE and PERCENT_DECREASE compare a percentage; INCREASES_BY and DECREASES_BY compare an amount, such as dollars
 - Supports daily, weekly, monthly, and quarterly periods
-- Example: "Alert when costs increase by 20% daily"
+- Example: `create(anomaly_data={"name": "Daily cost jump", "alertType": "RELATIVE_CHANGE", "metricType": "TOTAL_COST", "operatorType": "PERCENT_INCREASE", "threshold": 20, "isPercentage": true, "periodDuration": "DAILY"})`
 
 ## **Persistence-Based Alerting**
 
@@ -3554,7 +3656,7 @@ create(resource_type="anomalies", anomaly_data={
 
 ### **Method Selection Guide**
 - **Simple alerts**: Use convenience methods (`create_threshold_alert`, `create_cumulative_usage_alert`)
-- **Relative change detection**: Use `create` with `alertType: RELATIVE_CHANGE` and `INCREASES_BY`/`DECREASES_BY` operators
+- **Relative change detection**: Use `create` with `alertType: RELATIVE_CHANGE` and `PERCENT_INCREASE`/`PERCENT_DECREASE` (percent) or `INCREASES_BY`/`DECREASES_BY` (amount) operators
 - **Complex filtering**: Use standard method with `anomaly_data`
 - **Custom operators**: Use standard method with `anomaly_data`
 - **Multiple conditions**: Use standard method with `anomaly_data`
@@ -4148,6 +4250,7 @@ create(resource_type="anomalies", anomaly_data={
                         ],
                     },
                 )
+            refuse_a_very_long_text(text)
             refuse_an_undecided_threshold(text)
 
             notification_config = self._notification_config_or_refuse(arguments)
@@ -4431,7 +4534,7 @@ create(resource_type="anomalies", anomaly_data={
 
         try:
             current_anomaly = await client.get_anomaly_by_id(str(anomaly_id))
-            updated_anomaly = await _put_enabled(
+            updated_anomaly, note = await _put_enabled(
                 client, str(anomaly_id), current_anomaly, True, "enable"
             )
 
@@ -4441,7 +4544,7 @@ create(resource_type="anomalies", anomaly_data={
                     text=f"**Alert Enabled Successfully**\n\n"
                     f"**Name**: {updated_anomaly.get('name') or 'Unnamed'}\n"
                     f"**ID**: `{anomaly_id}`\n"
-                    f"**Status**: Now enabled and monitoring",
+                    f"**Status**: Now enabled and monitoring{_note_paragraph(note)}",
                 )
             ]
 
@@ -4498,7 +4601,7 @@ create(resource_type="anomalies", anomaly_data={
 
         try:
             current_anomaly = await client.get_anomaly_by_id(str(anomaly_id))
-            updated_anomaly = await _put_enabled(
+            updated_anomaly, note = await _put_enabled(
                 client, str(anomaly_id), current_anomaly, False, "disable"
             )
 
@@ -4508,7 +4611,7 @@ create(resource_type="anomalies", anomaly_data={
                     text=f"**Alert Disabled Successfully**\n\n"
                     f"**Name**: {updated_anomaly.get('name') or 'Unnamed'}\n"
                     f"**ID**: `{anomaly_id}`\n"
-                    f"**Status**: Now disabled and not monitoring",
+                    f"**Status**: Now disabled and not monitoring{_note_paragraph(note)}",
                 )
             ]
 
@@ -4603,14 +4706,15 @@ create(resource_type="anomalies", anomaly_data={
         for anomaly_id in anomaly_ids:
             try:
                 current_anomaly = await client.get_anomaly_by_id(anomaly_id)
-                body = {**current_anomaly, "enabled": enabled}
+                body = _switched_body(current_anomaly, enabled)
                 breach = stored_alert_refusal(body, current_anomaly, action)
                 if breach is not None:
                     results.append(f"Failed: {anomaly_id}: {breach.message}")
                     failed += 1
                     continue
                 updated_anomaly = await _put_switched(client, anomaly_id, body, action)
-                results.append(f"Success: {alert_label(updated_anomaly.get('name'), anomaly_id)}")
+                line = f"Success: {alert_label(updated_anomaly.get('name'), anomaly_id)}"
+                results.append(_noted_line(line, percent_setting_turned_off_note(current_anomaly)))
                 successful += 1
             except ToolError:
                 # Re-raise ToolError exceptions without modification
@@ -4718,6 +4822,7 @@ create(resource_type="anomalies", anomaly_data={
         successful = 0
         failed = 0
         already_set = 0
+        turned_off_lines: List[str] = []
 
         for anomaly in inventory.anomalies:
             anomaly_id = anomaly.get("id")
@@ -4729,14 +4834,16 @@ create(resource_type="anomalies", anomaly_data={
 
             try:
                 current_anomaly = await client.get_anomaly_by_id(str(anomaly_id))
-                body = {**current_anomaly, "enabled": enabled}
+                body = _switched_body(current_anomaly, enabled)
                 breach = stored_alert_refusal(body, current_anomaly, action)
                 if breach is not None:
                     results.append(f"Failed: {anomaly_name}: {breach.message}")
                     failed += 1
                     continue
                 await _put_switched(client, str(anomaly_id), body, action)
-                results.append(f"{done_label}: {anomaly_name}")
+                note = percent_setting_turned_off_note(current_anomaly)
+                line = _noted_line(f"{done_label}: {anomaly_name}", note)
+                (turned_off_lines if note else results).append(line)
                 successful += 1
             except Exception as e:
                 results.append(f"Failed: {anomaly_name}: {str(e)}")
@@ -4753,10 +4860,12 @@ create(resource_type="anomalies", anomaly_data={
         )
         result_text += inventory.coverage_note(f"alerts were {done_label.lower()}")
 
+        if turned_off_lines:
+            result_text += f"\n\n**Percent setting turned off:** {len(turned_off_lines)}\n"
+            result_text += _first_lines(turned_off_lines, "more not listed")
+
         if results:
-            result_text += "\n\n**Details:**\n" + "\n".join(results[:10])
-            if len(results) > 10:
-                result_text += f"\n... and {len(results) - 10} more"
+            result_text += "\n\n**Details:**\n" + _first_lines(results, "more")
 
         return _bulk_answer(result_text, successful, failed)
 
@@ -4783,7 +4892,7 @@ create(resource_type="anomalies", anomaly_data={
             current_status = current_anomaly.get("enabled", True)
             new_status = not current_status
 
-            updated_anomaly = await _put_enabled(
+            updated_anomaly, note = await _put_enabled(
                 client, str(anomaly_id), current_anomaly, new_status, "toggle"
             )
 
@@ -4797,7 +4906,7 @@ create(resource_type="anomalies", anomaly_data={
                     f"**ID**: `{anomaly_id}`\n"
                     f"**Previous Status**: {'Enabled' if current_status else 'Disabled'}\n"
                     f"**New Status**: {'Enabled' if new_status else 'Disabled'}\n\n"
-                    f"The alert is now {status_text}.",
+                    f"The alert is now {status_text}.{_note_paragraph(note)}",
                 )
             ]
 
@@ -5287,7 +5396,10 @@ create(resource_type="anomalies", anomaly_data={
         totals = _period_totals_list(result)
 
         if not entries and not totals:
-            text = EMPTY_BUDGET_PORTFOLIO
+            text = (
+                _empty_budget_portfolio_page(page, pagination.get("totalElements"))
+                or _empty_budget_portfolio()
+            )
             if totals_requested and totals is None:
                 text += f"\n\n{PERIOD_TOTALS_MISSING}"
             return [TextContent(type="text", text=text)]
@@ -5560,12 +5672,12 @@ create(resource_type="anomalies", anomaly_data={
                 },
                 "isPercentage": {
                     "anyOf": [{"type": "boolean"}, {"type": "string"}, {"type": "null"}],
-                    "description": "Whether the threshold is a percentage (e.g. ERROR_RATE alerts) rather than an absolute value",
+                    "description": "Whether the threshold is a percentage. Only ERROR_RATE, QUALITY_RATE and PERCENT_INCREASE/PERCENT_DECREASE thresholds are; any other is an amount, such as dollars",
                 },
                 # Optional alert configuration
                 "period": {
                     "type": "string",
-                    "description": "Period for budget alerts (daily, weekly, monthly, quarterly); on update, any other alert takes the periodDuration values it accepts, in lower case (for example weekly or thirty_days)",
+                    "description": "Period for budget alerts (daily, weekly, monthly, quarterly); any other alert takes the periodDuration values it accepts, in lower case (for example weekly or thirty_days)",
                 },
                 "period_minutes": {
                     "anyOf": [{"type": "number"}, {"type": "string"}],
@@ -5586,7 +5698,7 @@ create(resource_type="anomalies", anomaly_data={
                 "alertType": {
                     "type": "string",
                     "enum": ["THRESHOLD", "CUMULATIVE_USAGE", "RELATIVE_CHANGE"],
-                    "description": "Monitoring strategy: an absolute threshold, accumulation over a period, or period-over-period change. RELATIVE_CHANGE requires an INCREASES_BY/DECREASES_BY operator",
+                    "description": "Monitoring strategy: an absolute threshold, accumulation over a period, or period-over-period change. RELATIVE_CHANGE requires PERCENT_INCREASE/PERCENT_DECREASE (percent) or INCREASES_BY/DECREASES_BY (amount, such as dollars)",
                 },
                 "metricType": {
                     "type": "string",

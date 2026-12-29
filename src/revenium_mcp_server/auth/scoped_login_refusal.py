@@ -3,8 +3,9 @@
 The platform refuses these logins every endpoint outside a short allowlist
 (``auth/scoped_caller_policy.py``). ReveniumClient refuses such a request before
 sending it, and turns a 403 that names no cause of its own into the same
-refusal, so no tool's own handling can report it as a missing record, a
-disabled feature or an API-key problem. Each refusal is noted on the tool call
+refusal, so no tool's own handling can report it as a missing record or an
+API-key problem. A feature gate's 403 becomes a refusal saying the feature is
+off for the team, except for the actions that word it themselves. Each refusal is noted on the tool call
 running at the time (``ScopedCall``), which the tool layer
 (``common/scoped_login_answer.py``) reads once the call ends. A usage report
 the analytics host cannot cut to the login's reach (``OVERSIZED_REACH_STATUS`` ``OVERSIZED_REACH_CODE``)
@@ -17,7 +18,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Iterator, List, Mapping, Optional
+from typing import FrozenSet, Iterator, List, Mapping, Optional, Tuple
 
 from ..endpoint_registry import _resolved_app_base_url
 from ..tool_error import ErrorCodes, ToolError
@@ -56,6 +57,25 @@ _WORDING: Mapping[ScopedLogin, _LoginWording] = {
 
 OVERSIZED_REACH_CODE = "DEPARTMENT_TOO_LARGE"
 OVERSIZED_REACH_STATUS = 422
+
+# The platform's feature gates (RequiresFeature, CheckLimitsGate) answer 403 with this text and no
+# code; it names a cause of its own, so it is not the platform closing the request to the login.
+_FEATURE_GATE_TEXT = "feature not available"
+
+
+def names_a_feature_gate(platform_text: str) -> bool:
+    return _FEATURE_GATE_TEXT in platform_text.lower()
+
+
+# The open actions whose tools word a feature gate's 403 themselves, keyed like ``ScopedCall``.
+# Any other action's managers read a 403 as a missing record, so the client answers the gate for them.
+_ACTIONS_THAT_WORD_A_FEATURE_GATE: FrozenSet[Tuple[str, str]] = frozenset(
+    {
+        ("get_cost_controls", "check_limits"),
+        ("get_cost_controls", "list_blocked_people"),
+        ("get_customers", "search_directory_people"),
+    }
+)
 
 
 class ScopedLoginRefused(ToolError):
@@ -101,6 +121,34 @@ class ScopedCall:
 # One object per tool call, mutated and never re-bound: a task the tool spawns
 # runs on a copy of this context, so only a mutation reaches the call.
 _running_call: ContextVar[Optional[ScopedCall]] = ContextVar("scoped_call", default=None)
+
+
+def running_action_is_closed() -> bool:
+    """Whether a scoped login's call is running an action ``ACTIONS_OPEN_TO`` does not name.
+
+    Such an action reaches nothing on the platform, even through requests the platform
+    would answer the login: what a login may run is the actions listed, not the endpoints.
+    """
+    call = _running_call.get()
+    return call is not None and not call.is_open
+
+
+def running_action_words_a_feature_gate() -> bool:
+    """Whether a scoped login's running action is one whose tool words a feature gate's 403 itself."""
+    call = _running_call.get()
+    return call is not None and (call.public_tool, call.action) in _ACTIONS_THAT_WORD_A_FEATURE_GATE
+
+
+def caller_may_run(public_tool: str, action: str) -> bool:
+    """Whether the caller of the running call may run ``action``; any action for a whole-team caller."""
+    call = _running_call.get()
+    return call is None or opens_action(call.login, public_tool, action)
+
+
+def running_login() -> Optional[ScopedLogin]:
+    """The Member or Department Admin login of the running call; None for a whole-team caller."""
+    call = _running_call.get()
+    return call.login if call is not None else None
 
 
 @contextmanager
@@ -167,6 +215,15 @@ def _refused_upstream(login: ScopedLogin, request: str, platform_reason: str) ->
     )
 
 
+def _refused_by_a_feature_gate(login: ScopedLogin, request: str, platform_reason: str) -> ScopedLoginRefused:
+    return ScopedLoginRefused(
+        f"Revenium did not answer {request} for your {login.value} login: a feature it needs is off "
+        f"for this team ({platform_reason}). This is the team's configuration, not the reach of your "
+        "login, and it says nothing about whether the record exists.",
+        login,
+    )
+
+
 def _noted(refusal: ScopedLoginRefused) -> ScopedLoginRefused:
     call = _running_call.get()
     if call is not None:
@@ -194,11 +251,12 @@ def refusal_before_sending(login: ScopedLogin, method: str, endpoint: str) -> Sc
 def refusal_from_platform(login: ScopedLogin, platform_reason: str) -> ScopedLoginRefused:
     """The refusal of a request the platform answered with a bare 403, noted on the running call."""
     call = _running_call.get()
+    refused = _refused_by_a_feature_gate if names_a_feature_gate(platform_reason) else _refused_upstream
     if call is None:
-        return _refused_upstream(login, "this request", platform_reason)
+        return refused(login, "this request", platform_reason)
     if not call.is_open:
         return _noted(not_available(login, call.rendered))
-    return _noted(_refused_upstream(login, call.rendered, platform_reason))
+    return _noted(refused(login, call.rendered, platform_reason))
 
 
 def refusal_of_an_oversized_reach(login: ScopedLogin, platform_reason: str) -> ScopedLoginRefused:

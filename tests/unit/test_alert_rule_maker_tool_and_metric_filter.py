@@ -11,22 +11,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from src.revenium_mcp_server.alert_operators import normalize_filter_operator
 from src.revenium_mcp_server.alerts.anomaly_manager import AnomalyManager
 from src.revenium_mcp_server.alerts.rule_metric_filter import RULE_LIST_NARROWING
 from src.revenium_mcp_server.alerts.update_fidelity import (
-    ALERT_FILTER_DIMENSIONS,
     MODEL_MAKER_KEYS,
-    MODEL_MAKER_OPERATORS,
 )
 from src.revenium_mcp_server.common.creator_filter import NAME_SEARCH_NARROWING, no_rule_by_creator
-from src.revenium_mcp_server.schema.alert_schema import AlertSchemaDiscovery
 from src.revenium_mcp_server.tools_decomposed.alert_management import AlertManagement
 from tests.unit.anomaly_platform_fake import FakeAnomalyPlatform, answer, threshold_alert
-
-# Accepted on a rule but not yet described in the published filter_dimensions; the
-# test below fails when either side moves, so a new dimension cannot go unpublished.
-DIMENSIONS_NOT_YET_DESCRIBED = frozenset({"TASK_TYPE", "WORKSPACE", "API_KEY"})
 
 NEW_RULE = {
     "name": "Maker spend",
@@ -155,48 +147,6 @@ class TestMakerAndToolDimensions:
         assert "JOB_TYPE" in text
         assert "MODEL_MAKER" in text and "TOOL" in text
         assert platform.created_bodies == []
-
-
-class TestPublishedFilterDimensions:
-    @staticmethod
-    def _dimensions():
-        return AlertSchemaDiscovery().get_capabilities()["filter_dimensions"]
-
-    @pytest.mark.parametrize("dimension", ["MODEL_MAKER", "TOOL"])
-    def test_the_new_dimensions_are_described_like_the_others(self, dimension):
-        entry = self._dimensions()[dimension]
-
-        assert entry["description"]
-        assert entry["operators"]
-        assert entry["example"]
-
-    def test_model_maker_publishes_only_the_operators_the_platform_takes(self):
-        published = self._dimensions()["MODEL_MAKER"]["operators"]
-
-        assert published == ["EQUALS", "NOT_EQUALS", "IN"]
-        assert tuple(normalize_filter_operator(operator) for operator in published) == MODEL_MAKER_OPERATORS
-
-    def test_model_maker_names_every_key_the_platform_takes(self):
-        entry = self._dimensions()["MODEL_MAKER"]
-
-        assert ", ".join(MODEL_MAKER_KEYS) in entry["description"]
-        assert entry["example"] in MODEL_MAKER_KEYS
-
-    def test_the_tool_dimension_says_it_matches_the_tool_id(self):
-        assert "toolId" in self._dimensions()["TOOL"]["description"]
-
-    def test_the_tool_dimension_names_the_only_metrics_it_fits(self):
-        description = self._dimensions()["TOOL"]["description"]
-
-        assert "only on a TOOL_COST or TOOL_CALL_COUNT rule" in description
-
-    def test_the_published_dimensions_follow_the_accepted_ones(self):
-        assert set(self._dimensions()) == set(ALERT_FILTER_DIMENSIONS) - DIMENSIONS_NOT_YET_DESCRIBED
-
-    def test_the_agent_summary_lists_the_new_dimensions(self):
-        summary = AlertSchemaDiscovery().get_agent_friendly_summary()
-
-        assert {"MODEL_MAKER", "TOOL"} <= set(summary["quick_reference"]["filter_dimensions"])
 
 
 def _rule_platform():

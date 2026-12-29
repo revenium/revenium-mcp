@@ -2,9 +2,10 @@
 
 This module implements CostControlsManagement(ToolBase) for the Revenium AI
 Cost Controls API (/v2/api/ai/cost-controls), covering 5 CRUD actions (list,
-get, create, update, delete), 6 read-only enforcement-visibility actions
+get, create, update, delete), 8 read-only enforcement-visibility actions
 (list_enforcement_events and its unpaged summary/history/affected sub-reads,
-get_enforcement_rules and one rule's get_enforcement_rule_roster), the
+get_enforcement_rules, one rule's get_enforcement_rule_roster, check_limits and
+list_blocked_people), the
 list_filter_values lookup of the provider values a filter accepts, 3 read-only
 change-history actions (one budget's list_changes and get_changes_summary, and
 the team-wide list_control_changes over a required window), plus the standard
@@ -27,7 +28,7 @@ control is written. On alerts DEPARTMENT fits only the forms
 
 import json
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, TypeGuard, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple, Union
 
 if TYPE_CHECKING:
     from ..auth.tenant_context import TenantContext
@@ -35,6 +36,8 @@ if TYPE_CHECKING:
 from loguru import logger
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
+from ..auth.caller_scope import ScopedLogin
+from ..auth.scoped_login_refusal import caller_may_run, names_a_feature_gate, running_login
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.change_history import (
     CHANGE_AUTHOR_NOTE,
@@ -81,7 +84,6 @@ from ..common.error_handling import (
 )
 from ..common.formatting import format_page_count_heading
 from ..common.money import is_finite_number
-from ..common.one_line import one_line
 from ..common.platform_paging import PLATFORM_MAX_PAGE_SIZE
 from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
 from ..common.sample_coverage import platform_total
@@ -96,6 +98,24 @@ from ..introspection.metadata import (
     ToolCapability,
     ToolType,
 )
+from ..common.answer_parts import as_dict, as_list, header_text, is_count
+from .blocked_people import (
+    AMOUNT_SORT_QUOTE,
+    BLOCKED_PEOPLE_DIRECTIONS,
+    BLOCKED_PEOPLE_SORTS,
+    DIRECTION_ARGUMENT,
+    LIST_BLOCKED_PEOPLE_ACTION,
+    LIST_BLOCKED_PEOPLE_NOTE,
+    OFFSET_ARGUMENT,
+    SORT_ARGUMENT,
+    BlockedPeopleRequest,
+    blocked_people_header,
+    direction_of,
+    offset_refusal,
+    page_line,
+    refuse_shared_paging,
+    sort_of,
+)
 from .unified_tool_base import ToolBase
 
 # Boundary-required write fields for create. The OpenAPI `required` list also
@@ -104,7 +124,10 @@ from .unified_tool_base import ToolBase
 # supply to define a guardrail are validated at the boundary.
 _CREATE_REQUIRED_FIELDS = ("name", "metricType", "hardLimit", "windowType", "action")
 
-COST_CONTROL_FIELDS = ResourceFields("a cost control", "CostControlResource")
+# The platform returns ownNumbersOnly on reads and hides it from the published contract.
+COST_CONTROL_FIELDS = ResourceFields(
+    "a cost control", "CostControlResource", contract_omits=("ownNumbersOnly",)
+)
 
 # CostControlResource (hypercurrent release/v2.29.0) documents the tool metrics, the
 # JOB_TYPE and TOOL dimensions and warnOnlyUntil; the server validates every one of them.
@@ -473,7 +496,8 @@ ENFORCEMENT_ROSTER_NOTE = (
     "out while band=ALL lists it. A pooled rule groups on nothing, has no roster "
     "and answers 404. dimension is a guard, not a selector: one that disagrees "
     "with the rule's own grouping is refused rather than answered with the "
-    "other kind of row."
+    "other kind of row. A roster covers one rule; to list everyone a budget is "
+    "blocking right now across the team, call list_blocked_people."
 )
 
 # Verified on dev 2026-10-22: the advisory rows include=advisory appends
@@ -738,6 +762,7 @@ COST_CONTROL_GROUP_BY_NOTE = (
 
 # DEPARTMENT ids are raw numbers, not the hashids used for most Revenium
 # resources, and this tool has no listing of its own to resolve them.
+DEPARTMENT_IDS_ARE_NUMBERS = "DEPARTMENT ids are raw numeric department ids (not hashids)."
 DEPARTMENT_ID_SOURCE_NOTE = (
     "DEPARTMENT ids are raw numeric department ids (not hashids); list them with "
     "get_customers(action='list_departments')."
@@ -783,7 +808,7 @@ BLOCKED_NOW_OFFSET_ARGUMENT = "blocked_now_offset"
 # person says whether they are blocked and by which rules. The search answers at most
 # 8 rows, and with them the name, email and department of people who are not blocked:
 # it is the typeahead of a screen. The list of everyone blocked now (GET
-# .../blocked-people) is not part of this decision; it is being adopted (BACK-7540).
+# .../blocked-people) is not part of this decision; list_blocked_people reads it (BACK-7540).
 # Indexed under `decision_exclusions` in .claude/commands/mcp-api-exclusions.yaml.
 # Revisit when a caller needs blocked status for several partial-name matches in one
 # call.
@@ -814,11 +839,6 @@ SUBJECT_ARGUMENTS_ALTERNATIVE = (
 # The verdict states in which verdict.blockingRules names the rules, per the coverage contract.
 _BLOCKING_VERDICT_STATES = ("BLOCKED", "BLOCKED_FOR_SOME_CALLS")
 
-# The coverage read's error texts, per the coverage contract: the feature gate's 403 and the
-# 404 for a department that is not one of the team's. Any other 404 (a platform that does not
-# serve the read yet) names no department.
-_FEATURE_OFF_MESSAGE = "feature not available"
-
 # The engine's block response names at most this many rules (coverage contract, section 5).
 _BLOCKING_RULES_LISTED_AT_MOST = 10
 
@@ -828,10 +848,10 @@ _KEY_NOT_INDEXED_LINE = (
     "One of the team's API keys may not be known to enforcement yet: calls made with it are not "
     "checked, so this answer covers calls with the other keys only."
 )
+# The 404 text check_limits and list_blocked_people get for a department that is not one of the
+# team's, per their contracts. Any other 404 (a platform that does not serve the read yet) names no
+# department.
 _DEPARTMENT_NOT_FOUND_MESSAGE = "department not found"
-
-# Department.name is a 256-character column upstream; rule names and queries get the same bound.
-_HEADER_TEXT_MAX_LENGTH = 256
 
 _DEPARTMENT_MODE = "DEPARTMENT"
 _PERSON_MODE = "PERSON"
@@ -883,7 +903,7 @@ def _coerce_department_id(raw: Any, field: str = "parent_department_id") -> int:
             field=field,
             value=raw,
             suggestions=[
-                DEPARTMENT_ID_SOURCE_NOTE,
+                _department_id_source_note(),
                 "Pass the id as a number or a digit string, e.g. 173 or '173'.",
             ],
         )
@@ -1038,6 +1058,28 @@ def _refuse_period_only_on_create(control_data: Dict[str, Any]) -> None:
     )
 
 
+# The platform refuses namedPeopleOnly beside the hardLimit a create requires, and a
+# release without the field ignores it and answers with success.
+def _refuse_named_people_only(control_data: Dict[str, Any]) -> None:
+    if "namedPeopleOnly" in control_data:
+        raise_refusal(
+            "control_data.namedPeopleOnly cannot be set through the MCP, so nothing was sent. "
+            "Leave it out of control_data.",
+            field="control_data.namedPeopleOnly",
+            value=control_data["namedPeopleOnly"],
+        )
+
+
+def _refuse_own_numbers_only_on_create(control_data: Dict[str, Any]) -> None:
+    if "ownNumbersOnly" in control_data:
+        raise_refusal(
+            "control_data.ownNumbersOnly is only read back from a budget and cannot be set on a "
+            "create, so nothing was sent. Leave it out of control_data.",
+            field="control_data.ownNumbersOnly",
+            value=control_data["ownNumbersOnly"],
+        )
+
+
 def _may_leave_block_without_a_cap(control_data: Dict[str, Any]) -> bool:
     clears_cap = "hardLimit" in control_data and control_data["hardLimit"] is None
     if "action" in control_data:
@@ -1086,27 +1128,15 @@ def _unreadable_control_refusal(control_id: str) -> ToolError:
     )
 
 
-def _as_dict(value: Any) -> Dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _as_list(value: Any) -> List[Any]:
-    return value if isinstance(value, list) else []
-
-
 def _readable_rule_names(rules: Any) -> Tuple[List[str], int]:
     """The ``ruleName`` of every entry, in the order received, and how many entries had none."""
     entries = rules if isinstance(rules, list) else []
     names = [
-        _header_text(entry["ruleName"])
+        header_text(entry["ruleName"])
         for entry in entries
-        if isinstance(entry, dict) and isinstance(entry.get("ruleName"), str) and _header_text(entry["ruleName"])
+        if isinstance(entry, dict) and isinstance(entry.get("ruleName"), str) and header_text(entry["ruleName"])
     ]
     return names, len(entries) - len(names)
-
-
-def _header_text(value: Any) -> str:
-    return one_line(value, _HEADER_TEXT_MAX_LENGTH)
 
 
 _VERDICT_STATE_WORDS = {
@@ -1130,12 +1160,8 @@ _NOT_COVERED_STATE = "NOT_COVERED"
 _WARNED_STATE = "WARNED"
 
 
-def _is_count(value: Any) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
 def _thousands(count: Any) -> str:
-    return f"{count:,}" if _is_count(count) else str(count)
+    return f"{count:,}" if is_count(count) else str(count)
 
 
 def _rules_count(count: int, noun: str = "rule") -> str:
@@ -1147,7 +1173,7 @@ def _nothing_blocking_words(mode: Any) -> str:
 
 
 def _nothing_can_block_words(reasons: Any) -> str:
-    said = [_header_text(_NOTHING_CAN_BLOCK_REASON_WORDS.get(str(reason), reason)) for reason in _as_list(reasons)]
+    said = [header_text(_NOTHING_CAN_BLOCK_REASON_WORDS.get(str(reason), reason)) for reason in as_list(reasons)]
     because = "; ".join(reason for reason in said if reason)
     return f"{_VERDICT_STATE_WORDS[_NOTHING_CAN_BLOCK_STATE]}, {because}" if because else _VERDICT_STATE_WORDS[_NOTHING_CAN_BLOCK_STATE]
 
@@ -1163,7 +1189,7 @@ def _verdict_state_words(state: Any, mode: Any, verdict: Dict[str, Any]) -> str:
 
 
 def _hidden_rules_words(unread: Any) -> str:
-    if not _is_count(unread) or unread < 1:
+    if not is_count(unread) or unread < 1:
         return "some rules could not be read or are hidden from you"
     if unread == 1:
         return "1 rule could not be read or is hidden from you"
@@ -1184,7 +1210,7 @@ def _utc_time_of_day(instant: Any) -> str:
 def _check_limits_verdict_line(subject: str, mode: Any, verdict: Any, in_directory: bool = True) -> str:
     """The verdict sentence; it never reads as clear while any rule could not be read, nor for an
     address the directory does not know."""
-    prefix = f"Check limits for {_header_text(subject)} ({_header_text(mode).lower()})"
+    prefix = f"Check limits for {header_text(subject)} ({header_text(mode).lower()})"
     if not isinstance(verdict, dict):
         return f"{prefix}: the verdict could not be read; this is not a clear answer."
     state = verdict.get("state")
@@ -1200,11 +1226,11 @@ def _check_limits_verdict_line(subject: str, mode: Any, verdict: Any, in_directo
     if state in _BLOCKING_VERDICT_STATES or unreadable:
         return f"{prefix}: {state_words}, but the blocking rules could not be read."
     unread = verdict.get("unreadRuleCount")
-    every_rule_read = _is_count(unread) and unread == 0
+    every_rule_read = is_count(unread) and unread == 0
     if state == _PARTIAL_STATE or (state in _NOTHING_BLOCKING_STATES and not every_rule_read):
         partial = f"no rule shown here is blocking, but {_hidden_rules_words(unread)}"
         return f"{prefix}: {partial}; this is not a clear answer.{as_of}"
-    if not _is_count(unread):
+    if not is_count(unread):
         return f"{prefix}: {state_words}. Whether any rule went unread is not known; this is not a clear answer."
     if unread > 0:
         return f"{prefix}: {state_words}. {_rules_count(unread)} could not be read; this is not a clear answer.{as_of}"
@@ -1258,7 +1284,7 @@ _QUIET_STATUS = "QUIET"
 
 
 def _stack_rows_in(result: Dict[str, Any], section: str) -> List[Dict[str, Any]]:
-    rows = (_as_dict(row) for row in _as_list(result.get("stack")))
+    rows = (as_dict(row) for row in as_list(result.get("stack")))
     return [row for row in rows if row.get("section") == section]
 
 
@@ -1286,20 +1312,16 @@ def _alerts_line(result: Dict[str, Any], mode: Any) -> Optional[str]:
 
 def _blocked_now_page_line(blocked_now: Dict[str, Any], department: Dict[str, Any]) -> Optional[str]:
     """Say which blocked people ``first`` holds when they are one page of several."""
-    offset = blocked_now.get("offset")
-    next_offset = blocked_now.get("nextOffset")
-    start = offset if _is_count(offset) else 0
-    if start == 0 and not _is_count(next_offset):
-        return None
-    listed = f"Listed here: blocked people {start + 1} to {start + len(_as_list(blocked_now.get('first')))}"
-    if not _is_count(next_offset):
-        return f"{listed}, the last of them."
-    call = f"check_limits(department_id={department.get('id')}, {BLOCKED_NOW_OFFSET_ARGUMENT}={next_offset})"
-    return f"{listed}. More are blocked: {call} lists the next ones."
+
+    def call_from(offset: int) -> str:
+        return f"check_limits(department_id={department.get('id')}, {BLOCKED_NOW_OFFSET_ARGUMENT}={offset})"
+
+    shown = len(as_list(blocked_now.get("first")))
+    return page_line(blocked_now.get("offset"), blocked_now.get("nextOffset"), shown, call_from)
 
 
 def _blocked_members_line(result: Dict[str, Any], department: Dict[str, Any]) -> str:
-    blocked_now = _as_dict(result.get("blockedNow"))
+    blocked_now = as_dict(result.get("blockedNow"))
     line = _BLOCKED_NOW_LINES.get(str(blocked_now.get("status")), _BLOCKED_NOW_NOT_COMPUTED_LINE)
     return line.format(
         count=_thousands(blocked_now.get("count")), members=_thousands(department.get("memberCount"))
@@ -1308,11 +1330,11 @@ def _blocked_members_line(result: Dict[str, Any], department: Dict[str, Any]) ->
 
 def _blocking_rows_not_listed_line(result: Dict[str, Any]) -> Optional[str]:
     """Say how many rules blocking now the capped ``verdict.blockingRules`` left out."""
-    listed = len(_as_list(_as_dict(result.get("verdict")).get("blockingRules")))
+    listed = len(as_list(as_dict(result.get("verdict")).get("blockingRules")))
     if listed < _BLOCKING_RULES_LISTED_AT_MOST:
         return None
     blocking_rows = sum(
-        1 for row in _as_list(result.get("stack")) if _as_dict(row).get("section") == _BLOCKING_NOW_SECTION
+        1 for row in as_list(result.get("stack")) if as_dict(row).get("section") == _BLOCKING_NOW_SECTION
     )
     more = blocking_rows - listed
     if more < 1:
@@ -1348,9 +1370,88 @@ def _blocked_now_offset(arguments: Dict[str, Any], department_id: Optional[int])
     return offset
 
 
+def _roster_cut_to_a_department_admin_cause() -> List[str]:
+    if running_login() is not ScopedLogin.DEPARTMENT_ADMIN:
+        return []
+    return [
+        "As a Department Admin you are also answered 404 for a budget whose figures are not yours to "
+        "see; get_enforcement_rules lists such budgets under lockedRules."
+    ]
+
+
+def _department_id_source_note() -> str:
+    """Where a department id comes from, naming the department listing only to a caller who may run it."""
+    if caller_may_run("get_customers", "list_departments"):
+        return DEPARTMENT_ID_SOURCE_NOTE
+    return DEPARTMENT_IDS_ARE_NUMBERS
+
+
+def _raise_a_check_limits_refusal(error: ReveniumAPIError, department_id: Optional[int], unread: str) -> None:
+    """Raise what a refusal of check_limits or list_blocked_people means; return for any other failure.
+
+    Both reads sit behind the platform's check-limits gate and resolve a department the same way.
+    """
+    platform_message = error.platform_message
+    if error.status_code == 403 and names_a_feature_gate(platform_message):
+        raise ToolError(
+            message="Check limits is off for this team",
+            error_code=ErrorCodes.API_AUTHORIZATION,
+            suggestions=[
+                f"This is the team's configuration, not a permission problem with the caller; {unread}.",
+                platform_message,
+            ],
+        ) from error
+    if error.status_code == 403:
+        raise ToolError(
+            message=platform_message,
+            error_code=ErrorCodes.API_AUTHORIZATION,
+            suggestions=[f"The platform refused this check for the signed-in caller; {unread}."],
+        ) from error
+    if (
+        error.status_code == 404
+        and department_id is not None
+        and _DEPARTMENT_NOT_FOUND_MESSAGE in platform_message.lower()
+    ):
+        raise ToolError(
+            message=f"No department {department_id} on this team",
+            error_code=ErrorCodes.RESOURCE_NOT_FOUND,
+            field="department_id",
+            value=department_id,
+            suggestions=[_department_id_source_note()],
+        ) from error
+
+
+_BLOCKED_PEOPLE_READS = (OFFSET_ARGUMENT, "department_id", SORT_ARGUMENT, DIRECTION_ARGUMENT)
+_ONE_BUDGET_BLOCKING = (
+    "To list who one budget blocks, call get_enforcement_rule_roster(rule_id=..., band='BLOCKED')"
+)
+
+
+def _blocked_people_request(arguments: Dict[str, Any]) -> BlockedPeopleRequest:
+    """The list_blocked_people request, refusing before sending every value the platform answers 422
+    and every narrowing it does not read."""
+    refuse_every_argument_the_read_ignores(
+        LIST_BLOCKED_PEOPLE_ACTION,
+        arguments,
+        reads=_BLOCKED_PEOPLE_READS,
+        sent_on_every_call=SENT_ON_EVERY_CALL,
+        alternative=_ONE_BUDGET_BLOCKING,
+    )
+    refuse_shared_paging(arguments)
+    raw_offset = arguments.get(OFFSET_ARGUMENT)
+    offset = None if is_blank(raw_offset) else _non_negative_whole_number(raw_offset)
+    if offset is None and not is_blank(raw_offset):
+        raise offset_refusal(raw_offset)
+    raw_department_id = arguments.get("department_id")
+    department_id = (
+        None if raw_department_id is None else _coerce_department_id(raw_department_id, field="department_id")
+    )
+    return BlockedPeopleRequest(offset, department_id, sort_of(arguments), direction_of(arguments))
+
+
 def _not_in_directory_line(query: Any) -> str:
     return (
-        f"{_header_text(query)} is not in the directory, so no department rule applies to it; "
+        f"{header_text(query)} is not in the directory, so no department rule applies to it; "
         "check the address is spelled right."
     )
 
@@ -1376,17 +1477,17 @@ def _check_limits_header(result: Any, arguments: Dict[str, Any]) -> str:
     Only names and counts are read; the verdict, its order and every other field reach the
     caller as the platform sent them, so the header can never re-rank what the page shows.
     """
-    payload = _as_dict(result)
-    subject = _as_dict(payload.get("subject"))
+    payload = as_dict(result)
+    subject = as_dict(payload.get("subject"))
     mode = _subject_mode(subject)
-    department = _as_dict(subject.get("department"))
+    department = as_dict(subject.get("department"))
     query = subject.get("query")
     label = str(department.get("name") or query if mode == _DEPARTMENT_MODE else query)
     verdict = payload.get("verdict")
-    notes = _as_list(subject.get("notes"))
+    notes = as_list(subject.get("notes"))
     in_directory = _NOT_IN_DIRECTORY_NOTE not in notes
     lines = [_check_limits_verdict_line(label, mode, verdict, in_directory)]
-    if not in_directory and _as_dict(verdict).get("state") in _BLOCKING_VERDICT_STATES:
+    if not in_directory and as_dict(verdict).get("state") in _BLOCKING_VERDICT_STATES:
         lines.append(_not_in_directory_line(query))
     if _KEY_NOT_INDEXED_NOTE in notes:
         lines.append(_KEY_NOT_INDEXED_LINE)
@@ -1399,12 +1500,12 @@ def _check_limits_header(result: Any, arguments: Dict[str, Any]) -> str:
             lines.append(extra)
     if mode == _DEPARTMENT_MODE:
         lines.append(_blocked_members_line(payload, department))
-        page_line = _blocked_now_page_line(_as_dict(payload.get("blockedNow")), department)
-        if page_line:
-            lines.append(page_line)
+        blocked_now_page = _blocked_now_page_line(as_dict(payload.get("blockedNow")), department)
+        if blocked_now_page:
+            lines.append(blocked_now_page)
     requested, requested_key = _requested_subject(arguments)
     if _answered_subject_key(mode, subject, department) != requested_key:
-        lines.append(f"Answered for {_header_text(label)}, not for the requested {_header_text(requested)}.")
+        lines.append(f"Answered for {header_text(label)}, not for the requested {header_text(requested)}.")
     lines.append("Read-only: this action changes nothing.")
     return "\n".join(lines)
 
@@ -1621,8 +1722,8 @@ def _advisory_rows(result: Any) -> List[Dict[str, Any]]:
 def _compiled_row_label(row: Dict[str, Any]) -> str:
     """A compiled row's name as one header line, or ``rule <ruleId>`` when it has none."""
     name = row.get("name")
-    label = _header_text(name) if isinstance(name, str) else ""
-    return label or f"rule {_header_text(row.get('ruleId'))}"
+    label = header_text(name) if isinstance(name, str) else ""
+    return label or f"rule {header_text(row.get('ruleId'))}"
 
 
 def _summarize_advisory_rows(result: Any, requested: bool) -> Optional[str]:
@@ -1641,7 +1742,7 @@ def _summarize_advisory_rows(result: Any, requested: bool) -> Optional[str]:
     for row in advisory:
         reading_at = row.get("readingAt")
         reading = (
-            f"per-person figures read at {_header_text(reading_at)}"
+            f"per-person figures read at {header_text(reading_at)}"
             if reading_at
             else "no reading yet for the current window"
         )
@@ -1818,8 +1919,9 @@ class CostControlsManager:
     async def create_cost_control(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Create a new cost control.
 
-        Refuses a field a cost control does not have and a periodOnly, which only
-        an update takes, validates presence of the
+        Refuses a field a cost control does not have, namedPeopleOnly, an
+        ownNumbersOnly, which is only read back, and a periodOnly, which only an
+        update takes, validates presence of the
         boundary-required write fields, then injects
         teamId when the caller omits it. The `action` value is passed through
         without a client-side enum check — the accepted set differs across
@@ -1841,6 +1943,8 @@ class CostControlsManager:
                 },
             )
         COST_CONTROL_FIELDS.refuse_unknown(control_data, container="control_data")
+        _refuse_named_people_only(control_data)
+        _refuse_own_numbers_only_on_create(control_data)
         _refuse_period_only_on_create(control_data)
         missing = [f for f in _CREATE_REQUIRED_FIELDS if control_data.get(f) is None]
         if missing:
@@ -1889,8 +1993,8 @@ class CostControlsManager:
 
         PATCH is a partial update server-side, so the body is sent unchanged,
         never merged with the stored control. It is refused first when it names a
-        field a cost control does not have, sets a blank name or would leave a
-        BLOCK control without a hardLimit. The stored
+        field a cost control does not have or namedPeopleOnly, sets a blank name
+        or would leave a BLOCK control without a hardLimit. The stored
         control is read, through get_cost_control, only when the body alone
         cannot decide the latter; a read that fails for any other reason than
         not found refuses the update, since the platform stores a BLOCK control
@@ -1913,6 +2017,7 @@ class CostControlsManager:
             )
         COST_CONTROL_FIELDS.refuse_unknown(control_data, container="control_data")
         if isinstance(control_data, dict):
+            _refuse_named_people_only(control_data)
             _refuse_a_blank_name(control_data)
             await self._refuse_a_block_control_without_a_cap(control_id, control_data)
         try:
@@ -2120,6 +2225,7 @@ class CostControlsManager:
                         "A pooled cost control groups on nothing and has no roster; "
                         "check the rule's groupBy with get_enforcement_rules(rule_id=...).",
                         "Confirm the rule id exists on this team with get_enforcement_rules().",
+                        *_roster_cut_to_a_department_admin_cause(),
                     ],
                 )
             raise
@@ -2211,42 +2317,36 @@ class CostControlsManager:
                 subscriber=subscriber or None, department_id=department_id, blocked_now_offset=blocked_now_offset
             )
         except ReveniumAPIError as e:
-            platform_message = e.platform_message
-            if e.status_code == 403 and _FEATURE_OFF_MESSAGE in platform_message.lower():
-                raise ToolError(
-                    message="Check limits is off for this team",
-                    error_code=ErrorCodes.API_AUTHORIZATION,
-                    suggestions=[
-                        "This is the team's configuration, not a permission problem with the "
-                        "caller; nothing about the subject was read.",
-                        platform_message,
-                    ],
-                ) from e
-            if e.status_code == 403:
-                raise ToolError(
-                    message=platform_message,
-                    error_code=ErrorCodes.API_AUTHORIZATION,
-                    suggestions=[
-                        "The platform refused this check for the signed-in caller; nothing "
-                        "about the subject was read.",
-                    ],
-                ) from e
-            if (
-                e.status_code == 404
-                and department_id is not None
-                and _DEPARTMENT_NOT_FOUND_MESSAGE in platform_message.lower()
-            ):
-                raise ToolError(
-                    message=f"No department {department_id} on this team",
-                    error_code=ErrorCodes.RESOURCE_NOT_FOUND,
-                    field="department_id",
-                    value=department_id,
-                    suggestions=[DEPARTMENT_ID_SOURCE_NOTE],
-                ) from e
+            _raise_a_check_limits_refusal(e, department_id, "nothing about the subject was read")
             raise
         if not result:
             raise ToolError(
                 message="Check limits returned no answer, so nothing can be said about blocks. Try again.",
+                error_code=ErrorCodes.API_ERROR,
+            )
+        return result
+
+    async def list_blocked_people(self, request: BlockedPeopleRequest) -> Dict[str, Any]:
+        """Read one page of everyone a budget is blocking right now (``LIST_BLOCKED_PEOPLE_NOTE``), unchanged.
+
+        The caller's own credential makes the request, so the platform decides what the list
+        covers: the team, a Department Admin's departments, or the department asked for.
+        """
+        try:
+            result = await self.client.get_blocked_people(
+                offset=request.offset,
+                department_id=request.department_id,
+                sort=request.sort,
+                direction=request.direction,
+            )
+        except ReveniumAPIError as e:
+            _raise_a_check_limits_refusal(e, request.department_id, "nothing was read")
+            raise
+        if not result:
+            raise ToolError(
+                message=(
+                    "list_blocked_people returned no answer, so nothing can be said about who is blocked. Try again."
+                ),
                 error_code=ErrorCodes.API_ERROR,
             )
         return result
@@ -2376,12 +2476,12 @@ class CostControlsManager:
 class CostControlsManagement(ToolBase):
     """Consolidated AI cost-controls management MCP tool.
 
-    Exposes the Revenium AI Cost Controls API with 20 actions:
+    Exposes the Revenium AI Cost Controls API with 21 actions:
     - 5 CRUD: list, get, create, update, delete
-    - 7 enforcement visibility: list_enforcement_events,
+    - 8 enforcement visibility: list_enforcement_events,
       get_enforcement_events_summary, get_enforcement_events_history,
       get_enforcement_events_affected, get_enforcement_rules,
-      get_enforcement_rule_roster, check_limits
+      get_enforcement_rule_roster, check_limits, list_blocked_people
     - 3 change history: list_changes, get_changes_summary,
       list_control_changes
     - 1 department scoping: preview_department_group
@@ -2410,6 +2510,8 @@ class CostControlsManagement(ToolBase):
         "pages one grouped rule's people or departments against its cap. "
         "check_limits says whether one person or department is blocked now and by which "
         "rules, in enforcement order, as the Check limits page does. "
+        "list_blocked_people lists everyone a budget is blocking right now, across the team "
+        "or one department, with the budgets blocking each person. "
         "list_filter_values lists the PROVIDER values a provider filter accepts. "
         "list_changes and get_changes_summary read who changed a budget, when and why; "
         "list_control_changes reads every budget and alert change of the team within a "
@@ -2417,7 +2519,7 @@ class CostControlsManagement(ToolBase):
         "Key actions: list, get, create, update, delete, list_enforcement_events, "
         "get_enforcement_events_summary, get_enforcement_events_history, "
         "get_enforcement_events_affected, get_enforcement_rules, "
-        "get_enforcement_rule_roster, check_limits, list_changes, get_changes_summary, "
+        "get_enforcement_rule_roster, check_limits, list_blocked_people, list_changes, get_changes_summary, "
         "list_control_changes, preview_department_group, list_filter_values. "
         "Use get_capabilities for full action list."
     )
@@ -2666,11 +2768,25 @@ class CostControlsManagement(ToolBase):
                 "department_id": {
                     "type": ["string", "integer"],
                     "description": (
-                        "check_limits and get_enforcement_events_summary only: the department "
-                        "to check or count events for, a raw numeric id. Send it or subscriber, "
-                        f"not both. On the summary it does not combine with {_SUMMARY_SUBJECT_EXCLUDED_TEXT}. "
+                        "check_limits, get_enforcement_events_summary and list_blocked_people only: "
+                        "the department to check, count events for or list blocked people in (with "
+                        "its sub-departments), a raw numeric id. On check_limits and the summary send "
+                        "it or subscriber, not both. On the summary it does not combine with "
+                        f"{_SUMMARY_SUBJECT_EXCLUDED_TEXT}. "
                         + DEPARTMENT_ID_SOURCE_NOTE
                     ),
+                },
+                OFFSET_ARGUMENT: {
+                    "type": ["string", "integer"],
+                    "description": (
+                        "list_blocked_people only: where the page of 25 blocked people starts, as "
+                        "nextOffset of the previous answer gives it. Defaults to 0."
+                    ),
+                },
+                DIRECTION_ARGUMENT: {
+                    "type": "string",
+                    "enum": list(BLOCKED_PEOPLE_DIRECTIONS),
+                    "description": "list_blocked_people only: the order of sort, asc (the default) or desc.",
                 },
                 BLOCKED_NOW_OFFSET_ARGUMENT: {
                     "type": ["string", "integer"],
@@ -2840,7 +2956,9 @@ class CostControlsManagement(ToolBase):
                     "type": "string",
                     "description": (
                         "Roster sort field for get_enforcement_rule_roster: PERCENT, SPEND, "
-                        "NAME or LAST_EVENT."
+                        f"NAME or LAST_EVENT. For list_blocked_people: {', '.join(BLOCKED_PEOPLE_SORTS)}; "
+                        "omitted, people blocked by the most budgets come first. "
+                        f'In the platform\'s words: "{AMOUNT_SORT_QUOTE}."'
                     ),
                 },
                 "dimension": {
@@ -2892,6 +3010,7 @@ class CostControlsManagement(ToolBase):
             "get_enforcement_rules",
             "get_enforcement_rule_roster",
             CHECK_LIMITS_ACTION,
+            LIST_BLOCKED_PEOPLE_ACTION,
             # Change history
             "list_changes",
             "get_changes_summary",
@@ -3014,6 +3133,8 @@ class CostControlsManagement(ToolBase):
                     + " To say whether one person or department is blocked and by which rules, "
                     "in the order the Check limits page shows, use check_limits. "
                     + CHECK_LIMITS_NOTE
+                    + " To list everyone a budget is blocking right now, across the team or one "
+                    "department, use list_blocked_people."
                     + " "
                     + ENFORCEMENT_EVENT_ROW_FIELDS_NOTE
                 ),
@@ -3071,6 +3192,12 @@ class CostControlsManagement(ToolBase):
                         "subscriber": "str (one of the two: an email or a subscriber id)",
                         "department_id": "str|int (one of the two: a raw numeric department id)",
                     },
+                    LIST_BLOCKED_PEOPLE_ACTION: {
+                        "department_id": "str|int (optional, that department and its sub-departments)",
+                        OFFSET_ARGUMENT: "int (optional, nextOffset of the previous page)",
+                        "sort": f"str (optional, {'|'.join(BLOCKED_PEOPLE_SORTS)})",
+                        DIRECTION_ARGUMENT: f"str (optional, {'|'.join(BLOCKED_PEOPLE_DIRECTIONS)})",
+                    },
                 },
                 examples=[
                     "list_enforcement_events(page=0, size=20)",
@@ -3090,6 +3217,9 @@ class CostControlsManagement(ToolBase):
                     "get_enforcement_rule_roster(rule_id='cc_123', band='BLOCKED', sort='PERCENT')",
                     "check_limits(subscriber='tomas@acme.com')",
                     "check_limits(department_id=173)",
+                    "list_blocked_people()",
+                    "list_blocked_people(department_id=173, sort='used', direction='desc')",
+                    "list_blocked_people(offset=25)",
                 ],
                 limitations=[
                     "Every action here is read-only",
@@ -3099,6 +3229,7 @@ class CostControlsManagement(ToolBase):
                     ENFORCEMENT_SUMMARY_SUBJECT_NOTE,
                     ENFORCEMENT_ROSTER_NOTE,
                     CHECK_LIMITS_NOTE,
+                    LIST_BLOCKED_PEOPLE_NOTE,
                     "get_enforcement_rules returns the compiled ruleset for the configured team only",
                     "get_enforcement_rules(rule_id=...) answers an id no rule carries with an "
                     "empty rules list rather than a 404, so an empty narrowed read means "
@@ -3214,13 +3345,21 @@ class CostControlsManagement(ToolBase):
         try:
             supported_actions = await self._get_supported_actions()
             refuse_history_arguments_the_action_ignores(action, arguments, supported_actions)
+            for subject, also_read_by in (("subscriber", ()), ("department_id", (LIST_BLOCKED_PEOPLE_ACTION,))):
+                refuse_arguments_the_action_ignores(
+                    action,
+                    arguments,
+                    (subject,),
+                    honoured_by=(CHECK_LIMITS_ACTION, "get_enforcement_events_summary", *also_read_by),
+                    known_actions=supported_actions,
+                    alternative=SUBJECT_ARGUMENTS_ALTERNATIVE,
+                )
             refuse_arguments_the_action_ignores(
                 action,
                 arguments,
-                SUMMARY_SUBJECT_ARGUMENTS,
-                honoured_by=(CHECK_LIMITS_ACTION, "get_enforcement_events_summary"),
+                (OFFSET_ARGUMENT, DIRECTION_ARGUMENT),
+                honoured_by=(LIST_BLOCKED_PEOPLE_ACTION,),
                 known_actions=supported_actions,
-                alternative=SUBJECT_ARGUMENTS_ALTERNATIVE,
             )
             refuse_arguments_the_action_ignores(
                 action,
@@ -3357,6 +3496,13 @@ class CostControlsManagement(ToolBase):
                             "action": CHECK_LIMITS_ACTION,
                             "department_id": 173,
                         },
+                        "list_everyone_blocked_now": {"action": LIST_BLOCKED_PEOPLE_ACTION},
+                        "list_blocked_people_in_a_department_by_spend": {
+                            "action": LIST_BLOCKED_PEOPLE_ACTION,
+                            "department_id": 173,
+                            "sort": "used",
+                            DIRECTION_ARGUMENT: "desc",
+                        },
                         "list_changes": {"action": "list_changes", "control_id": "cc_123"},
                         "get_changes_summary": {
                             "action": "get_changes_summary",
@@ -3449,6 +3595,7 @@ class CostControlsManagement(ToolBase):
                         ENFORCEMENT_SUMMARY_SUBJECT_NOTE,
                         ENFORCEMENT_ROSTER_NOTE,
                         CHECK_LIMITS_NOTE,
+                        LIST_BLOCKED_PEOPLE_NOTE,
                     ],
                     "change_history_notes": list(CHANGE_HISTORY_NOTES),
                     "department_notes": [
@@ -3585,7 +3732,7 @@ class CostControlsManagement(ToolBase):
                 compiled_at = result.get("compiledAt") if isinstance(result, dict) else None
                 header = (
                     f"Compiled enforcement rules{scope} ({_count_compiled_rows(result, rules)}, "
-                    f"compiledAt={_header_text(compiled_at)}):"
+                    f"compiledAt={header_text(compiled_at)}):"
                 )
                 # Extra lines, never a blank one: callers (and tests) split the
                 # first blank line to recover the JSON payload.
@@ -3620,6 +3767,12 @@ class CostControlsManagement(ToolBase):
             elif action == CHECK_LIMITS_ACTION:
                 result = await manager.check_limits(arguments)
                 header = _check_limits_header(result, arguments)
+                return [TextContent(type="text", text=header + "\n\n" + json.dumps(result, indent=2))]
+
+            elif action == LIST_BLOCKED_PEOPLE_ACTION:
+                request = _blocked_people_request(arguments)
+                result = await manager.list_blocked_people(request)
+                header = blocked_people_header(result, request)
                 return [TextContent(type="text", text=header + "\n\n" + json.dumps(result, indent=2))]
 
             elif action == "list_changes":
@@ -3797,9 +3950,14 @@ class CostControlsManagement(ToolBase):
             if isinstance(not_checked, int) and not isinstance(not_checked, bool)
             else ""
         )
+        counted_over = (
+            "over the people and departments you may see,"
+            if running_login() is ScopedLogin.DEPARTMENT_ADMIN
+            else "whole roster"
+        )
         return (
             f"Roster for rule {payload.get('ruleId')} ({payload.get('dimension')}): "
-            f"{shown} row(s) of {payload.get('total')} matching; whole roster "
+            f"{shown} row(s) of {payload.get('total')} matching; {counted_over} "
             f"{payload.get('blockedCount')} blocked, {payload.get('warnedCount')} warned, "
             f"{payload.get('underCount')} under{not_checked_text}. "
             "This listing names people or departments:"

@@ -297,12 +297,3 @@ class TestAdvertisedFiltersMatchTheRefusal:
 
         assert "`filters`" in text
         assert "type is refused" in text
-
-    def test_the_customer_validation_schema_does_not_offer_type(self):
-        from src.revenium_mcp_server.json_schema_validator import json_schema_validator
-
-        description = json_schema_validator.schemas["manage_customers"]["properties"][
-            "filters"
-        ]["description"]
-        assert "query, sort, type" not in description
-        assert "type is refused" in description

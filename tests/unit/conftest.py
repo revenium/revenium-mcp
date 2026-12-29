@@ -1,5 +1,6 @@
 """Shared fixtures for unit tests."""
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -89,3 +90,15 @@ def placeholder_notification_email(monkeypatch, tmp_path):
     monkeypatch.setattr(_default_cache, "cache_file", tmp_path / "no-cache.json")
     monkeypatch.setattr(ConfigurationStore, "_discovered_value", lambda self, *args: None)
     monkeypatch.setenv("REVENIUM_DEFAULT_EMAIL", "dummy@email.com")
+
+
+@pytest.fixture
+def bypass_response_cache():
+    """Make every response-cache read a miss, so the live validator's body runs."""
+    with patch(
+        "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
+    ) as rc:
+        rc.clear_request_cache = MagicMock()
+        rc.get_cached_response = AsyncMock(return_value=None)
+        rc.set_cached_response = AsyncMock()
+        yield rc

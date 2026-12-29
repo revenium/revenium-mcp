@@ -6,6 +6,7 @@ Mocks self.get_client() to avoid real API calls.
 """
 
 import ast
+import json
 
 import pytest
 import pytest_asyncio
@@ -200,14 +201,6 @@ class TestSubmitTicketAndSkillAttribution:
         "skillInvocationTrigger",
     ]
 
-    def _patched(self, mgmt):
-        return patch.object(
-            mgmt.transaction_manager,
-            "_validate_transaction_inputs_async",
-            new_callable=AsyncMock,
-            return_value={"valid": True, "message": "ok"},
-        )
-
     @staticmethod
     def _payload_from(client):
         call_args = client.post.call_args
@@ -217,14 +210,7 @@ class TestSubmitTicketAndSkillAttribution:
     async def test_submit_carries_ticket_and_skill_fields(self):
         mgmt, client = _make_mgmt_with_client()
         args = {**VALID_TX, **self.SKILL_ARGS}
-        with self._patched(mgmt):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                await mgmt.handle_action("submit_ai_transaction", args)
+        await self._submit(mgmt, args)
         payload = self._payload_from(client)
         assert payload["ticketId"] == "JIRA-1234"
         assert payload["skillName"] == "portfolio-analyzer"
@@ -239,14 +225,7 @@ class TestSubmitTicketAndSkillAttribution:
         """No new keys appear when the arguments are absent — existing
         submissions keep byte-identical payloads."""
         mgmt, client = _make_mgmt_with_client()
-        with self._patched(mgmt):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                await mgmt.handle_action("submit_ai_transaction", VALID_TX.copy())
+        await self._submit(mgmt, VALID_TX.copy())
         payload = self._payload_from(client)
         for key in self.PAYLOAD_KEYS:
             assert key not in payload
@@ -256,15 +235,8 @@ class TestSubmitTicketAndSkillAttribution:
         """ticketId is capped at 256 chars by the API — pre-flight rejection."""
         mgmt, client = _make_mgmt_with_client()
         args = {**VALID_TX, "ticket_id": "T" * 257}
-        with self._patched(mgmt):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                with pytest.raises(Exception) as exc_info:
-                    await mgmt.handle_action("submit_ai_transaction", args)
+        with pytest.raises(Exception) as exc_info:
+            await self._submit(mgmt, args)
         assert "ticket_id" in str(exc_info.value).lower()
         client.post.assert_not_called()
 
@@ -273,25 +245,17 @@ class TestSubmitTicketAndSkillAttribution:
         """Boundary: exactly 256 characters is valid."""
         mgmt, client = _make_mgmt_with_client()
         args = {**VALID_TX, "ticket_id": "T" * 256}
-        with self._patched(mgmt):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                await mgmt.handle_action("submit_ai_transaction", args)
+        await self._submit(mgmt, args)
         assert self._payload_from(client)["ticketId"] == "T" * 256
 
     async def _submit(self, mgmt, args):
-        with self._patched(mgmt):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                return await mgmt.handle_action("submit_ai_transaction", args)
+        with patch(
+            "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
+        ) as rc:
+            rc.clear_request_cache = MagicMock()
+            rc.get_cached_response = AsyncMock(return_value=None)
+            rc.set_cached_response = AsyncMock()
+            return await mgmt.handle_action("submit_ai_transaction", args)
 
     @pytest.mark.asyncio
     async def test_submit_rejects_overlong_invocation_trigger(self):
@@ -506,19 +470,13 @@ class TestSubmitCompletionProvenanceFields:
         return call_args[1]["data"] if "data" in (call_args[1] or {}) else call_args[0][1]
 
     async def _submit(self, mgmt, args):
-        with patch.object(
-            mgmt.transaction_manager,
-            "_validate_transaction_inputs_async",
-            new_callable=AsyncMock,
-            return_value={"valid": True, "message": "ok"},
-        ):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                return await mgmt.handle_action("submit_ai_transaction", args)
+        with patch(
+            "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
+        ) as rc:
+            rc.clear_request_cache = MagicMock()
+            rc.get_cached_response = AsyncMock(return_value=None)
+            rc.set_cached_response = AsyncMock()
+            return await mgmt.handle_action("submit_ai_transaction", args)
 
     @pytest.mark.asyncio
     async def test_submit_carries_provenance_fields(self):
@@ -686,16 +644,15 @@ class TestValidateActionCompletionProvenanceFields:
             ({"subscriber_email_source": "s" * 21}, False),
         ],
     )
-    def test_fast_validation_path_agrees_on_provenance_fields(self, args, expected):
-        """The sync fast path and the async pipeline stay in lock-step.
-
-        The verdicts are per-payload: _get_cache_key covers the complete
-        validated argument set, so these variants no longer share a cache
-        entry — see TestValidationCacheKeyCoversValidatedFields, which asserts
-        that on one manager.
-        """
+    @pytest.mark.usefixtures("bypass_response_cache")
+    @pytest.mark.asyncio
+    async def test_live_validator_verdict_on_provenance_fields(self, args, expected):
+        """The validator behind submit, validate and a dry run judges each variant."""
         mgmt, _ = _make_mgmt_with_client()
-        assert mgmt.transaction_manager._validate_transaction_inputs({**VALID_TX, **args}) is expected
+        result = await mgmt.transaction_manager._validate_transaction_inputs_async(
+            {**VALID_TX, **args}
+        )
+        assert result["valid"] is expected
 
 
 # ===========================================================================
@@ -1565,32 +1522,26 @@ class TestSubmitTransactionInternals:
         payload = call_data[1].get("data") if call_data[1] else call_data[0][1]
         assert payload["timeToFirstToken"] == 200
 
+    @pytest.mark.usefixtures("bypass_response_cache")
     @pytest.mark.asyncio
     async def test_submit_negative_ttft_raises(self):
-        mgr = MeteringTransactionManager()
+        """The live validator converts a string without a range check, so submit refuses it."""
         client = _make_client()
-        args = {**VALID_TX, "time_to_first_token": -5}
-        with patch.object(
-            mgr, "_validate_transaction_inputs_async",
-            new_callable=AsyncMock,
-            return_value={"valid": True, "message": "ok"},
-        ):
-            with pytest.raises(Exception) as exc_info:
-                await mgr.submit_transaction(client, args, LOCAL_TENANT_SCOPE)
-            assert "time_to_first_token" in str(exc_info.value).lower() or "positive" in str(exc_info.value).lower()
+        args = {**VALID_TX, "time_to_first_token": "-5"}
+        with pytest.raises(ToolError) as exc_info:
+            await MeteringTransactionManager().submit_transaction(client, args, LOCAL_TENANT_SCOPE)
+        assert "Invalid time_to_first_token: Must be non-negative" in exc_info.value.message
+        client.post.assert_not_called()
 
+    @pytest.mark.usefixtures("bypass_response_cache")
     @pytest.mark.asyncio
     async def test_submit_non_numeric_ttft_raises(self):
-        mgr = MeteringTransactionManager()
         client = _make_client()
         args = {**VALID_TX, "time_to_first_token": "abc"}
-        with patch.object(
-            mgr, "_validate_transaction_inputs_async",
-            new_callable=AsyncMock,
-            return_value={"valid": True, "message": "ok"},
-        ):
-            with pytest.raises(Exception):
-                await mgr.submit_transaction(client, args, LOCAL_TENANT_SCOPE)
+        with pytest.raises(ToolError) as exc_info:
+            await MeteringTransactionManager().submit_transaction(client, args, LOCAL_TENANT_SCOPE)
+        assert "• time_to_first_token: Cannot convert 'abc' to integer" in exc_info.value.message
+        client.post.assert_not_called()
 
 
 # ===========================================================================
@@ -1852,19 +1803,6 @@ class TestSanitizeForLogging:
 
 
 # ===========================================================================
-# MeteringTransactionManager — _calculate_cache_hit_rate
-# ===========================================================================
-
-
-class TestCacheHitRate:
-    """Cover _calculate_cache_hit_rate method."""
-
-    def test_zero_operations_returns_zero(self):
-        mgr = MeteringTransactionManager()
-        assert mgr._calculate_cache_hit_rate() == 0.0
-
-
-# ===========================================================================
 # MeteringManagement — _normalize_return_data_parameter edge cases
 # ===========================================================================
 
@@ -1996,22 +1934,16 @@ class TestEffortPatternFullMatch:
     @pytest.mark.asyncio
     async def test_submit_rejects_effort_with_trailing_newline(self, effort):
         mgmt, client = _make_mgmt_with_client()
-        with patch.object(
-            mgmt.transaction_manager,
-            "_validate_transaction_inputs_async",
-            new_callable=AsyncMock,
-            return_value={"valid": True, "message": "ok"},
-        ):
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
-            ) as rc:
-                rc.clear_request_cache = MagicMock()
-                rc.get_cached_response = AsyncMock(return_value=None)
-                rc.set_cached_response = AsyncMock()
-                with pytest.raises(Exception) as exc_info:
-                    await mgmt.handle_action(
-                        "submit_ai_transaction", {**VALID_TX, "effort": effort}
-                    )
+        with patch(
+            "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache"
+        ) as rc:
+            rc.clear_request_cache = MagicMock()
+            rc.get_cached_response = AsyncMock(return_value=None)
+            rc.set_cached_response = AsyncMock()
+            with pytest.raises(Exception) as exc_info:
+                await mgmt.handle_action(
+                    "submit_ai_transaction", {**VALID_TX, "effort": effort}
+                )
         assert "effort" in str(exc_info.value)
         client.post.assert_not_called()
 
@@ -2023,139 +1955,122 @@ class TestEffortPatternFullMatch:
         assert "effort" in text
 
     @pytest.mark.parametrize("effort", ["high\n", "high\nx"])
-    def test_fast_path_rejects_effort_with_trailing_newline(self, effort):
+    @pytest.mark.usefixtures("bypass_response_cache")
+    @pytest.mark.asyncio
+    async def test_live_validator_rejects_effort_with_trailing_newline(self, effort):
         mgmt, _ = _make_mgmt_with_client()
-        assert (
-            mgmt.transaction_manager._validate_transaction_inputs(
-                {**VALID_TX, "effort": effort}
-            )
-            is False
+        result = await mgmt.transaction_manager._validate_transaction_inputs_async(
+            {**VALID_TX, "effort": effort}
         )
+        assert result["valid"] is False
 
 
+@pytest.mark.usefixtures("bypass_response_cache")
 class TestOptionalStringViolationLogsAreValueFree:
-    """Rejected optional strings are caller data — the log must not echo them.
+    """Over-long and injection-character refusals echo the value in neither message nor log.
 
     subscriber_email_source caps at 20 characters and wants a source label
     ('jwt', 'git'), so the normal misuse is passing the actual address: the
     field name, the reason and the length are enough to act on, and the
-    value would put a subscriber's email in WARNING logs.
+    value would put a subscriber's email in the logs.
     """
 
     @staticmethod
-    def _warnings_for(arguments):
+    async def _refusal_and_logs(arguments):
         from loguru import logger
 
-        records = []
-        sink_id = logger.add(lambda msg: records.append(msg.record), level="DEBUG")
+        logged = []
+        sink_id = logger.add(lambda msg: logged.append(msg.record["message"]), level=0)
         try:
             mgmt, _ = _make_mgmt_with_client()
-            verdict = mgmt.transaction_manager._validate_transaction_inputs(arguments)
+            with pytest.raises(ToolError) as exc_info:
+                await mgmt.handle_action("submit_ai_transaction", arguments)
         finally:
             logger.remove(sink_id)
-        messages = [r["message"] for r in records if r["level"].name == "WARNING"]
-        return verdict, messages
+        assert logged
+        return str(exc_info.value), "\n".join(logged)
 
-    def test_overlong_subscriber_email_source_log_omits_the_value(self):
+    @pytest.mark.asyncio
+    async def test_overlong_subscriber_email_source_log_omits_the_value(self):
         email = "someone.private@example.com"
         assert len(email) > 20
-        verdict, messages = self._warnings_for({**VALID_TX, "subscriber_email_source": email})
+        message, logged = await self._refusal_and_logs(
+            {**VALID_TX, "subscriber_email_source": email}
+        )
 
-        assert verdict is False
-        assert messages, "the rejection must still be logged"
-        joined = "\n".join(messages)
-        assert email not in joined
-        assert "someone.private" not in joined
-        assert "example.com" not in joined
+        for text in (message, logged):
+            assert email not in text
+            assert "someone.private" not in text
+            assert "example.com" not in text
         # Still actionable without the value.
-        assert "subscriber_email_source" in joined
-        assert "20" in joined
-        assert str(len(email)) in joined
+        assert "subscriber_email_source" in message
+        assert "20" in message
+        assert str(len(email)) in message
 
-    def test_injection_character_log_omits_the_value(self):
+    @pytest.mark.asyncio
+    async def test_injection_character_log_omits_the_value(self):
         value = "<script>alert('pii@example.com')</script>"
-        verdict, messages = self._warnings_for({**VALID_TX, "agent": value})
+        message, logged = await self._refusal_and_logs({**VALID_TX, "agent": value})
 
-        assert verdict is False
-        joined = "\n".join(messages)
-        assert "pii@example.com" not in joined
-        assert "<script>" not in joined
-        assert "agent" in joined
+        for text in (message, logged):
+            assert "pii@example.com" not in text
+            assert "<script>" not in text
+        assert "agent" in message
+
+
+class _DictResponseCache:
+    """In-memory response cache that serialises keys the way the real one does."""
+
+    def __init__(self):
+        self.entries = {}
+        self.hits = 0
+
+    @staticmethod
+    def _key(cache_type, key_data):
+        return cache_type, json.dumps(key_data, sort_keys=True, default=str)
+
+    async def get_cached_response(self, cache_type, key_data, ctx=None):
+        cached = self.entries.get(self._key(cache_type, key_data))
+        self.hits += cached is not None
+        return cached
+
+    async def set_cached_response(self, cache_type, key_data, value, ttl_seconds=None, ctx=None):
+        self.entries[self._key(cache_type, key_data)] = value
 
 
 class TestValidationCacheKeyCoversValidatedFields:
-    """A cache key built from the five core fields reused a verdict across
-    payloads that differ exactly where the validator disagrees: a valid
-    transaction warmed the cache and every provenance variant of it inherited
-    that 'valid' verdict without being looked at."""
+    """The live validator's verdicts are cached. A key that missed a validated
+    field would hand one payload's 'valid' to a variant that must be refused."""
 
-    def test_same_manager_evaluates_provenance_variants_independently(self):
+    @pytest.mark.asyncio
+    async def test_same_manager_evaluates_provenance_variants_independently(self):
         mgmt, _ = _make_mgmt_with_client()
-        manager = mgmt.transaction_manager
+        cache = _DictResponseCache()
 
-        assert manager._validate_transaction_inputs(VALID_TX.copy()) is True
-
-        assert manager._validate_transaction_inputs({**VALID_TX, "effort": "very high"}) is False
-        assert manager._validate_transaction_inputs({**VALID_TX, "effort": "e" * 17}) is False
-        assert manager._validate_transaction_inputs({**VALID_TX, "effort": "high\n"}) is False
-        assert manager._validate_transaction_inputs({**VALID_TX, "model_host": "h" * 51}) is False
-        assert (
-            manager._validate_transaction_inputs(
-                {**VALID_TX, "subscriber_email_source": "s" * 21}
+        async def verdict(**extra):
+            result = await mgmt.transaction_manager._validate_transaction_inputs_async(
+                {**VALID_TX, **extra}
             )
-            is False
-        )
+            return result["valid"]
 
-        # And a well-formed variant is still accepted afterwards, so the fix is
-        # not "never cache anything valid".
-        assert (
-            manager._validate_transaction_inputs(
-                {**VALID_TX, "effort": "high", "model_host": "bedrock"}
-            )
-            is True
-        )
-        assert manager._validate_transaction_inputs(VALID_TX.copy()) is True
+        with patch(
+            "src.revenium_mcp_server.tools_decomposed.metering_management.response_cache", cache
+        ):
+            assert await verdict() is True
+            assert cache.hits == 0
 
-    def test_cache_still_hits_for_an_identical_payload(self):
-        """The key must stay stable across equal payloads or the cache is dead
-        weight — dict ordering must not change the key either."""
-        mgmt, _ = _make_mgmt_with_client()
-        manager = mgmt.transaction_manager
+            assert await verdict(effort="very high") is False
+            assert await verdict(effort="e" * 17) is False
+            assert await verdict(effort="high\n") is False
+            assert await verdict(model_host="h" * 51) is False
+            assert await verdict(subscriber_email_source="s" * 21) is False
+            assert await verdict(prompt_length=-1) is False
+            assert await verdict(entrypoint="bad value") is False
+            assert await verdict(effort="high", model_host="bedrock") is True
+            assert cache.hits == 0
 
-        manager._validate_transaction_inputs({**VALID_TX, "effort": "high"})
-        size_after_first = len(manager._validation_cache)
-
-        reordered = {
-            "effort": "high",
-            "duration_ms": VALID_TX["duration_ms"],
-            "output_tokens": VALID_TX["output_tokens"],
-            "input_tokens": VALID_TX["input_tokens"],
-            "provider": VALID_TX["provider"],
-            "model": VALID_TX["model"],
-        }
-        assert manager._get_cached_validation(reordered) is True
-        assert len(manager._validation_cache) == size_after_first
-
-    def test_key_covers_every_field_the_validator_inspects(self):
-        """Guards the drift the original key had: a field the validator checks
-        but the key ignores is a silently reusable wrong verdict."""
-        from src.revenium_mcp_server.tools_decomposed.metering_management import (
-            _SYNC_VALIDATED_OPTIONAL_STRING_FIELDS,
-            _VALIDATION_CACHE_FIELDS,
-        )
-
-        for field in _SYNC_VALIDATED_OPTIONAL_STRING_FIELDS:
-            assert field in _VALIDATION_CACHE_FIELDS, field
-        for field in [
-            "model",
-            "provider",
-            "input_tokens",
-            "output_tokens",
-            "duration_ms",
-            "subscriber",
-            "is_streamed",
-        ]:
-            assert field in _VALIDATION_CACHE_FIELDS, field
+            assert await verdict() is True
+            assert cache.hits == 1
 
 
 class TestEmailAddressRejectedAsProvenance(TestSubmitCompletionProvenanceFields):
@@ -2303,20 +2218,11 @@ class TestJavascriptGuideNamesThePackage:
 
 class TestBlankProvenanceFieldRefusedOnEveryPath:
     """BACK-4968: a blank model_host or subscriber_email_source is refused
-    before sending, with the same reason on the sync fast path and the async
-    pipeline; the metering API answers a blank with 400."""
+    before sending, by the validator that submit, validate and a dry run share;
+    the metering API answers a blank with 400."""
 
     BLANK_FIELDS = ["model_host", "subscriber_email_source"]
     BLANK_VALUES = ["", "   "]
-
-    @pytest.mark.parametrize("blank", BLANK_VALUES)
-    @pytest.mark.parametrize("field", BLANK_FIELDS)
-    def test_fast_path_refuses_blank_field(self, field, blank):
-        verdict, messages = TestOptionalStringViolationLogsAreValueFree._warnings_for(
-            {**VALID_TX, field: blank}
-        )
-        assert verdict is False
-        assert f"Rejected {field}: Cannot be empty" in messages
 
     @pytest.mark.parametrize("blank", BLANK_VALUES)
     @pytest.mark.parametrize("field", BLANK_FIELDS)
@@ -2336,26 +2242,338 @@ class TestBlankProvenanceFieldRefusedOnEveryPath:
 
 
 class TestEffortRefusalOnlyForEffort:
-    """BACK-4968: the submit pre-flight's effort refusal fires for an effort
-    problem only, with its text unchanged."""
+    """BACK-4968: the effort refusal fires for an effort problem only, in the
+    live validator's words."""
 
     _submit = TestSubmitCompletionProvenanceFields._submit
-    _payload_from = staticmethod(TestSubmitCompletionProvenanceFields._payload_from)
 
     @pytest.mark.asyncio
-    async def test_malformed_effort_refusal_text_is_unchanged(self):
+    async def test_malformed_effort_is_refused_with_the_live_text(self):
         mgmt, client = _make_mgmt_with_client()
         with pytest.raises(ToolError) as exc_info:
             await self._submit(mgmt, {**VALID_TX, "effort": "very high"})
-        assert exc_info.value.message == "Invalid effort: 'very high' must match ^[A-Za-z0-9_-]+$"
+        assert (
+            "effort: Invalid format 'very high', must match ^[A-Za-z0-9_-]+$"
+            in exc_info.value.message
+        )
         client.post.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_email_source_finding_is_never_reported_as_an_effort_refusal(self):
         mgmt, client = _make_mgmt_with_client()
-        with patch(
-            "src.revenium_mcp_server.tools_decomposed.metering_management._email_source_shape_errors",
-            return_value=["• subscriber_email_source: looks like an email address"],
-        ):
-            await self._submit(mgmt, {**VALID_TX, "effort": "high", "subscriber_email_source": "jwt"})
-        assert self._payload_from(client)["effort"] == "high"
+        with pytest.raises(ToolError) as exc_info:
+            await self._submit(
+                mgmt, {**VALID_TX, "effort": "high", "subscriber_email_source": "a@b.co"}
+            )
+        assert "• subscriber_email_source: looks like an email address" in exc_info.value.message
+        assert "• effort:" not in exc_info.value.message
+        client.post.assert_not_called()
+
+
+@pytest.mark.usefixtures("bypass_response_cache")
+class TestSubmitRefusalComesFromTheLiveValidator:
+    """Each capped or shaped field is refused before sending, in the live validator's words."""
+
+    @pytest.mark.parametrize(
+        "args, bullet",
+        [
+            ({"ticket_id": "T" * 257}, "• ticket_id: Too long (max 256 characters), got 257"),
+            (
+                {"skill_invocation_trigger": "t" * 33},
+                "• skill_invocation_trigger: Too long (max 32 characters), got 33",
+            ),
+            ({"skill_name": "s" * 257}, "• skill_name: Too long (max 256 characters), got 257"),
+            (
+                {"skill_plugin_name": "s" * 257},
+                "• skill_plugin_name: Too long (max 256 characters), got 257",
+            ),
+            (
+                {"skill_marketplace_name": "s" * 257},
+                "• skill_marketplace_name: Too long (max 256 characters), got 257",
+            ),
+            (
+                {"skill_source": "Plugin"},
+                "• skill_source: Invalid value 'Plugin', must be one of: bundled, projectSettings, userSettings, plugin",
+            ),
+            (
+                {"skill_kind": "WORKFLOW"},
+                "• skill_kind: Invalid value 'WORKFLOW', must be one of: workflow",
+            ),
+            (
+                {"subscriber_email_source": "a@b.co"},
+                "• subscriber_email_source: looks like an email address (contains '@'); "
+                "this field records how the email was resolved — use a source label "
+                "like 'git', 'env' or 'cli-flag', never the address itself",
+            ),
+            ({"effort": "e" * 17}, "• effort: Too long (max 16 characters), got 17"),
+            ({"model_host": "h" * 51}, "• model_host: Too long (max 50 characters), got 51"),
+            (
+                {"subscriber_email_source": "s" * 21},
+                "• subscriber_email_source: Too long (max 20 characters), got 21",
+            ),
+            ({"entrypoint": "e" * 65}, "• entrypoint: Too long (max 64 characters), got 65"),
+            (
+                {"effort": "very high"},
+                "• effort: Invalid format 'very high', must match ^[A-Za-z0-9_-]+$ "
+                "(letters, digits, underscore and hyphen only)",
+            ),
+            (
+                {"entrypoint": "has space"},
+                "• entrypoint: Invalid format 'has space', must match ^[A-Za-z0-9._-]+$ "
+                "(letters, digits, dot, underscore and hyphen only)",
+            ),
+            ({"entrypoint": ""}, "• entrypoint: Cannot be empty"),
+            (
+                {"prompt_id": "bad value"},
+                "• prompt_id: Invalid format 'bad value', must match ^[A-Za-z0-9_-]+$",
+            ),
+            (
+                {"query_source": "main thread"},
+                "• query_source: Invalid format 'main thread', must match ^[A-Za-z0-9._:-]+$",
+            ),
+            ({"speed": "s" * 17}, "• speed: Too long (max 16 characters), got 17"),
+            ({"subagent_type": 7}, "• subagent_type: Expected string, got int"),
+            (
+                {"prompt_length": -1},
+                "• prompt_length: Must be between 0 and 2147483647, got -1",
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_refused_before_sending_with_the_live_message(self, args, bullet):
+        mgmt, client = _make_mgmt_with_client()
+        with pytest.raises(ToolError) as exc_info:
+            await mgmt.handle_action("submit_ai_transaction", {**VALID_TX, **args})
+        assert "Transaction validation failed" in exc_info.value.message
+        assert bullet in exc_info.value.message.splitlines()
+        client.post.assert_not_called()
+
+
+@pytest.mark.usefixtures("bypass_response_cache")
+class TestBadSubscriberIsRefusedOnEveryPath:
+    """BACK-8135: bad subscriber details are refused, naming the field, before
+    anything is sent; a valid subscriber is sent exactly as given."""
+
+    @pytest.mark.parametrize("path", ["submit", "dry_run", "validate"])
+    @pytest.mark.parametrize(
+        "subscriber, bullets",
+        [
+            ("bad", ["• subscriber: Expected an object, got str"]),
+            ("", ["• subscriber: Expected an object, got str"]),
+            ([], ["• subscriber: Expected an object, got list"]),
+            ({"id": ""}, ["• subscriber.id: Cannot be empty"]),
+            ({"id": "   "}, ["• subscriber.id: Cannot be empty"]),
+            ({"id": "i" * 256}, ["• subscriber.id: Too long (max 255 characters)"]),
+            ({"id": 5}, ["• subscriber.id: Expected text, got int"]),
+            ({"id": "u1", "email": ""}, ["• subscriber.email: Cannot be empty"]),
+            ({"email": "e" * 256}, ["• subscriber.email: Too long (max 255 characters)"]),
+            ({"email": "e" * 501}, ["• subscriber.email: Too long (max 255 characters)"]),
+            ({"email": 5}, ["• subscriber.email: Expected text, got int"]),
+            (
+                {"credential": "not-a-real-credential"},
+                ["• subscriber.credential: Expected an object with name and value, got str"],
+            ),
+            (
+                {"credential": 5},
+                ["• subscriber.credential: Expected an object with name and value, got int"],
+            ),
+            (
+                {"id": "u1", "credential": ""},
+                ["• subscriber.credential: Expected an object with name and value, got str"],
+            ),
+            (
+                {"credential": []},
+                ["• subscriber.credential: Expected an object with name and value, got list"],
+            ),
+            ({"credential": {"name": " "}}, ["• subscriber.credential.name: Cannot be empty"]),
+            (
+                {"credential": {"name": "n" * 256}},
+                ["• subscriber.credential.name: Too long (max 255 characters)"],
+            ),
+            (
+                {"credential": {"name": 5}},
+                ["• subscriber.credential.name: Expected text, got int"],
+            ),
+            (
+                {"credential": {"value": 5}},
+                ["• subscriber.credential.value: Expected text, got int"],
+            ),
+            (
+                {"id": " ", "email": 5},
+                [
+                    "• subscriber.id: Cannot be empty",
+                    "• subscriber.email: Expected text, got int",
+                ],
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_refused_before_sending_naming_the_field(self, path, subscriber, bullets):
+        mgmt, client = _make_mgmt_with_client()
+        arguments = {**VALID_TX, "subscriber": subscriber}
+        if path == "validate":
+            result = await mgmt.handle_action("validate", arguments)
+            message = result[0].text
+        else:
+            if path == "dry_run":
+                arguments["dry_run"] = True
+            with pytest.raises(ToolError) as exc_info:
+                await mgmt.handle_action("submit_ai_transaction", arguments)
+            message = exc_info.value.message
+        for bullet in bullets:
+            assert bullet in message.splitlines()
+        client.post.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "subscriber, sent",
+        [
+            (
+                {"id": "u1", "email": "a@b.co", "credential": {"name": "k", "value": "v"}},
+                {"id": "u1", "email": "a@b.co", "credential": {"name": "k", "value": "v"}},
+            ),
+            ({"id": "i" * 255}, {"id": "i" * 255}),
+            ({"id": "é" * 255}, {"id": "é" * 255}),
+            ({"id": " u1 "}, {"id": " u1 "}),
+            ({"email": "o'brien@b.co"}, {"email": "o'brien@b.co"}),
+            ({"credential": {"name": "k"}}, {"credential": {"name": "k"}}),
+            ({"credential": {"value": ""}}, {"credential": {"value": ""}}),
+            ({"credential": {"value": "v" * 501}}, {"credential": {"value": "v" * 501}}),
+            ({"id": None, "email": "a@b.co"}, {"email": "a@b.co"}),
+            ({"id": "u1", "other": "x"}, {"id": "u1"}),
+            ({}, None),
+            ({"credential": {}}, None),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_accepted_subscriber_is_sent_unchanged(self, subscriber, sent):
+        mgmt, client = _make_mgmt_with_client()
+        await mgmt.handle_action("submit_ai_transaction", {**VALID_TX, "subscriber": subscriber})
+        client.post.assert_called_once()
+        assert client.post.call_args.kwargs["data"].get("subscriber") == sent
+
+    @pytest.mark.parametrize(
+        "credential, secret",
+        [
+            ("not-a-real-credential", "not-a-real-credential"),
+            ({"name": "k", "value": 918273645}, "918273645"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_refusal_never_shows_the_credential(self, credential, secret):
+        message, logged = await TestOptionalStringViolationLogsAreValueFree._refusal_and_logs(
+            {**VALID_TX, "subscriber": {"credential": credential}}
+        )
+        assert "subscriber.credential" in message
+        for text in (message, logged):
+            assert secret not in text
+
+
+@pytest.mark.usefixtures("bypass_response_cache")
+class TestSubscriberThatNamesNobodyIsWarnedAbout:
+    """Accepted usage whose subscriber object leaves nothing to send gets a warning on submit, dry run and validate."""
+
+    EMPTY = (
+        "\n\n**Warning**: this usage names no subscriber. The `subscriber` details are empty. "
+        "Accepted fields: `id`, `email`, and `credential` with `name` and `value`."
+    )
+    UNKNOWN = (
+        "\n\n**Warning**: this usage names no subscriber. "
+        "These `subscriber` fields are not known and are ignored: {names}. "
+        "Accepted fields: `id`, `email`, and `credential` with `name` and `value`."
+    )
+    SUCCESS_HEADING = {
+        "submit": "**Transaction Submitted Successfully**",
+        "dry_run": "**Validation Successful**",
+        "validate": "**Validation Successful**",
+    }
+
+    @staticmethod
+    async def _answer(mgmt, path, extra):
+        arguments = {**VALID_TX, **extra}
+        if path == "validate":
+            result = await mgmt.handle_action("validate", arguments)
+        else:
+            if path == "dry_run":
+                arguments["dry_run"] = True
+            result = await mgmt.handle_action("submit_ai_transaction", arguments)
+        return result[0].text
+
+    @pytest.mark.parametrize("path", ["submit", "dry_run", "validate"])
+    @pytest.mark.parametrize(
+        "subscriber, warning",
+        [
+            ({}, EMPTY),
+            ({"credential": {}}, EMPTY),
+            ({"id": None}, EMPTY),
+            ({"user_id": "u1"}, UNKNOWN.format(names="`user_id`")),
+            ({"user_id": "u1", "credential": {}}, UNKNOWN.format(names="`user_id`")),
+            ({"credential": {"foo": "x"}}, UNKNOWN.format(names="`credential.foo`")),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_warned_and_still_accepted(self, path, subscriber, warning):
+        mgmt, client = _make_mgmt_with_client()
+        text = await self._answer(mgmt, path, {"subscriber": subscriber})
+        assert warning in text
+        assert self.SUCCESS_HEADING[path] in text
+        if path == "submit":
+            client.post.assert_called_once()
+            assert "subscriber" not in client.post.call_args.kwargs["data"]
+        else:
+            client.post.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["submit", "dry_run", "validate"])
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {"subscriber": {"id": "u1"}},
+            {"subscriber": {"email": "a@b.co"}},
+            {"subscriber": {"credential": {"name": "k"}}},
+            {"subscriber": {"credential": {"value": "v"}}},
+            {"subscriber": {"id": "u1", "credential": {}}},
+            {"subscriber": {"id": "u1", "foo": "x"}},
+            {"subscriber": None},
+            {},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_no_warning_when_somebody_is_named_or_nothing_was_given(self, path, extra):
+        mgmt, _ = _make_mgmt_with_client()
+        text = await self._answer(mgmt, path, extra)
+        assert self.SUCCESS_HEADING[path] in text
+        assert "names no subscriber" not in text
+
+    @pytest.mark.parametrize(
+        "names, shown",
+        [
+            (["f" * 60], "`" + "f" * 60 + "`"),
+            (["f" * 61], "`" + "f" * 57 + "...`"),
+            (["f1", "f2", "f3", "f4", "f5"], "`f1`, `f2`, `f3`, `f4`, `f5`"),
+            (
+                ["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
+                "`f1`, `f2`, `f3`, `f4`, `f5` and 2 more",
+            ),
+            (["a\nb"], "`a?b`"),
+            (["`x`"], "`?x?`"),
+            (["Tool execution failed"], "`Tool?execution?failed`"),
+            ([""], "`?`"),
+            ([5], "`5`"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_warning_shows_field_names_as_inert_text(self, names, shown):
+        mgmt, _ = _make_mgmt_with_client()
+        subscriber = dict.fromkeys(names, "secret-value")
+        text = await self._answer(mgmt, "validate", {"subscriber": subscriber})
+        assert self.UNKNOWN.format(names=shown) in text
+        assert "secret-value" not in text
+
+    @pytest.mark.parametrize("path", ["dry_run", "validate"])
+    @pytest.mark.asyncio
+    async def test_warning_is_added_to_an_incomplete_verdict(self, path):
+        mgmt, _ = _make_mgmt_with_client()
+        model_warning = "\n\n**Warning**: `gpt-4` is not in the AI model catalog."
+        with patch.object(mgmt, "_catalog_advisory", AsyncMock(return_value=model_warning)):
+            text = await self._answer(mgmt, path, {"subscriber": {"user_id": "u1"}})
+        assert "**Validation Incomplete**" in text
+        assert model_warning + self.UNKNOWN.format(names="`user_id`") in text

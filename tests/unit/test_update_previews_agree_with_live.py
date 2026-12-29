@@ -21,11 +21,9 @@ from src.revenium_mcp_server.client import ReveniumAPIError, ReveniumClient
 from src.revenium_mcp_server.common.error_handling import ToolError
 from src.revenium_mcp_server.common.subscription_create_fields import (
     SUBSCRIPTION_CREATE_UNAPPLIED_DATES,
-    UNAPPLIED_DATES_RULE,
 )
 from src.revenium_mcp_server.common.subscription_dates import may_be_a_date_time
 from src.revenium_mcp_server.common.update_configs import refuse_source_version_change
-from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 from src.revenium_mcp_server.tools_decomposed.metering_elements_management import (
     MeteringElementsManagement,
 )
@@ -199,7 +197,7 @@ def _element_platform() -> ReveniumClient:
 
 
 def _capability_ucm() -> MagicMock:
-    """The capability source the running server validates usage meters against."""
+    """The capability service a single-key local server validates usage meters against."""
     ucm_helper = MagicMock()
     ucm_helper.ucm.get_capabilities = AsyncMock(
         side_effect=CapabilityDiscovery().static_capabilities
@@ -207,23 +205,67 @@ def _capability_ucm() -> MagicMock:
     return ucm_helper
 
 
+def _failing_ucm() -> MagicMock:
+    """A capability service that is up but cannot answer."""
+    ucm_helper = MagicMock()
+    ucm_helper.ucm.get_capabilities = AsyncMock(side_effect=RuntimeError("UCM down"))
+    return ucm_helper
+
+
+def _incomplete_ucm() -> MagicMock:
+    """A capability service that answers without the usage meter fields or types."""
+    ucm_helper = MagicMock()
+    ucm_helper.ucm.get_capabilities = AsyncMock(return_value={"schema": {}})
+    return ucm_helper
+
+
+def _hosted_ucm() -> None:
+    """The hosted connector never starts the capability service, so tools get no helper."""
+    return None
+
+
+CAPABILITY_SOURCES = pytest.mark.parametrize(
+    "capability_source",
+    [_capability_ucm, _hosted_ucm, _failing_ucm, _incomplete_ucm],
+    ids=["local_ucm", "hosted_no_ucm", "ucm_failing", "ucm_incomplete"],
+)
+
+
 async def _element_outcomes(
-    element_data: Dict[str, Any],
+    element_data: Dict[str, Any], capability_source=_capability_ucm, action: str = "update"
+) -> Tuple[List[Tuple[str, Any]], ReveniumClient]:
+    arguments = (
+        {"element_id": STORED_ELEMENT["id"], "element_data": element_data}
+        if action == "update"
+        else {"element_data": element_data}
+    )
+    return await _usage_meter_outcomes(action, arguments, capability_source)
+
+
+async def _usage_meter_outcomes(
+    action: str, arguments: Dict[str, Any], capability_source
 ) -> Tuple[List[Tuple[str, Any]], ReveniumClient]:
     client = _element_platform()
-    tool = MeteringElementsManagement(ucm_helper=_capability_ucm())
+    client.get_metering_element_definitions = AsyncMock(  # type: ignore[method-assign]
+        return_value={"page": {"totalElements": 0}}
+    )
+    client.post = AsyncMock(side_effect=AssertionError("nothing may be created"))  # type: ignore[method-assign]
+    tool = MeteringElementsManagement(ucm_helper=capability_source())
     with patch.object(tool, "get_client", new_callable=AsyncMock, return_value=client):
         outcomes = await _outcomes(
-            lambda arguments: tool.handle_action("update", arguments),
-            {"element_id": STORED_ELEMENT["id"], "element_data": element_data},
+            lambda arguments: tool.handle_action(action, arguments), arguments
         )
     return outcomes, client
 
 
 class TestUsageMeterType:
     @pytest.mark.asyncio
-    async def test_a_type_the_create_refuses_is_refused_by_the_preview_and_the_update_alike(self):
-        outcomes, client = await _element_outcomes({"type": "BOGUS"})
+    @CAPABILITY_SOURCES
+    async def test_a_type_the_create_refuses_is_refused_by_the_preview_and_the_update_alike(
+        self, capability_source
+    ):
+        """BACK-7691: on hosted the preview said "Would update" and the platform then refused."""
+        outcomes, client = await _element_outcomes({"type": "BOGUS"}, capability_source)
 
         assert [kind for kind, _ in outcomes] == ["refused", "refused"]
         for _, refusal in outcomes:
@@ -235,19 +277,74 @@ class TestUsageMeterType:
         client.put.assert_not_awaited()  # type: ignore[attr-defined]
 
     @pytest.mark.asyncio
+    @CAPABILITY_SOURCES
     @pytest.mark.parametrize("element_data", [{"type": "STRING"}, {"description": "x"}])
     async def test_a_change_the_platform_takes_is_accepted_by_the_preview_and_the_update(
-        self, element_data
+        self, element_data, capability_source
     ):
         """The audit's update of a NUMBER usage meter to STRING was stored (dev, 2026-12-02)."""
-        outcomes, client = await _element_outcomes(element_data)
+        outcomes, client = await _element_outcomes(element_data, capability_source)
 
         assert [kind for kind, _ in outcomes] == ["accepted", "accepted"]
         assert "DRY RUN" in outcomes[0][1]
         assert "updated successfully" in outcomes[1][1]
         client.put.assert_awaited_once()  # type: ignore[attr-defined]
 
+    @pytest.mark.asyncio
+    @CAPABILITY_SOURCES
+    async def test_a_create_with_a_type_the_platform_refuses_is_refused_before_its_preview(
+        self, capability_source
+    ):
+        """BACK-7691: on hosted the create preview answered "Validation Successful ... Type: BOGUS"."""
+        outcomes, client = await _element_outcomes(
+            {"name": "mcp-test-meter-new", "type": "BOGUS"}, capability_source, action="create"
+        )
 
+        assert [kind for kind, _ in outcomes] == ["refused", "refused"]
+        for _, refusal in outcomes:
+            assert "Invalid type 'BOGUS'" in refusal.message
+            assert "NUMBER" in refusal.message and "STRING" in refusal.message
+        client.post.assert_not_awaited()  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    @CAPABILITY_SOURCES
+    async def test_a_template_type_override_the_platform_refuses_is_refused_before_its_preview(
+        self, capability_source
+    ):
+        """PR #673 review: the override passed the preview and the real call sent type BOGUS."""
+        outcomes, client = await _usage_meter_outcomes(
+            "create_from_template",
+            {
+                "template_name": "shippingCost",
+                "overrides": {"name": "mcp-test-meter-new", "type": "BOGUS"},
+            },
+            capability_source,
+        )
+
+        assert [kind for kind, _ in outcomes] == ["refused", "refused"]
+        for _, refusal in outcomes:
+            assert refusal.field == "overrides"
+            assert "Invalid type 'BOGUS'" in refusal.message
+            assert "NUMBER" in refusal.message and "STRING" in refusal.message
+        client.get_metering_element_definitions.assert_not_awaited()  # type: ignore[attr-defined]
+        client.post.assert_not_awaited()  # type: ignore[attr-defined]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "capability_source",
+        [_hosted_ucm, _failing_ucm, _incomplete_ucm],
+        ids=["hosted_no_ucm", "ucm_failing", "ucm_incomplete"],
+    )
+    async def test_the_capabilities_name_the_fields_without_the_capability_service(
+        self, capability_source
+    ):
+        """BACK-7691: hosted answered "UCM capabilities are currently unavailable"."""
+        tool = MeteringElementsManagement(ucm_helper=capability_source())
+        text = (await tool.handle_action("get_capabilities", {}))[0].text
+
+        assert "currently unavailable" not in text
+        assert "- `name` (required)" in text
+        assert "- `type` (required)" in text
 
     @pytest.mark.asyncio
     async def test_no_capability_text_says_type_cannot_change_after_creation(self):
@@ -542,14 +639,6 @@ class TestSubscriptionCreateDates:
         assert "Requested date not applied" in refusal.message
         assert refusal.message == create_refusal.message
         _assert_nothing_read_or_written(client, manager)
-
-    def test_the_create_with_subscription_schema_offers_no_date_the_create_refuses(self):
-        subscription_data = JSONSchemaValidator()._build_products_schema()["properties"][
-            "subscription_data"
-        ]
-
-        assert not set(subscription_data["properties"]) & set(SUBSCRIPTION_CREATE_UNAPPLIED_DATES)
-        assert UNAPPLIED_DATES_RULE in subscription_data["description"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("expiration", ["2027-01-01T00:00:00Z", "2027-01-01", None])

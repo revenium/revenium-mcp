@@ -4426,31 +4426,9 @@ class TestManageProductsCreatePreview:
         client.create_product.assert_not_awaited()
 
 
-def _client_that_refuses_aggregations_without_an_element():
-    """A products client that refuses a create body the way the dev platform does."""
-    from src.revenium_mcp_server.api_field_mapper import APIFieldMapper
-    from src.revenium_mcp_server.client import ReveniumAPIError
-
-    client = _stub_products_client()
-
-    async def create_product(product_data):
-        body = APIFieldMapper.map_product_fields(product_data)
-        for index, aggregation in enumerate(body.get("plan", {}).get("ratingAggregations", [])):
-            if not aggregation.get("elementDefinitionId"):
-                raise ReveniumAPIError(
-                    "Invalid JSON format - "
-                    f"plan.ratingAggregations[{index}].elementDefinitionId",
-                    status_code=400,
-                )
-        return {"id": "p_new", "name": body.get("name")}
-
-    client.create_product = AsyncMock(side_effect=create_product)
-    return client
-
-
 class TestDescriptionThatImpliesUsageBilling:
-    """A description such as "billed per call" names no metering element, so the
-    preview and the real create give the same verdict and the same note."""
+    """A description such as "billed per call" sets no price, so the preview and the
+    real create both refuse it before anything is sent and say where a per-use price goes."""
 
     _DESCRIPTION = "An API product billed per call"
 
@@ -4459,7 +4437,7 @@ class TestDescriptionThatImpliesUsageBilling:
             ProductManagement,
         )
 
-        client = _client_that_refuses_aggregations_without_an_element()
+        client = _stub_products_client()
         with patch.object(ProductManagement, "get_client", AsyncMock(return_value=client)):
             is_error, text, _ = await _call_through_the_boundary(
                 "_register_manage_products",
@@ -4475,9 +4453,7 @@ class TestDescriptionThatImpliesUsageBilling:
         ids=["description_only", "hybrid"],
     )
     @pytest.mark.asyncio
-    async def test_preview_and_real_create_agree_and_both_say_usage_billing_was_left_out(
-        self, extra
-    ):
+    async def test_preview_and_real_create_both_refuse_it_and_say_why(self, extra):
         arguments = {"description": self._DESCRIPTION, **extra}
 
         preview_error, preview_text, preview_client = await self._create(
@@ -4486,11 +4462,8 @@ class TestDescriptionThatImpliesUsageBilling:
         real_error, real_text, real_client = await self._create(arguments)
 
         preview_client.create_product.assert_not_awaited()
-        assert preview_error == real_error, (preview_text, real_text)
-        assert not real_error, real_text
-        sent = real_client.create_product.await_args[0][0]
-        assert not sent["plan"].get("rating_aggregations"), sent
-        assert not sent["plan"].get("ratingAggregations"), sent
+        real_client.create_product.assert_not_awaited()
+        assert preview_error and real_error, (preview_text, real_text)
         for text in (preview_text, real_text):
-            assert "Usage billing was not set up" in text, text
-            assert "Call" in text and "elementDefinitionId" in text, text
+            assert "A description does not set a price" in text, text
+            assert "plan.ratingAggregations" in text and "elementDefinitionId" in text, text

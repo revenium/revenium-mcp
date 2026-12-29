@@ -555,11 +555,11 @@ Set up intelligent monitoring for costs, usage, and performance metrics.
 
 #### Relative Change Alerts (Trend Detection)
 
-Detect percentage-based cost changes over configurable time periods. Use `RELATIVE_CHANGE` alerts with `INCREASES_BY` or `DECREASES_BY` operators to catch trends before they become problems.
+Detect cost changes over configurable time periods. Use `RELATIVE_CHANGE` alerts to catch trends before they become problems: `PERCENT_INCREASE` and `PERCENT_DECREASE` compare a percentage, `INCREASES_BY` and `DECREASES_BY` compare an amount, such as dollars.
 
 | Setting | Options |
 |---------|---------|
-| **Operators** | `INCREASES_BY`, `DECREASES_BY` |
+| **Operators** | `PERCENT_INCREASE`, `PERCENT_DECREASE` (percentage); `INCREASES_BY`, `DECREASES_BY` (amount) |
 | **Periods** | `DAILY`, `WEEKLY`, `MONTHLY`, `QUARTERLY` |
 
 ```

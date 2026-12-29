@@ -631,8 +631,8 @@ def refuse_arguments_the_action_ignores(
     """
     if action not in known_actions or action in honoured_by:
         return
-    # The registries pass an argument the caller left out as None, so any other value, a blank
-    # one included, was sent to an action that has no use for it.
+    # An argument the caller left out is missing or None here, so any other value, a blank one
+    # included, was sent to an action that has no use for it.
     sent = [name for name in names if arguments.get(name) is not None]
     readers = ", ".join(sorted(honoured_by))
     _refuse_sent(action, sent, f"; it is read only by {readers}", alternative)

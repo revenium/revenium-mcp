@@ -22,7 +22,9 @@ from ..common.error_handling import (
     create_structured_validation_error,
     raise_refusal,
 )
+from ..common.one_line import stored_name
 from ..common.partial_update_handler import PartialUpdateHandler
+from ..common.resource_fields import UNKNOWN_FIELDS_NOTE, ResourceFields
 from ..common.tool_surface import public_tool_for
 from ..common.update_configs import UpdateConfigFactory
 from ..common.validation import (
@@ -37,7 +39,11 @@ from ..introspection.metadata import (
     ToolType,
 )
 from .unified_tool_base import ToolBase
-from .usage_meter_name_conflict import refuse_returned_existing, refuse_taken_name
+from .usage_meter_name_conflict import (
+    refuse_returned_existing,
+    refuse_taken_name,
+    system_usage_meter_note,
+)
 
 # snake_case filter name -> camelCase query parameter, bounded to what the
 # endpoint declares. Verified 2026-08-28 against hypercurrent origin/develop
@@ -55,11 +61,16 @@ _METERING_ELEMENT_FILTER_MAP: Dict[str, str] = {
 
 _UNHONOURED_TYPE_FILTER = "type"
 
+USAGE_METER_FIELDS = ResourceFields("a usage meter", "MeteringElementDefinitionResource")
+
+USAGE_METER_CAPABILITIES = "metering_elements"
+
+_CREATE_FIELD = "element_data"
 _CREATE_NAME_FIELD = "element_data.name"
+_OVERRIDES_FIELD = "overrides"
 _TEMPLATE_NAME_FIELD = "template_name"
 _OVERRIDDEN_NAME_FIELD = "overrides.name"
 
-# Module-level — must stay in sync with the canonical Revenium element-type set.
 _ELEMENT_TYPE_DESCRIPTIONS = {
     "NUMBER": "numeric metric (cost, weight, duration, count)",
     "STRING": "string identifier or category",
@@ -356,8 +367,8 @@ class MeteringElementsManager:
 
         template = self.element_templates[template_name].copy()
 
-        # Apply any overrides
         overrides = arguments.get("overrides", {})
+        USAGE_METER_FIELDS.refuse_unknown(overrides, container="overrides")
         template.update(overrides)
         return template
 
@@ -397,6 +408,7 @@ class MeteringElementsManager:
                     "note": "Partial updates preserve existing element configuration while changing specific fields",
                 },
             )
+        USAGE_METER_FIELDS.refuse_unknown(element_data, container="element_data")
         return element_id, element_data
 
     async def preview_update(
@@ -404,14 +416,7 @@ class MeteringElementsManager:
     ) -> Dict[str, Any]:
         """Read the element and return the body update_element would send, sending nothing."""
         element_id, element_data = self._require_update_arguments(arguments)
-        if not hasattr(self, "update_handler"):
-            raise ToolError(
-                message=(
-                    "An update preview needs a platform client to read the element; "
-                    "nothing was sent"
-                ),
-                error_code=ErrorCodes.TOOL_ERROR,
-            )
+        self._require_platform_read("An update preview")
         payload = await self.update_handler.build_update_payload(
             resource_id=element_id,
             partial_data=element_data,
@@ -451,11 +456,16 @@ class MeteringElementsManager:
 
         return response
 
-    async def delete_element(
-        self, client: ReveniumClient, arguments: Dict[str, Any]
-    ) -> Dict[str, Any]:
-        """Delete metering element."""
-        element_id = arguments.get("element_id")
+    def _require_platform_read(self, preview: str) -> None:
+        if not hasattr(self, "update_handler"):
+            raise ToolError(
+                message=f"{preview} needs a platform client to read the element; nothing was sent",
+                error_code=ErrorCodes.TOOL_ERROR,
+            )
+
+    @staticmethod
+    def _require_delete_id(arguments: Dict[str, Any]) -> str:
+        element_id: Optional[str] = arguments.get("element_id")
         if not element_id:
             raise create_structured_missing_parameter_error(
                 parameter_name="element_id",
@@ -466,8 +476,21 @@ class MeteringElementsManager:
                     "example_ids": ["elem_123", "usage_counter", "api_calls"],
                 },
             )
+        return element_id
 
-        # Use the client's dedicated method for metering element definitions
+    async def preview_delete(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        """Read the element delete_element would delete, deleting nothing."""
+        element_id = self._require_delete_id(arguments)
+        self._require_platform_read("A delete preview")
+        return await self.update_handler.read_current(
+            element_id, self.update_config_factory.get_config("metering_elements")
+        )
+
+    async def delete_element(
+        self, client: ReveniumClient, arguments: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Delete metering element."""
+        element_id = self._require_delete_id(arguments)
         await client.delete_metering_element_definition(element_id)
         return {"deleted": True, "element_id": element_id}
 
@@ -509,32 +532,16 @@ class MeteringElementsValidator:
                 },
             )
 
-        # UCM-based validation - get field definitions from UCM as single source of truth
-        validation_errors = []
-
-        ucm_capabilities = await self._ucm_capabilities()
-
-        if ucm_capabilities and "schema" in ucm_capabilities:
-            # Use UCM schema as single source of truth
-            schema = ucm_capabilities["schema"]
-            element_schema = schema.get("element_data", {})
-
-            # Check required fields from UCM
-            required_fields = element_schema.get("required", [])
-            for field in required_fields:
-                if field not in element_data:
-                    validation_errors.append(f"Missing required field: {field}")
-
-            validation_errors.extend(
-                message for _, message in _enum_violations(element_data, ucm_capabilities)
-            )
-        else:
-            # Minimal fallback validation only if UCM is completely unavailable
-            logger.warning("Using minimal fallback validation - UCM capabilities unavailable")
-            if "name" not in element_data:
-                validation_errors.append("Missing required field: name")
-            if "type" not in element_data:
-                validation_errors.append("Missing required field: type")
+        capabilities = await self.capabilities()
+        required_fields = capabilities["schema"]["element_data"].get("required", [])
+        validation_errors = [
+            f"Missing required field: {field}"
+            for field in required_fields
+            if field not in element_data
+        ]
+        validation_errors.extend(
+            message for _, message in _enum_violations(element_data, capabilities)
+        )
 
         if validation_errors:
             return {"valid": False, "errors": validation_errors, "element_data": element_data}
@@ -547,20 +554,33 @@ class MeteringElementsValidator:
         An update sends only the fields it changes, so the create's required
         fields are not asked for.
         """
-        ucm_capabilities = await self._ucm_capabilities()
-        if not ucm_capabilities or "schema" not in ucm_capabilities:
-            return []
-        return _enum_violations(element_data, ucm_capabilities)
+        return _enum_violations(element_data, await self.capabilities())
 
-    async def _ucm_capabilities(self) -> Optional[Dict[str, Any]]:
+    async def capabilities(self) -> Dict[str, Any]:
+        """The capability service's usage meter rules, each part it leaves out taken from the built-in table.
+
+        The hosted connector never starts the capability service, so the
+        built-in table is what keeps a create or update from sending a value
+        the platform refuses.
+        """
+        # Imported here: the capability table imports the tool registry, which imports this module.
+        from ..capability_manager.static_capabilities import static_capabilities  # noqa: PLC0415
+
+        built_in = await static_capabilities(USAGE_METER_CAPABILITIES)
+        dynamic = await self._dynamic_capabilities()
+        if not isinstance(dynamic, dict):
+            return built_in
+        return _filled_from(dynamic, built_in)
+
+    async def _dynamic_capabilities(self) -> Optional[Dict[str, Any]]:
         if not self.ucm_helper:
             return None
         try:
             capabilities: Optional[Dict[str, Any]] = await self.ucm_helper.ucm.get_capabilities(
-                "metering_elements"
+                USAGE_METER_CAPABILITIES
             )
         except Exception as e:
-            logger.warning(f"UCM capabilities unavailable: {e}")
+            logger.warning(f"UCM capabilities unavailable, using the built-in table: {e}")
             return None
         return capabilities
 
@@ -575,16 +595,68 @@ def _raise_validation_failed(errors: List[str], doing: str, field: str) -> NoRet
     )
 
 
+def _section(capabilities: Dict[str, Any], key: str) -> Dict[str, Any]:
+    value = capabilities.get(key)
+    return value if isinstance(value, dict) else {}
+
+
+def _states_required_fields(capabilities: Dict[str, Any]) -> bool:
+    required = _section(_section(capabilities, "schema"), "element_data").get("required")
+    return isinstance(required, list) and bool(required)
+
+
+def _states_types(capabilities: Dict[str, Any]) -> bool:
+    types = _section(_section(capabilities, "validation_rules"), "type").get("enum")
+    return isinstance(types, list) and bool(types)
+
+
+def _filled_from(answer: Dict[str, Any], built_in: Dict[str, Any]) -> Dict[str, Any]:
+    """The capability answer, each field list and the type list it does not state taken from `built_in`."""
+    capabilities = dict(answer)
+    stated_fields = {
+        part: fields
+        for part, fields in _section(_section(answer, "schema"), "element_data").items()
+        if part != "required" or _states_required_fields(answer)
+    }
+    capabilities["schema"] = {
+        **_section(answer, "schema"),
+        "element_data": {**built_in["schema"]["element_data"], **stated_fields},
+    }
+    if not _states_types(answer):
+        capabilities["validation_rules"] = {
+            **_section(answer, "validation_rules"),
+            "type": built_in["validation_rules"]["type"],
+        }
+    return capabilities
+
+
+def _enforced_types(capabilities: Dict[str, Any]) -> List[str]:
+    """The usage meter types the create and update checks accept."""
+    return list(capabilities["validation_rules"]["type"]["enum"])
+
+
+def _refuse_system_meter_delete(element_id: str, element: Dict[str, Any]) -> None:
+    if not element.get("isSystem"):
+        return
+    raise_refusal(
+        f"Would not delete usage meter {element_id} ({stored_name(element)}); "
+        f"nothing was deleted. {system_usage_meter_note('deleted')}",
+        error_code=ErrorCodes.BUSINESS_RULE_VIOLATION,
+        field="element_id",
+        value=element_id,
+    )
+
+
 def _enum_violations(
-    element_data: Dict[str, Any], ucm_capabilities: Dict[str, Any]
+    element_data: Dict[str, Any], capabilities: Dict[str, Any]
 ) -> List[Tuple[str, str]]:
-    validation_rules = ucm_capabilities.get("validation_rules", {})
-    return [
-        (field, f"Invalid {field} '{value}'. Must be one of: {validation_rules[field]['enum']}")
-        for field, value in element_data.items()
-        if "enum" in validation_rules.get(field, {})
-        and value not in validation_rules[field]["enum"]
-    ]
+    validation_rules = _section(capabilities, "validation_rules")
+    violations = []
+    for field, value in element_data.items():
+        accepted = _section(validation_rules, field).get("enum")
+        if isinstance(accepted, list) and value not in accepted:
+            violations.append((field, f"Invalid {field} '{value}'. Must be one of: {accepted}"))
+    return violations
 
 
 class MeteringElementsManagement(ToolBase):
@@ -632,7 +704,10 @@ class MeteringElementsManagement(ToolBase):
                     "description": "Element ID (for get/update/delete operations)",
                 },
                 # Element configuration
-                "element_data": {"type": "object", "description": "Element configuration data"},
+                "element_data": {
+                    "type": "object",
+                    "description": "Element configuration data. " + UNKNOWN_FIELDS_NOTE,
+                },
                 "template_name": {
                     "type": "string",
                     "description": "Template name for create_from_template action",
@@ -724,7 +799,8 @@ class MeteringElementsManagement(ToolBase):
                 )
             elif action == "create":
                 element_data = arguments.get("element_data", {})
-                await self._refuse_invalid_element(element_data)
+                USAGE_METER_FIELDS.refuse_unknown(element_data, container=_CREATE_FIELD)
+                await self._refuse_invalid_element(element_data, _CREATE_FIELD)
                 existing = await refuse_taken_name(
                     client, element_data.get("name"), _CREATE_NAME_FIELD
                 )
@@ -745,6 +821,7 @@ class MeteringElementsManagement(ToolBase):
                 )
             elif action == "create_from_template":
                 template = elements_manager.resolve_template(arguments)
+                await self._refuse_invalid_element(template, _OVERRIDES_FIELD)
                 name_field = _template_name_field(arguments)
                 existing = await refuse_taken_name(client, template.get("name"), name_field)
                 template_name = arguments.get("template_name")
@@ -791,15 +868,15 @@ class MeteringElementsManagement(ToolBase):
                     action="update",
                 )
             elif action == "delete":
-                # Handle dry_run mode for delete operations
-                dry_run = arguments.get("dry_run", False)
-                if dry_run:
-                    element_id = arguments.get("element_id")
+                if arguments.get("dry_run", False):
+                    element = await elements_manager.preview_delete(arguments)
+                    _refuse_system_meter_delete(arguments["element_id"], element)
                     return [
                         TextContent(
                             type="text",
                             text=f"**DRY RUN MODE - Element Deletion**\n\n"
-                            f"⚠️ CRITICAL: **Would delete element:** {element_id}\n\n"
+                            f"CRITICAL: **Would delete element:** {arguments['element_id']} "
+                            f"({stored_name(element)})\n\n"
                             f"**Dry Run:** True (no actual deletion performed)\n\n"
                             f"**Warning:** This action cannot be undone in real mode",
                         )
@@ -827,6 +904,9 @@ class MeteringElementsManagement(ToolBase):
                 ]
 
             elif action == "validate":
+                USAGE_METER_FIELDS.refuse_unknown(
+                    arguments.get("element_data"), container="element_data"
+                )
                 result = await self.validator.validate_element(arguments)
                 # Format validation response consistently
                 return self.formatter.format_success_response(
@@ -882,12 +962,12 @@ class MeteringElementsManagement(ToolBase):
             # Re-raise Exception to be handled by standardized_tool_execution
             raise e
 
-    async def _refuse_invalid_element(self, element_data: Dict[str, Any]) -> None:
-        """Run the create validation; a preview and a live create refuse alike."""
+    async def _refuse_invalid_element(self, element_data: Dict[str, Any], field: str) -> None:
+        """Run the create validation; a preview and a live create refuse alike, naming `field`."""
         validation_result = await self.validator.validate_element({"element_data": element_data})
         if validation_result["valid"]:
             return
-        _raise_validation_failed(validation_result["errors"], "creating", "element_data")
+        _raise_validation_failed(validation_result["errors"], "creating", field)
 
     async def _refuse_invalid_changes(self, element_data: Any) -> None:
         """Run the create's value rules on an update's changes; a preview and a live update refuse alike."""
@@ -906,42 +986,16 @@ class MeteringElementsManagement(ToolBase):
     async def _handle_get_capabilities(
         self,
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
-        """Enhanced capabilities with UCM integration and preserved semantic guidance."""
-        # Get UCM capabilities if available for API-verified data
-        ucm_capabilities = None
-        if self.ucm_helper:
-            try:
-                logger.info(
-                    "Metering Elements Management: UCM helper available, fetching capabilities..."
-                )
-                ucm_capabilities = await self.ucm_helper.ucm.get_capabilities("metering_elements")
-                logger.info(
-                    f"Metering Elements Management: Got UCM capabilities with {len(ucm_capabilities.get('element_types', []))} element types"
-                )
-            except ToolError:
-                # Re-raise ToolError exceptions without modification
-                # This preserves helpful error messages with specific suggestions
-                raise
-            except Exception as e:
-                logger.warning(
-                    f"Failed to get UCM metering elements capabilities, using static data: {e}"
-                )
-        else:
-            logger.info(
-                "⚠️ Metering Elements Management: No UCM helper available, using static capabilities"
-            )
-
-        # Build enhanced capabilities with UCM data
+        """The capabilities the create and update checks use, with the semantic guidance."""
+        capabilities = await self.validator.capabilities()
         return [
             TextContent(
-                type="text", text=await self._build_enhanced_capabilities_text(ucm_capabilities)
+                type="text", text=await self._build_enhanced_capabilities_text(capabilities)
             )
         ]
 
-    async def _build_enhanced_capabilities_text(
-        self, ucm_capabilities: Optional[Dict[str, Any]]
-    ) -> str:
-        """Build enhanced capabilities text combining semantic guidance with UCM data."""
+    async def _build_enhanced_capabilities_text(self, capabilities: Dict[str, Any]) -> str:
+        """The semantic guidance with the fields, types and templates the capabilities state."""
         text = f"""# **Billing Configuration: Metering Elements Management**
 
 ⚠️ **IMPORTANT DISTINCTION**: This tool manages **billing configuration**, NOT AI transaction tracking.
@@ -985,33 +1039,22 @@ update(element_id="elem_123", element_data={...}) # Update existing
 delete(element_id="elem_123")                     # Remove element
 ```"""
 
-        # Element Types — prefer UCM, fall back to the canonical Revenium element-type
-        # set so the section is never an orphan header. Empty UCM lists also fall
-        # through to the static set; the previous fallback pointed back at
-        # `get_capabilities` itself, which is the very output the caller is reading.
-        element_types = (
-            list(ucm_capabilities.get("element_types") or []) if ucm_capabilities else []
-        )
-        if not element_types:
-            element_types = list(_ELEMENT_TYPE_DESCRIPTIONS.keys())
         text += "\n\n## **Element Types**\n"
-        for element_type in element_types:
+        for element_type in _enforced_types(capabilities):
             description = _ELEMENT_TYPE_DESCRIPTIONS.get(element_type)
             if description:
                 text += f"- **{element_type}** — {description}\n"
             else:
                 text += f"- **{element_type}**\n"
 
-        # Add UCM-enhanced templates if available
-        if ucm_capabilities and "templates" in ucm_capabilities:
+        if "templates" in capabilities:
             text += "\n\n## **Available Templates**\n"
-            templates = ucm_capabilities["templates"]
+            templates = capabilities["templates"]
             for template_name, template_info in templates.items():
                 element_type = template_info.get("type", "UNKNOWN")
                 description = template_info.get("description", "No description")
                 text += f"- **{template_name}** - {description} ({element_type})\n"
         else:
-            # Fallback to basic templates
             text += "\n\n## **Available Templates**\n"
             for name, info in MeteringElementsManager().element_templates.items():
                 text += f"- **{name}** - {info['description']} ({info['type']})\n"
@@ -1019,30 +1062,19 @@ delete(element_id="elem_123")                     # Remove element
 
 
 
-        # Add schema information from UCM as single source of truth
-        if ucm_capabilities and "schema" in ucm_capabilities:
-            schema = ucm_capabilities["schema"]
-            element_schema = schema.get("element_data", {})
+        element_schema = capabilities["schema"]["element_data"]
 
-            text += "\n\n## **Required Fields**\n"
-            required_fields = element_schema.get("required", [])
-            if required_fields:
-                for field in required_fields:
-                    text += f"- `{field}` (required)\n"
-            else:
-                text += "- No required fields defined in UCM\n"
+        text += "\n\n## **Required Fields**\n"
+        for field in element_schema["required"]:
+            text += f"- `{field}` (required)\n"
 
-            text += "\n\n## **Optional Fields**\n"
-            optional_fields = element_schema.get("optional", [])
-            if optional_fields:
-                for field in optional_fields:
-                    text += f"- `{field}` (optional)\n"
-            else:
-                text += "- No optional fields defined in UCM\n"
+        text += "\n\n## **Optional Fields**\n"
+        optional_fields = element_schema.get("optional", [])
+        if optional_fields:
+            for field in optional_fields:
+                text += f"- `{field}` (optional)\n"
         else:
-            text += "\n\n## **Field Information**\n"
-            text += "Field definitions are managed by UCM (Unified Capability Management).\n"
-            text += "UCM capabilities are currently unavailable - please check UCM integration.\n"
+            text += "- No optional fields\n"
 
         # Add business rules
         text += """

@@ -7,6 +7,12 @@ from src.revenium_mcp_server.auto_discovery import (
     AutoDiscoveryService,
     AutoDiscoveryError,
 )
+from tests.unit._helpers_malformed_api_key import (
+    clean_key,
+    full_text,
+    key_broken_by,
+    leaked_key_parts,
+)
 
 
 VALID_USER_DATA = {
@@ -200,3 +206,42 @@ class TestDiscoveryErrorsMaskTheKey:
                 await service.test_configuration(config)
         assert "Configuration validation failed: 502" in str(raised.value)
         assert _DISCOVERY_KEY not in str(raised.value)
+
+    @pytest.mark.asyncio
+    async def test_a_validation_error_masks_a_key_it_trimmed(self):
+        service = AutoDiscoveryService(api_key="service_key")
+        config = {"REVENIUM_API_KEY": f"{_DISCOVERY_KEY} ", "REVENIUM_TEAM_ID": "team-1"}
+        with patch("httpx.AsyncClient", return_value=_client_answering(_echoing_response(502))):
+            with pytest.raises(AutoDiscoveryError) as raised:
+                await service.test_configuration(config)
+        key_is_shown = _DISCOVERY_KEY in str(raised.value)
+        assert not key_is_shown
+
+
+async def _build_the_service_with(api_key, base_url):
+    AutoDiscoveryService(api_key=api_key, base_url=base_url)
+
+
+async def _validate_a_configuration_with(api_key, base_url):
+    service = AutoDiscoveryService(api_key=clean_key(), base_url=base_url)
+    await service.test_configuration({"REVENIUM_API_KEY": api_key, "REVENIUM_TEAM_ID": "team-1"})
+
+
+class TestMalformedKey:
+    @pytest.mark.parametrize(
+        "use_key",
+        [
+            pytest.param(_build_the_service_with, id="constructor"),
+            pytest.param(_validate_a_configuration_with, id="test_configuration"),
+        ],
+    )
+    async def test_the_service_refuses_a_key_no_header_can_carry(self, use_key, httpserver):
+        refusal = ""
+        try:
+            await use_key(key_broken_by("line_feed"), httpserver.url_for("").rstrip("/"))
+        except Exception as error:
+            refusal = full_text(error)
+
+        leaked = leaked_key_parts(refusal)
+        assert leaked == []
+        assert "Invalid Revenium API key format" in refusal

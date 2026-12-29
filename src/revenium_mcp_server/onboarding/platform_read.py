@@ -29,7 +29,7 @@ SIGN_IN_READ_FORBIDDEN_MESSAGE = (
     "organization's data (HTTP 403)."
 )
 NO_CREDENTIAL_MESSAGE = (
-    "No API key available, or the team it belongs to could not be resolved"
+    "No usable API key, or the team it belongs to could not be resolved"
 )
 
 # Ingestion pathways reported by the data-connected/sources endpoint, in

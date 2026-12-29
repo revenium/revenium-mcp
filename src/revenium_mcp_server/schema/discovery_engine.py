@@ -267,24 +267,6 @@ class SchemaDiscoveryEngine:
         """
         return self._discoverers.get(resource_type)
 
-    def _auto_register_discoverers(self):
-        """Auto-register available discoverers."""
-        # This will be populated as we create resource-specific discoverers
-        try:
-            from .alert_schema import AlertSchemaDiscovery
-
-            self.register_discoverer("anomalies", AlertSchemaDiscovery(self.config))
-            self.register_discoverer("alerts", AlertSchemaDiscovery(self.config))
-        except ImportError:
-            logger.debug("Alert schema discovery not available")
-
-        # Add other discoverers as they're created
-        # try:
-        #     from .product_schema import ProductSchemaDiscovery
-        #     self.register_discoverer("products", ProductSchemaDiscovery(self.config))
-        # except ImportError:
-        #     logger.debug("Product schema discovery not available")
-
 
 # INTEGRATION POINT: Global schema discovery engine instance
 # This is imported by all MCP tools as the central schema discovery interface

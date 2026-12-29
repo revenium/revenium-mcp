@@ -177,11 +177,15 @@ class TestFlatPeriod:
         assert platform.store["p1"]["periodDuration"] == "WEEKLY"
 
     async def test_a_period_that_disagrees_with_period_duration_is_refused(self, tools, platform):
-        with pytest.raises(ToolError, match="disagree"):
+        with pytest.raises(ToolError) as refusal:
             await tools.handle_action(
                 "update", {"anomaly_id": "a1", "period": "daily", "periodDuration": "ONE_HOUR"}
             )
 
+        assert (
+            "period 'daily' and periodDuration 'ONE_HOUR' disagree; "
+            "send one of them. Nothing was updated."
+        ) in refusal.value.message
         assert platform.updated_bodies == []
 
 
@@ -200,8 +204,10 @@ class TestNeverReportsAFieldItDidNotApply:
         assert "periodDuration" in message
         assert "Updated Successfully" not in message
 
-    async def test_flat_percentage_flag_is_applied(self, tools, platform):
-        await tools.handle_action("update", {"anomaly_id": "a1", "isPercentage": True})
+    async def test_flat_percentage_flag_is_applied(self):
+        platform = FakeAnomalyPlatform([threshold_alert("a1", metricType="ERROR_RATE")])
+
+        await _tools_over(platform).handle_action("update", {"anomaly_id": "a1", "isPercentage": True})
 
         assert platform.store["a1"]["isPercentage"] is True
 
@@ -343,6 +349,8 @@ async def test_every_flat_update_field_is_verified_or_deliberately_exempt(flat_f
         return
     # A budget alert takes only budget periods, so the alert a type change moves keeps a daily one.
     stored = threshold_alert("a1", periodDuration="DAILY") if flat_field == "alertType" else threshold_alert("a1")
+    if flat_field == "isPercentage":
+        stored["metricType"] = "ERROR_RATE"
     platform = FakeAnomalyPlatform([stored], kept_on_update={platform_field})
 
     with pytest.raises(ToolError) as refusal:
@@ -1255,7 +1263,9 @@ class TestExplicitNullsInsideAnomalyDataAnswerAlikeOnPreviewAndUpdate:
     async def test_a_null_percent_flag_keeps_the_stored_flag_and_reports_the_update_applied(
         self, stored_flag
     ):
-        platform = FakeAnomalyPlatform([threshold_alert("a1", isPercentage=stored_flag)])
+        platform = FakeAnomalyPlatform(
+            [threshold_alert("a1", metricType="ERROR_RATE", isPercentage=stored_flag)]
+        )
         tools = _tools_over(platform)
 
         dry, live = await self._preview_and_update(tools, {"isPercentage": None, "name": "Renamed"})
@@ -1662,3 +1672,220 @@ class TestTheFieldsThePlatformRecomputesAreNeverSentBack:
         assert _sent_body(platform)["enabled"] is (not stored_enabled)
         assert "billingData" not in _sent_body(platform)
         assert "warnings" not in _sent_body(platform)
+
+
+def _turned_off(number, amount):
+    return f"The percent setting was turned off: {number} on TOTAL_COST means {amount}."
+
+
+SAVED_MIX_UPDATES = {
+    "percent increase into an above limit": (
+        {
+            "alertType": "RELATIVE_CHANGE",
+            "operatorType": "PERCENT_INCREASE",
+            "threshold": 20.0,
+            "periodDuration": "DAILY",
+        },
+        {"alertType": "THRESHOLD", "operatorType": "GREATER_THAN"},
+        _turned_off(20, "$20.00"),
+    ),
+    "rename": ({"threshold": 500.0}, {"name": "Renamed"}, _turned_off(500, "$500.00")),
+    "rename with a null setting": (
+        {"threshold": 500.0},
+        {"name": "Renamed", "isPercentage": None},
+        _turned_off(500, "$500.00"),
+    ),
+    "rename with a blank setting": (
+        {"threshold": 500.0},
+        {"name": "Renamed", "is_percentage": ""},
+        _turned_off(500, "$500.00"),
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", SAVED_MIX_UPDATES)
+async def test_an_update_turns_a_leftover_percent_setting_off_and_says_so(case):
+    stored, change, sentence = SAVED_MIX_UPDATES[case]
+    platform = FakeAnomalyPlatform([threshold_alert("a1", isPercentage=True, **stored)])
+    tools = _tools_over(platform)
+    update = {"anomaly_id": "a1", "anomaly_data": change}
+
+    dry = await answer(tools.handle_action("update", {**update, "dry_run": True}))
+    assert dry[0] is False and sentence in dry[1]
+    assert platform.updated_bodies == []
+
+    live = await answer(tools.handle_action("update", update))
+
+    assert live[0] is False and sentence in live[1]
+    assert _sent_body(platform)["isPercentage"] is False
+    assert platform.store["a1"]["isPercentage"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change, says",
+    [
+        ({"isPercentage": "true"}, "100 on TOTAL_COST means $100.00"),
+        ({"isPercentage": False, "is_percentage": True}, "disagree; send one of them. Nothing was updated."),
+    ],
+    ids=["true as text on a cost limit", "two spellings disagreeing"],
+)
+async def test_an_update_of_the_percent_setting_that_is_refused_sends_nothing(change, says):
+    platform = FakeAnomalyPlatform([threshold_alert("a1")])
+    tools = _tools_over(platform)
+    update = {"anomaly_id": "a1", "anomaly_data": change}
+
+    dry = await answer(tools.handle_action("update", {**update, "dry_run": True}))
+    live = await answer(tools.handle_action("update", update))
+
+    assert dry[0] is True and says in dry[1]
+    assert live[0] is True and says in live[1]
+    assert platform.updated_bodies == []
+
+
+@pytest.mark.asyncio
+async def test_a_direct_percent_setting_wins_over_the_other_spelling_in_anomaly_data():
+    platform = FakeAnomalyPlatform([threshold_alert("a1")])
+
+    await _tools_over(platform).handle_action(
+        "update", {"anomaly_id": "a1", "isPercentage": False, "anomaly_data": {"is_percentage": True}}
+    )
+
+    assert _sent_body(platform)["isPercentage"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, stored_enabled", SWITCH_CASES, ids=SWITCH_IDS)
+async def test_a_switch_turns_a_leftover_percent_setting_off_and_says_so(action, stored_enabled):
+    platform = FakeAnomalyPlatform(
+        [threshold_alert("a1", isPercentage=True, threshold=500.0, enabled=stored_enabled)]
+    )
+
+    flagged, text = await answer(
+        _tools_over(platform).handle_action(action, _switch_arguments(action, "a1"))
+    )
+
+    assert flagged is False
+    assert _turned_off(500, "$500.00") in text
+    assert _sent_body(platform)["isPercentage"] is False
+    assert _sent_body(platform)["enabled"] is (not stored_enabled)
+    assert platform.store["a1"]["isPercentage"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, stored_enabled", SWITCH_CASES, ids=SWITCH_IDS)
+async def test_a_switch_of_an_alert_without_a_leftover_says_nothing_of_it(action, stored_enabled):
+    platform = FakeAnomalyPlatform([threshold_alert("a1", enabled=stored_enabled)])
+
+    flagged, text = await answer(
+        _tools_over(platform).handle_action(action, _switch_arguments(action, "a1"))
+    )
+
+    assert flagged is False
+    assert "ercent setting" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, stored_enabled", [("enable_all", False), ("disable_all", True)])
+async def test_a_switch_of_every_alert_counts_the_leftovers_it_turned_off(action, stored_enabled):
+    without_leftover = [
+        threshold_alert(f"a{index:02d}", enabled=stored_enabled) for index in range(11)
+    ]
+    with_leftover = [
+        threshold_alert(f"b{index:02d}", isPercentage=True, enabled=stored_enabled)
+        for index in range(12)
+    ]
+    platform = FakeAnomalyPlatform(without_leftover + with_leftover)
+
+    flagged, text = await answer(_tools_over(platform).handle_action(action, {}))
+
+    assert flagged is False
+    listed, details = text.split("**Percent setting turned off:** 12")[1].split("**Details:**")
+    assert listed.count(_turned_off(100, "$100.00")) == 10
+    assert "... and 2 more not listed" in listed
+    assert _turned_off(100, "$100.00") not in details
+    assert "... and 1 more" in details
+
+
+def _turned_off_by_operator(operator, percent_operator):
+    return (
+        f"The percent setting was turned off: 20 on TOTAL_COST means a change of $20.00. "
+        f"For a percentage change, use the {percent_operator} operator. {FIRING_CLOSED}"
+    )
+
+
+FIRING_CLOSED = "Any open firing of this alert is closed by this change."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action, stored_enabled", SWITCH_CASES, ids=SWITCH_IDS)
+async def test_a_switch_that_clears_a_leftover_says_an_open_firing_is_closed(action, stored_enabled):
+    platform = FakeAnomalyPlatform(
+        [threshold_alert("a1", isPercentage=True, threshold=500.0, enabled=stored_enabled)]
+    )
+
+    _, text = await answer(
+        _tools_over(platform).handle_action(action, _switch_arguments(action, "a1"))
+    )
+
+    assert f"{_turned_off(500, '$500.00')} {FIRING_CLOSED}" in text
+    assert "PERCENT_" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operator, percent_operator",
+    [("INCREASES_BY", "PERCENT_INCREASE"), ("DECREASES_BY", "PERCENT_DECREASE")],
+)
+async def test_the_note_on_a_change_alert_names_the_percent_operator(operator, percent_operator):
+    stored = threshold_alert(
+        "a1",
+        isPercentage=True,
+        enabled=False,
+        alertType="RELATIVE_CHANGE",
+        operatorType=operator,
+        threshold=20.0,
+        periodDuration="DAILY",
+    )
+    platform = FakeAnomalyPlatform([stored])
+
+    flagged, text = await answer(
+        _tools_over(platform).handle_action("enable", {"anomaly_id": "a1"})
+    )
+
+    assert flagged is False, text
+    assert _turned_off_by_operator(operator, percent_operator) in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change", [{"isPercentage": False}, {"name": "Renamed"}], ids=["sent as false", "left out"]
+)
+async def test_an_update_that_clears_the_setting_says_an_open_firing_is_closed(change):
+    platform = FakeAnomalyPlatform([threshold_alert("a1", isPercentage=True)])
+    update = {"anomaly_id": "a1", "anomaly_data": change}
+
+    dry = await answer(_tools_over(platform).handle_action("update", {**update, "dry_run": True}))
+    live = await answer(_tools_over(platform).handle_action("update", update))
+
+    assert FIRING_CLOSED in dry[1]
+    assert FIRING_CLOSED in live[1]
+
+
+@pytest.mark.asyncio
+async def test_an_update_that_clears_no_setting_says_nothing_of_a_firing():
+    platform = FakeAnomalyPlatform([threshold_alert("a1")])
+    update = {"anomaly_id": "a1", "anomaly_data": {"isPercentage": False, "name": "Renamed"}}
+
+    flagged, text = await answer(_tools_over(platform).handle_action("update", update))
+
+    assert flagged is False, text
+    assert FIRING_CLOSED not in text
+
+
+@pytest.mark.asyncio
+async def test_the_percent_increase_example_carries_the_percent_setting():
+    _, text = await answer(_tools_over(FakeAnomalyPlatform()).handle_action("get_examples", {}))
+
+    assert '"operatorType": "PERCENT_INCREASE", "threshold": 20, "isPercentage": true' in text

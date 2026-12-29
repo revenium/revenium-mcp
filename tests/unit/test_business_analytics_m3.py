@@ -2260,6 +2260,23 @@ class TestHandleListSkills:
         assert client.get_skills.call_args.kwargs["period"] == "NINETY_DAYS"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [{}, {"period": "seven_days"}], ids=["default", "named"])
+    @pytest.mark.parametrize(
+        "items, page_info",
+        [([_SKILL], None), ([], None), ([], {"number": 9, "size": 20, "totalElements": 3})],
+        ids=["rows", "none_found", "past_the_last_page"],
+    )
+    async def test_the_answer_names_the_period_it_covers(self, tool, arguments, items, page_info):
+        client = self._client(items, page_info)
+        tool.get_client = AsyncMock(return_value=client)
+
+        text = (await tool._handle_list_skills(arguments))[0].text
+
+        period = "SEVEN_DAYS" if arguments else "THIRTY_DAYS"
+        assert text.startswith(f"**Skills by Cost**\n\nPeriod: {period}\n\n")
+        assert client.get_skills.call_args.kwargs["period"] == period
+
+    @pytest.mark.asyncio
     async def test_pagination_forwarded(self, tool):
         client = self._client([])
         tool.get_client = AsyncMock(return_value=client)
@@ -2386,6 +2403,26 @@ class TestHandleGetSkill:
         await tool._handle_get_skill({"skill_id": "JMwX9g4", "period": "seven_days"})
         assert client.get_skill_by_id.call_args[0][0] == "JMwX9g4"
         assert client.get_skill_by_id.call_args.kwargs["period"] == "SEVEN_DAYS"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("arguments", [{}, {"period": "seven_days"}], ids=["default", "named"])
+    @pytest.mark.parametrize(
+        "detail, shown",
+        [
+            (_SKILL, "- **Period**: {period}\n- **Total cost**"),
+            ({}, "No usage detail returned for skill 'JMwX9g4' in {period}."),
+        ],
+        ids=["detail", "no_detail"],
+    )
+    async def test_the_answer_names_the_period_it_covers(self, tool, arguments, detail, shown):
+        client = self._client(detail)
+        tool.get_client = AsyncMock(return_value=client)
+
+        text = (await tool._handle_get_skill({"skill_id": "JMwX9g4", **arguments}))[0].text
+
+        period = "SEVEN_DAYS" if arguments else "THIRTY_DAYS"
+        assert shown.format(period=period) in text
+        assert client.get_skill_by_id.call_args.kwargs["period"] == period
 
     @pytest.mark.asyncio
     async def test_sort_not_forwarded_to_detail(self, tool):
@@ -2741,6 +2778,218 @@ class TestAnomalyAnswerWhenAReportFails:
             "(providers, models, api_keys, agents, customers, tokens))" in out
         )
         assert "- **providers**: 1" in out
+
+
+def _daily_costs(costs_by_name):
+    """A report with one bucket a day; an entity is in as many of the first buckets as it has costs."""
+    days = max(len(costs) for costs in costs_by_name.values())
+    return [
+        {
+            "startTimestamp": f"2026-10-{day + 1:02d}T00:00:00.000Z",
+            "groups": [
+                {"groupName": name, "metrics": [{"metricResult": costs[day]}]}
+                for name, costs in costs_by_name.items()
+                if day < len(costs)
+            ],
+        }
+        for day in range(days)
+    ]
+
+
+def _whole_period_costs(*named_costs):
+    """The legacy by-model and by-organization shape: one object, one cost per group, no buckets."""
+    return {
+        "startTimestamp": "2026-10-01T00:00:00.000Z",
+        "groups": [
+            {"groupName": name, "metrics": [{"metricResult": cost}]} for name, cost in named_costs
+        ],
+    }
+
+
+_LEGACY_REPORT_PATHS = {
+    "providers": "total-cost-by-provider-over-time",
+    "models": "total-cost-by-model",
+    "agents": "cost-metrics-by-agents-over-time",
+    "customers": "cost-metric-by-organization",
+}
+
+
+class _LegacyReports:
+    """The legacy reports of the dimensions given, each in the shape the platform answers it."""
+
+    def __init__(self, reports):
+        self.team_id = "team-1"
+        self.reports = reports
+
+    async def get(self, path, params=None, **kwargs):
+        answer = next(
+            report
+            for dimension, report in self.reports.items()
+            if _LEGACY_REPORT_PATHS[dimension] in path
+        )
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class TestAnomalyAnswerWhenHistoryIsTooShort:
+    """The answer clears only the entities it had enough history to check."""
+
+    async def _answer(self, tool, monkeypatch, **reports):
+        monkeypatch.delenv("REVENIUM_USE_NEW_ANALYTICS_API", raising=False)
+        tool.get_client = AsyncMock(return_value=_LegacyReports(reports))
+        result = await tool._handle_analyze_cost_anomalies(
+            {"period": "SEVEN_DAYS", "include_dimensions": list(reports)}
+        )
+        return result[0].text
+
+    @pytest.mark.asyncio
+    async def test_models_with_one_figure_each_are_not_an_all_clear(self, tool, monkeypatch):
+        out = await self._answer(
+            tool, monkeypatch, models=_whole_period_costs(("gpt-5", 900.0), ("haiku", 20.0))
+        )
+
+        assert (
+            "Too little history, so not checked for anomalies: "
+            "models: 2 of 2 (the report gives one cost for the whole period)"
+        ) in out
+        assert "- **models**: 0 of 2 checked" in out
+        assert "_Nothing could be checked for anomalies, so this is not an all-clear._" in out
+        assert "No anomalies detected" not in out
+        assert "Time groups analyzed for anomalies" not in out
+
+    @pytest.mark.asyncio
+    async def test_a_checked_dimension_does_not_clear_one_that_could_not_be_checked(
+        self, tool, monkeypatch
+    ):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            providers=_daily_costs({"openai": [20.0] * 12}),
+            models=_whole_period_costs(("gpt-5", 900.0), ("haiku", 20.0)),
+        )
+
+        assert "- **providers**: 1\n" in out
+        assert "- **models**: 0 of 2 checked" in out
+        assert (
+            "_No anomalies detected among the entities checked in providers. "
+            "Nothing could be checked in models._"
+        ) in out
+
+    @pytest.mark.asyncio
+    async def test_an_anomaly_does_not_hide_a_dimension_that_could_not_be_checked(
+        self, tool, monkeypatch
+    ):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            providers=_daily_costs({"openai": [20.0] * 11 + [900.0]}),
+            models=_whole_period_costs(("gpt-5", 900.0), ("haiku", 20.0)),
+        )
+
+        assert "| OPENAI | provider |" in out
+        assert "not checked for anomalies: models: 2 of 2" in out
+        assert "- **models**: 0 of 2 checked" in out
+        assert "**Time groups analyzed for anomalies:** providers 12\n" in out
+
+    @pytest.mark.asyncio
+    async def test_an_agent_seen_in_two_buckets_is_counted_as_not_checked(self, tool, monkeypatch):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            agents=_daily_costs(
+                {"reviewer": [20.0] * 12, "newcomer": [20.0] * 2, "steady": [20.0] * 3}
+            ),
+        )
+
+        assert "agents: 1 of 3 (fewer than 3 time buckets in the period)" in out
+        assert "- **agents**: 2 of 3 checked" in out
+        assert "_No anomalies detected among the entities checked in agents._" in out
+
+    @pytest.mark.asyncio
+    async def test_an_unread_report_beside_an_empty_one_is_not_an_all_clear(
+        self, tool, monkeypatch
+    ):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            providers=RuntimeError("connection reset"),
+            models={"startTimestamp": "2026-10-01T00:00:00.000Z", "groups": []},
+        )
+
+        assert "- **providers**: not read (connection reset)" in out
+        assert "_Nothing could be checked for anomalies, so this is not an all-clear._" in out
+        assert "No anomalies detected for the analyzed period" not in out
+
+    @pytest.mark.asyncio
+    async def test_an_unread_report_is_not_cleared_by_a_checked_one(self, tool, monkeypatch):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            providers=RuntimeError("connection reset"),
+            agents=_daily_costs({"reviewer": [20.0] * 12}),
+        )
+
+        assert (
+            "_No anomalies detected among the entities checked in agents. "
+            "Nothing could be checked in providers._"
+        ) in out
+        assert "No anomalies detected for the analyzed period" not in out
+
+    @pytest.mark.asyncio
+    async def test_every_entity_checked_still_says_none_detected(self, tool, monkeypatch):
+        out = await self._answer(
+            tool, monkeypatch, providers=_daily_costs({"openai": [20.0] * 12})
+        )
+
+        assert "_No anomalies detected for the analyzed period._" in out
+        assert "- **providers**: 1\n" in out
+        assert "**Time groups analyzed for anomalies:** 12" in out
+        assert "Too little history" not in out
+
+    @pytest.mark.asyncio
+    async def test_a_checked_agent_is_named_when_a_customer_shares_its_name(
+        self, tool, monkeypatch
+    ):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            agents=_daily_costs({"unclassified": [0.5] * 14}),
+            customers=_whole_period_costs(("UNCLASSIFIED", 7.0)),
+        )
+
+        assert "Nothing could be checked for anomalies" not in out
+        assert "- **agents**: 1\n" in out
+        assert "- **customers**: 0 of 1 checked" in out
+        assert (
+            "_No anomalies detected among the entities checked in agents. "
+            "Nothing could be checked in customers._"
+        ) in out
+
+    @pytest.mark.asyncio
+    async def test_a_whole_period_total_is_not_a_spike_in_another_report(self, tool, monkeypatch):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            agents=_daily_costs({"unclassified": [20.0] * 14}),
+            customers=_whole_period_costs(("UNCLASSIFIED", 280.0)),
+        )
+
+        assert "**Total anomalies detected:** 0" in out
+        assert "UNCLASSIFIED" not in out
+        assert "- **customers**: 0 of 1 checked" in out
+
+    @pytest.mark.asyncio
+    async def test_a_name_repeated_in_one_period_is_not_history(self, tool, monkeypatch):
+        out = await self._answer(
+            tool,
+            monkeypatch,
+            customers=_whole_period_costs((None, 20.0), (None, 21.0), (None, 22.0)),
+        )
+
+        assert "- **customers**: 0 of 1 checked" in out
+        assert "not an all-clear" in out
+        assert "No anomalies detected" not in out
 
 
 # ────────────────────────────────────────────────────────────────────────────

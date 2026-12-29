@@ -981,6 +981,18 @@ class TestThresholdUnits:
         assert "**Threshold:** > 5.0% (percentage)" in read
 
     @pytest.mark.asyncio
+    async def test_a_cost_limit_saved_with_the_percent_setting_reads_as_dollars(self, manager):
+        rule = {**_DOLLAR_RULE, "isPercentage": True}
+
+        listed = (await manager.list_anomalies(_listing_client(rule)))[0].text
+        read = (await manager.get_anomaly(_reading_client(dict(rule)), "l3mYaA"))[0].text
+
+        assert "Threshold: $6,321.87" in listed
+        assert "**Threshold:** > $6,321.87" in read
+        assert "percentage" not in listed
+        assert "percentage" not in read
+
+    @pytest.mark.asyncio
     async def test_token_count_threshold_has_no_dollar_sign(self, manager):
         rule = {
             **_DOLLAR_RULE,
@@ -1455,6 +1467,24 @@ class TestThePersonNotRecordedRefusalReachesTheCaller:
 
         assert instruction in str(refusal.value)
         assert "data format issues" not in str(refusal.value)
+
+
+class TestAMalformedCreateRefusal:
+    @pytest.mark.asyncio
+    async def test_it_names_the_platform_text_and_not_the_debug_logs(self):
+        """PR #673 review: a caller of a hosted server cannot read the server's debug logs."""
+        from src.revenium_mcp_server.common.error_handling import format_structured_error
+
+        platform_text = 'JSON parse error: Cannot deserialize value of type `PeriodDuration` from String "FORTNIGHTLY"'
+        tools = _alert_tools_over_the_wire({}, {"status": 400, "message": platform_text})
+
+        with pytest.raises(ToolError) as refusal:
+            await tools.handle_action("create", {"anomaly_data": _person_budget()})
+
+        rendered = format_structured_error(refusal.value)
+        assert refusal.value.message == f"Alert creation failed: {platform_text}"
+        assert "debug logs" not in rendered.lower()
+        assert "create_threshold_alert" in rendered
 
 
 class TestTheToolNamesConfirmPerson:

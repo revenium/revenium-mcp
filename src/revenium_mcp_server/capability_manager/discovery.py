@@ -19,7 +19,11 @@ from ..alert_operators import (
     REJECTED_OPERATOR_GUIDANCE,
     REJECTED_OPERATORS,
 )
-from ..alerts.update_fidelity import advertised_metric_types
+from ..alerts.alert_periods import accepted_period_durations
+from ..alerts.update_fidelity import (
+    advertised_metric_types,
+    periods_by_alert_type_and_data_source,
+)
 from ..client import ReveniumClient
 from ..common.customer_fields import (
     CUSTOMER_BUSINESS_RULES,
@@ -29,6 +33,7 @@ from ..common.customer_fields import (
     USER_ROLES,
     customer_create_schema,
 )
+from ..common.resource_fields import contract_enum_values
 from ..common.subscription_create_fields import (
     OPTIONAL_SUBSCRIPTION_CREATE_FIELDS,
     REQUIRED_SUBSCRIPTION_CREATE_FIELDS,
@@ -52,6 +57,7 @@ from ..models import (
     TrialPeriod,
 )
 from ..plan_contract import platform_plan_currencies
+from ..product_validation_engine import plan_schema_fields
 from ..tool_configuration.profiles import PROFILE_DEFINITIONS, PROFILE_TOOL_COUNTS
 
 logger = logging.getLogger(__name__)
@@ -217,20 +223,12 @@ class CapabilityDiscovery:
                     "optional": [
                         "description",
                         "source_ids",
-                        "sla_ids",
-                        "custom_pricing_rule_ids",
                         "notification_addresses_on_invoice",
                         "tags",
                         "terms",
                         "coming_soon",
-                        "setup_fees",
-                        "rating_aggregations",
-                        "elements",
                     ],
-                    "plan_schema": {
-                        "required": ["type", "currency"],
-                        "optional": ["price", "trial_period", "billing_period", "tiers"],
-                    },
+                    "plan_schema": plan_schema_fields(),
                 }
             },
             "validation_rules": {
@@ -366,7 +364,10 @@ class CapabilityDiscovery:
                     "rendering normally; only create and update refuse them."
                 ),
             },
-            "period_durations": ["ONE_MINUTE", "DAILY", "WEEKLY", "MONTHLY", "QUARTERLY"],
+            "period_durations": list(accepted_period_durations()),
+            "period_durations_by_alert_type_and_data_source": (
+                periods_by_alert_type_and_data_source()
+            ),
             "schema": {
                 "threshold_alert": {
                     "required": ["name", "metricType", "operatorType", "threshold"],
@@ -430,10 +431,9 @@ class CapabilityDiscovery:
 
     async def _discover_metering_element_capabilities(self) -> Dict[str, Any]:
         """Discover metering element capabilities from validated API fields."""
-        # VALIDATED AGAINST ACTUAL REVENIUM API - Based on working API calls
-        # These fields are confirmed to work with the metering element definition API
+        element_types = list(contract_enum_values("MeteringElementDefinitionResource", "type"))
         return {
-            "element_types": ["NUMBER", "STRING"],  # VERIFIED: From actual API responses
+            "element_types": element_types,
             "schema": {
                 "element_data": {
                     "required": ["name", "type"],  # VERIFIED: Minimum required fields
@@ -442,7 +442,7 @@ class CapabilityDiscovery:
             },
             "validation_rules": {
                 "name": {"type": "string", "min_length": 1, "max_length": 255},
-                "type": {"enum": ["NUMBER", "STRING"]},
+                "type": {"enum": element_types},
                 "description": {"type": "string", "optional": True},
             },
             "api_notes": [

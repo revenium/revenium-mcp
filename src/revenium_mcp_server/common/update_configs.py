@@ -9,6 +9,7 @@ from types import MappingProxyType
 from typing import Any, Dict, List, Mapping
 
 from ..api_field_mapper import APIFieldMapper
+from ..product_validation_engine import charges_a_recurring_fee, invoiced_periods_in_words
 from ..client import ReveniumClient
 from .current_subscription import read_current_subscription
 from .error_handling import create_structured_validation_error
@@ -17,6 +18,14 @@ from .partial_update_handler import FieldTransformers, UpdateConfig
 
 _KEEP_STORED_TIERS_HINT = "Leave 'tiers' out of the plan to keep the stored tiers"
 _SEND_A_TIER_HINT = "Send at least one tier in the shape the product's get action returns"
+_SEND_A_CHARGE_HINT = (
+    f"Or send a positive plan.charge in the same plan, with a {invoiced_periods_in_words()} period"
+)
+_PRICE_THE_TIERLESS_PLAN = (
+    "Required plan field 'tiers' is missing: the product currently has no pricing tier and the "
+    "update must add at least one or price the plan by a positive plan.charge on a "
+    f"{invoiced_periods_in_words()} period"
+)
 
 
 def _tier_count(plan: Dict[str, Any]) -> int:
@@ -32,29 +41,31 @@ def _tier_count(plan: Dict[str, Any]) -> int:
 def refuse_plan_without_tiers(
     current: Dict[str, Any], caller: Dict[str, Any], merged: Dict[str, Any]
 ) -> None:
-    """Refuse a plan change that leaves the product with no pricing tier.
+    """Refuse a plan change that leaves the product with no pricing tier, unless a positive charge prices the plan.
 
     Applies the create path's rule (ProductValidationEngine requires plan.tiers)
     only when the caller changes the plan, so other edits of a stored tierless
-    product still go through.
+    product still go through. Removing every stored tier is accepted for a
+    charge only when the caller's own plan sends it, so a charge stored beside
+    the tiers does not let an update drop them.
     """
     if "plan" not in caller:
         return
     plan = merged.get("plan")
-    if not isinstance(plan, dict):
-        return
-    if _tier_count(plan) > 0:
+    if not isinstance(plan, dict) or _tier_count(plan) > 0:
         return
     stored_plan = current.get("plan")
-    if isinstance(stored_plan, dict) and _tier_count(stored_plan) > 0:
+    removes_stored_tiers = isinstance(stored_plan, dict) and _tier_count(stored_plan) > 0
+    caller_plan = caller["plan"] if isinstance(caller["plan"], dict) else {}
+    sends_the_charge = not removes_stored_tiers or "charge" in caller_plan
+    if sends_the_charge and charges_a_recurring_fee(plan):
+        return
+    if removes_stored_tiers:
         message = "Required plan field 'tiers' is empty: the update would remove every pricing tier"
-        suggestions = [_KEEP_STORED_TIERS_HINT, _SEND_A_TIER_HINT]
+        suggestions = [_KEEP_STORED_TIERS_HINT, _SEND_A_TIER_HINT, _SEND_A_CHARGE_HINT]
     else:
-        message = (
-            "Required plan field 'tiers' is missing: the product currently has no pricing tier "
-            "and the update must add at least one"
-        )
-        suggestions = [_SEND_A_TIER_HINT]
+        message = _PRICE_THE_TIERLESS_PLAN
+        suggestions = [_SEND_A_TIER_HINT, _SEND_A_CHARGE_HINT]
     raise create_structured_validation_error(
         message=message,
         field="plan.tiers",

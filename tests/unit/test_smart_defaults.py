@@ -34,7 +34,8 @@ class TestSmartDefaultsEngine:
     def test_alert_defaults_relative_change(self):
         defaults = self.engine.get_alert_defaults("relative_change")
         assert defaults["alertType"] == "RELATIVE_CHANGE"
-        assert defaults["detection_rules"][0]["is_percentage"] is True
+        assert defaults["detection_rules"][0]["operator"] == "PERCENT_INCREASE"
+        assert "is_percentage" not in defaults["detection_rules"][0]
 
     def test_alert_defaults_unknown_returns_base(self):
         defaults = self.engine.get_alert_defaults("something_else")

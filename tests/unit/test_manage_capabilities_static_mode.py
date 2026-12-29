@@ -4,10 +4,13 @@ Each test uses a fresh, uninitialized integration service, which is the state th
 hosted server is in, and sets AUTH_MODE to pick the mode under test.
 """
 
+import json
+import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from src.revenium_mcp_server.capability_manager.core import UnifiedCapabilityManager
 from src.revenium_mcp_server.capability_manager.discovery import CapabilityDiscovery
 from src.revenium_mcp_server.capability_manager.factory import ucm_verdict
 from src.revenium_mcp_server.capability_manager.integration_service import (
@@ -130,6 +133,20 @@ class TestClerkModeVerifyCapability:
         result = await clerk_mode.handle_action(
             "verify_capability",
             {"resource_type": "alerts", "capability_name": "metrics", "value": value},
+        )
+
+        assert f"**Status**: {'✅' if verdict == 'Valid' else '❌'} {verdict}" in result[0].text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("value", "verdict"), [("ONE_MINUTE", "Invalid"), ("FIFTEEN_MINUTES", "Valid")]
+    )
+    async def test_alert_windows_are_checked_against_the_accepted_periods(
+        self, clerk_mode, value, verdict
+    ):
+        result = await clerk_mode.handle_action(
+            "verify_capability",
+            {"resource_type": "alerts", "capability_name": "period_durations", "value": value},
         )
 
         assert f"**Status**: {'✅' if verdict == 'Valid' else '❌'} {verdict}" in result[0].text
@@ -282,6 +299,61 @@ class TestApiKeyModeWithUcmIsUnchanged:
             )
 
         service.ucm.get_capabilities.assert_awaited_once_with("analytics")
+
+
+WINDOWS_BY_ALERT_TYPE_AND_DATA_SOURCE = {
+    "THRESHOLD": {
+        "SDK": [
+            "FIFTEEN_MINUTES", "THIRTY_MINUTES", "ONE_HOUR", "TWELVE_HOURS", "DAILY",
+            "WEEKLY", "MONTHLY", "THIRTY_DAYS", "QUARTERLY",
+        ],
+        "PROVIDER": ["DAILY", "WEEKLY", "MONTHLY"],
+    },
+    "CUMULATIVE_USAGE": {
+        "SDK": ["DAILY", "WEEKLY", "MONTHLY", "QUARTERLY"],
+        "PROVIDER": ["DAILY", "WEEKLY", "MONTHLY", "QUARTERLY"],
+    },
+    "RELATIVE_CHANGE": {
+        "SDK": [
+            "FIFTEEN_MINUTES", "THIRTY_MINUTES", "ONE_HOUR", "TWELVE_HOURS", "DAILY",
+            "WEEKLY", "MONTHLY", "THIRTY_DAYS", "QUARTERLY",
+        ],
+    },
+}
+
+
+def _started_service() -> UCMIntegrationService:
+    service = UCMIntegrationService()
+    service._initialized = True
+    service.ucm = UnifiedCapabilityManager(AsyncMock())
+    return service
+
+
+class TestAlertWindowsByKind:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("auth_mode", "build_service"),
+        [
+            ("clerk", UCMIntegrationService),
+            ("api_key", UCMIntegrationService),
+            ("env", _started_service),
+        ],
+        ids=["clerk", "api_key", "own-server"],
+    )
+    async def test_both_servers_name_the_windows_of_each_kind(
+        self, monkeypatch, auth_mode, build_service
+    ):
+        monkeypatch.setenv("AUTH_MODE", auth_mode)
+        with patch(SERVICE_PATH, build_service()):
+            result = await ManageCapabilities().handle_action(
+                "get_capabilities", {"resource_type": "alerts"}
+            )
+
+        answer = json.loads(re.search(r"```json\n(.*?)\n```", result[0].text, re.DOTALL).group(1))
+        assert (
+            answer.get("period_durations_by_alert_type_and_data_source")
+            == WINDOWS_BY_ALERT_TYPE_AND_DATA_SOURCE
+        )
 
 
 class TestStaticTable:

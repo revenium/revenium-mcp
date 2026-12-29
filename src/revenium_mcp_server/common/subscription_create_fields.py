@@ -1,8 +1,7 @@
 """The fields a subscription create stores, the dates it refuses, and the rules stating both.
 
-Shared by the subscription tool, its schema discovery, the capability manager
-and the JSON schema, so every surface that advertises create fields says the
-same thing.
+Shared by the subscription tool, its schema discovery and the capability manager,
+so all three advertise the same create fields and rules.
 """
 
 from typing import Tuple

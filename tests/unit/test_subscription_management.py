@@ -2324,10 +2324,7 @@ class TestAdvertisedCreateFieldsAreStored:
         from src.revenium_mcp_server.capability_manager.discovery import CapabilityDiscovery
         from src.revenium_mcp_server.common.subscription_create_fields import (
             SUBSCRIPTION_CREATE_RULES,
-            UNAPPLIED_DATES_RULE,
-            UNSTORED_FIELDS_RULE,
         )
-        from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
         from src.revenium_mcp_server.schema_discovery import SubscriptionSchemaDiscovery
 
         discovery = CapabilityDiscovery(MagicMock())
@@ -2339,24 +2336,12 @@ class TestAdvertisedCreateFieldsAreStored:
         ucm_rules = (await discovery._discover_subscription_capabilities())["business_rules"]
         schema = SubscriptionSchemaDiscovery()
         text = await sub_mgmt._build_enhanced_capabilities_text(None)
-        description = JSONSchemaValidator()._build_subscriptions_schema()["properties"][
-            "subscription_data"
-        ]["description"]
 
         for rule in SUBSCRIPTION_CREATE_RULES:
             assert rule in ucm_rules
             assert rule in schema.get_subscription_capabilities()["business_rules"]
             assert rule in schema.validation_rules["subscriptions"]["business_rules"]
             assert f"- {rule}\n" in text
-        assert UNAPPLIED_DATES_RULE in description
-        assert UNSTORED_FIELDS_RULE in description
-
-    def test_json_schema_subscription_data_names_only_stored_fields(self):
-        from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
-
-        schema = JSONSchemaValidator()._build_subscriptions_schema()
-        properties = schema["properties"]["subscription_data"]["properties"]
-        assert set(properties) <= _stored_create_fields()
 
 
 # ===========================================================================

@@ -592,6 +592,39 @@ class TestRequest:
                 await self.client._request("GET", "/endpoint")
         assert exc_info.value.status_code == 400
 
+    @pytest.mark.parametrize(
+        "save",
+        [
+            pytest.param(lambda client, data: client.create_product(data), id="create"),
+            pytest.param(lambda client, data: client.update_product("abc", data), id="update"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_a_refused_product_save_names_the_field(self, save):
+        body = {
+            "timestamp": "2026-12-25T00:00:00Z",
+            "status": 400,
+            "error": "Bad Request",
+            "message": "Validation failed for one or more fields",
+            "path": "/profitstream/v2/api/products",
+            "details": {"name": "must be at most 255 characters"},
+        }
+        resp = _mock_httpx_response(
+            400, json_data=body, text=json.dumps(body), reason_phrase="Bad Request"
+        )
+
+        with (
+            patch("src.revenium_mcp_server.client.get_config_value", return_value=None),
+            self._patch_httpx(resp),
+            pytest.raises(ReveniumAPIError) as refused,
+        ):
+            await save(self.client, {"name": "n" * 256})
+
+        assert refused.value.message == (
+            "HTTP 400: Validation failed for one or more fields"
+            " - name: must be at most 255 characters"
+        )
+
     @pytest.mark.asyncio
     async def test_json_error_message_raises_enhanced_error(self):
         """Responses containing 'json' in error text trigger the JSON-enhanced error message."""
@@ -607,6 +640,34 @@ class TestRequest:
                 await self.client._request("POST", "/endpoint")
         # The enhanced message specifically contains this diagnostic header
         assert "API Request Failed - Request Data Refused" in exc_info.value.message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "endpoint",
+        [
+            "/profitstream/v2/api/sources/metrics/ai/elements/el_1",
+            "/profitstream/v2/api/sources/ai/anomaly",
+            "/endpoint",
+        ],
+        ids=["usage_meter", "alert", "other"],
+    )
+    async def test_a_refused_request_does_not_send_the_caller_to_logs_it_cannot_read(
+        self, endpoint
+    ):
+        """BACK-7691: a hosted caller was told to "Review the debug logs" it has no access to."""
+        resp = MagicMock()
+        resp.status_code = 400
+        resp.reason_phrase = "Bad Request"
+        resp.headers = {}
+        resp.text = "JSON parse error: Value 'BOGUS' is not valid. Allowed values: [STRING, NUMBER]"
+        resp.content = resp.text.encode()
+        resp.json.return_value = {"message": resp.text}
+        with self._patch_httpx(resp):
+            with pytest.raises(ReveniumAPIError) as exc_info:
+                await self.client._request("PUT", endpoint)
+
+        assert "Request Data Refused" in exc_info.value.message
+        assert "logs" not in exc_info.value.message.lower()
 
     @pytest.mark.asyncio
     async def test_hashed_id_error_raises_enhanced_error(self):
@@ -3033,6 +3094,92 @@ class TestErrorRenderingSweep:
             }
         )
         assert msg.count("Couldn't find Asset") == 1
+
+    @pytest.mark.parametrize(
+        "message, details, shown",
+        [
+            pytest.param(
+                "Validation failed for one or more fields",
+                {"name": "must be at most 255 characters"},
+                "Validation failed for one or more fields - name: must be at most 255 characters",
+                id="one_field",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {
+                    "name": "must be at most 255 characters",
+                    "plan.name": "must be at most 100 characters",
+                    "published": "Invalid value for parameter 'published'",
+                },
+                "Validation failed for one or more fields - name: must be at most 255 characters; "
+                "plan.name: must be at most 100 characters; "
+                "published: Invalid value for parameter 'published'",
+                id="several_fields",
+            ),
+            pytest.param(
+                "Invalid JSON format",
+                {
+                    "Missing required parameter": "name",
+                    "Type mismatch for field 'plan'": "Expected an object for field 'plan'.",
+                    "Couldn't parse JSON": "Invalid JSON syntax near the reported location.",
+                },
+                "Invalid JSON format - Missing required parameter: name; "
+                "Type mismatch for field 'plan': Expected an object for field 'plan'.; "
+                "Couldn't parse JSON: Invalid JSON syntax near the reported location.",
+                id="unreadable_body",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {"version": "Version must be semantic"},
+                "Validation failed for one or more fields - Version must be semantic",
+                id="already_names_its_field",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {"name": "name: must be at most 255 characters"},
+                "Validation failed for one or more fields - name: must be at most 255 characters",
+                id="already_labelled_with_colon",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {"name": "names must be unique"},
+                "Validation failed for one or more fields - name: names must be unique",
+                id="field_name_only_a_prefix",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {"tiers[0].upTo": "tiers[0].upTo must be greater than the previous tier"},
+                "Validation failed for one or more fields - tiers[0].upTo must be greater than the previous tier",
+                id="already_labelled_field_path",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {"a(b": "is not allowed"},
+                "Validation failed for one or more fields - a(b: is not allowed",
+                id="regex_characters_in_field_name",
+            ),
+            pytest.param(
+                "Invalid request",
+                {"error": "Unknown sort or query property"},
+                "Invalid request - Unknown sort or query property",
+                id="general_error_key",
+            ),
+            pytest.param(
+                "Couldn't decode: zz",
+                {"Hashing error": "Couldn't decode: zz"},
+                "Couldn't decode: zz",
+                id="repeats_the_message",
+            ),
+            pytest.param(
+                "Validation failed for one or more fields",
+                {},
+                "Validation failed for one or more fields",
+                id="empty",
+            ),
+        ],
+    )
+    def test_a_details_map_names_each_field(self, message, details, shown):
+        assert self.client._format_error_response({"message": message, "details": details}) == shown
 
     def test_json_issue_suggestions_are_resource_scoped(self):
         text = self.client._json_format_suggestions("/profitstream/v2/api/tool-registry/tools")

@@ -697,6 +697,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
    - list_skills sorts by totalCost,DESC by default; get_skill takes skill_id and adds first/last seen
    - list_skills prints every row of the page (size 1 to 100) and ends with the page, the total and the call for the next page
    - period also accepts NINETY_DAYS and SIX_MONTHS here, which the cost-analysis actions do not
+   - Both answers name the period they cover; start_date and end_date are refused, so pass period
    - Requires skill attribution to be enabled for the team; both actions answer 403 until it is
 
 6e. **get_pr_health**
@@ -741,6 +742,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
 
 6e2. **get_merged_prs**
    - Merged pull-request counts for your own organization, per person (default) or per repository (group_by='repository')
+   - department_id is refused: the report counts the whole organization. For GitHub only, get_pr_health takes one
    - Requires source, start_date and end_date; granularity window (default), day (under 35 days), week or month (under 400 days)
    - email, include_members and include_pull_requests need group_by='repository'; pr_limit (1-200) and pr_offset need include_pull_requests=true
    - Per-person grouping lists people busiest first with empty days left out; people_offset pages the people (not with group_by)
@@ -1334,6 +1336,7 @@ window on every page.
 **Purpose**: Cost by skill — the skill catalog and its aggregated usage (cost, call count, trace count) in one page, sorted costliest-first. Counts and costs are numeric-honest: a missing value renders `n/a`, never a fabricated `0`.
 **Parameters** (all optional): `page`, `size`, `period`, `sort` (defaults to `totalCost,DESC`)
 - `period`: HOUR, EIGHT_HOURS, TWENTY_FOUR_HOURS, SEVEN_DAYS, THIRTY_DAYS, NINETY_DAYS, SIX_MONTHS, TWELVE_MONTHS — note NINETY_DAYS and SIX_MONTHS are accepted here but not by the cost-analysis actions
+- `start_date` and `end_date` are refused: the report covers a named period ending now, and the answer names it
 
 ### get_skill
 ```json
@@ -1346,7 +1349,7 @@ window on every page.
 **Purpose**: Usage detail for one skill (cost, calls, traces, provenance, first/last seen). Use `list_skills` to discover ids.
 **Parameters**:
 - `skill_id` (required): the skill identifier
-- `period` (optional, defaults to THIRTY_DAYS): same enum as `list_skills`
+- `period` (optional, defaults to THIRTY_DAYS): same enum as `list_skills`; `start_date` and `end_date` are refused
 **Note**: a 404 means either no recorded usage inside the window or an id that is not one of this team's skills; confirm the id with `list_skills` before widening `period`.
 
 ### get_pr_health
@@ -1501,6 +1504,7 @@ window on every page.
 **Purpose**: how many pull requests each person or repository merged in the window, and how many of those used a coding tool.
 **Parameters**:
 - `source`, `start_date`, `end_date` (required): same rules as `get_pr_health`, except the span limit depends on `granularity`
+- `department_id` is refused: the report counts the whole organization; for GitHub only, use `get_pr_health` for one department
 - `granularity` (optional): window (default, no span limit), day (under 35 days), week or month (under 400 days)
 - `group_by` (optional): `repository` for one row per repository; works with granularity=window only
 - `email`, `include_members`, `include_pull_requests`: need `group_by='repository'`
@@ -1597,7 +1601,7 @@ window on every page.
 - `period` (required): HOUR, EIGHT_HOURS, TWENTY_FOUR_HOURS, SEVEN_DAYS, THIRTY_DAYS, TWELVE_MONTHS
 - `sensitivity` (optional): conservative, normal, aggressive (default: normal)
 - `min_impact_threshold` (optional): Minimum dollar impact to report (default: 10.0)
-- `include_dimensions` (optional): ["providers", "agents", "api_keys"] - analyze specific dimensions (default: ["providers"]); one name or a comma-separated text such as "providers,agents" is read as a list
+- `include_dimensions` (optional): ["providers", "agents", "api_keys"] - analyze specific dimensions (default: ["providers"]); one name or a comma-separated text such as "providers,agents" is read as a list. models and customers can be checked only where the deployment reads their cost over time; the answer says when they were not
 - `detect_new_entities` (optional): Enable new cost source detection (default: false)
 - `min_new_entity_threshold` (optional): Minimum cost threshold for new entity detection (default: 0.0)
 
@@ -1633,7 +1637,7 @@ window on every page.
 // New entity detection with custom threshold
 {"action": "analyze_cost_anomalies", "period": "SEVEN_DAYS", "detect_new_entities": true, "min_new_entity_threshold": 5.0}
 
-// Comprehensive analysis across ALL dimensions
+// Comprehensive analysis across ALL dimensions (the answer names any it had too little history to check)
 {"action": "analyze_cost_anomalies", "period": "SEVEN_DAYS", "include_dimensions": ["providers", "models", "customers", "api_keys", "agents"]}
 ```
 """
@@ -3744,17 +3748,37 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
     # Sent explicitly rather than relying on the endpoint's own default, so the
     # listing reads as a cost report even if that server-side default changes.
     _SKILL_DEFAULT_SORT: ClassVar[str] = "totalCost,DESC"
+    _SKILL_DEFAULT_PERIOD: ClassVar[str] = "THIRTY_DAYS"
 
-    def _validate_skill_period(self, arguments: Dict[str, Any], action: str) -> None:
-        """Reject an out-of-enum period before the request reaches the API.
+    def _refuse_skill_dates(self, arguments: Dict[str, Any], action: str) -> None:
+        sent = [name for name in ("start_date", "end_date") if arguments.get(name) is not None]
+        if not sent:
+            return
+        raise create_structured_validation_error(
+            message=(
+                f"{action} does not take {' or '.join(sent)}: the skill reads cover a named "
+                "period ending now, not a date range. Nothing was read."
+            ),
+            field=sent[0],
+            value=arguments.get(sent[0]),
+            suggestions=[
+                f"Drop {' and '.join(sent)} and pass period, one of: "
+                + ", ".join(self._SKILL_PERIODS),
+            ],
+            examples={"correct_usage": {"action": action, "period": self._SKILL_DEFAULT_PERIOD}},
+        )
+
+    def _skill_period(self, arguments: Dict[str, Any], action: str) -> str:
+        """The period to read; refuses dates and an out-of-enum period before the request reaches the API.
 
         Pre-flight only: this MUST run outside the handlers' try/except, whose
         bare `except Exception` renders failures as guidance text and would
         swallow the structured ToolError envelope.
         """
+        self._refuse_skill_dates(arguments, action)
         period = arguments.get("period")
         if period is None:
-            return
+            return self._SKILL_DEFAULT_PERIOD
         if not isinstance(period, str) or period.upper() not in self._SKILL_PERIODS:
             raise create_structured_validation_error(
                 message=f"Unsupported period for {action}: {period!r}",
@@ -3763,13 +3787,14 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                 suggestions=[
                     "Use one of: " + ", ".join(self._SKILL_PERIODS),
                     "NINETY_DAYS and SIX_MONTHS are accepted here but not by the cost-analysis actions",
-                    "Omit period to use the endpoint default of THIRTY_DAYS",
+                    f"Omit period to use the default of {self._SKILL_DEFAULT_PERIOD}",
                 ],
                 examples={
-                    "correct_usage": {"action": action, "period": "THIRTY_DAYS"},
+                    "correct_usage": {"action": action, "period": self._SKILL_DEFAULT_PERIOD},
                     "valid_periods": self._SKILL_PERIODS,
                 },
             )
+        return period.upper()
 
     @staticmethod
     def _render_count(value: Any) -> str:
@@ -3851,15 +3876,15 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
         self, arguments: Dict[str, Any], ctx: Optional["TenantContext"] = None
     ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
         """List skills with usage — the cost-by-skill report, costliest first."""
-        self._validate_skill_period(arguments, "list_skills")
+        period = self._skill_period(arguments, "list_skills")
+        heading = f"**Skills by Cost**\n\nPeriod: {period}\n"
         try:
             logger.info("Processing list_skills request")
             client = await self.get_client(ctx=ctx)
             page = int(arguments.get("page", 0))
             size = int(arguments.get("size", 20))
             filters = self._map_billing_filters(arguments, self._SKILL_FILTER_MAP)
-            if "period" in filters:
-                filters["period"] = str(filters["period"]).upper()
+            filters["period"] = period
             filters.setdefault("sort", self._SKILL_DEFAULT_SORT)
 
             response = await client.get_skills(page=page, size=size, **filters)
@@ -3872,12 +3897,12 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                 info = PageInfo.from_envelope({"page": page_info})
                 if info.total_elements is not None and info.total_elements > 0:
                     sentence = past_last_page_sentence(info, counted(info.total_elements, "skill", "skills"))
-                    return [TextContent(type="text", text=f"**Skills by Cost**\n\n{sentence}")]
-                return [TextContent(type="text", text="**Skills by Cost**\n\nNo skills found for the given filters.")]
+                    return [TextContent(type="text", text=f"{heading}\n{sentence}")]
+                return [TextContent(type="text", text=f"{heading}\nNo skills found for the given filters.")]
 
             # Every row of the page is printed, as list_invoices does: size is
             # bounded by validate_pagination_params and the footer reaches the rest.
-            lines = ["**Skills by Cost**", ""]
+            lines = [heading]
             for skill in skills:
                 # `or "n/a"`: every provenance field is explicitly nullable in
                 # the response schema — .get(key, default) misses those nulls.
@@ -3939,18 +3964,17 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                     "discovery": "Use list_skills to find skill ids",
                 },
             )
-        self._validate_skill_period(arguments, "get_skill")
+        period = self._skill_period(arguments, "get_skill")
 
         try:
             logger.info("Processing get_skill request")
             client = await self.get_client(ctx=ctx)
             filters = self._map_billing_filters(arguments, self._SKILL_DETAIL_FILTER_MAP)
-            if "period" in filters:
-                filters["period"] = str(filters["period"]).upper()
+            filters["period"] = period
 
             skill = await client.get_skill_by_id(str(skill_id), **filters)
             if not isinstance(skill, dict) or not skill:
-                return [TextContent(type="text", text=f"**Skill Detail**\n\nNo usage detail returned for skill '{skill_id}'.")]
+                return [TextContent(type="text", text=f"**Skill Detail**\n\nNo usage detail returned for skill '{skill_id}' in {period}.")]
 
             lines = [
                 f"**Skill: {skill.get('name') or 'n/a'}**",
@@ -3961,6 +3985,7 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                 f"- **Kind**: {skill.get('kind') or 'n/a'}",
                 f"- **Plugin**: {skill.get('pluginName') or 'n/a'}",
                 f"- **Marketplace**: {skill.get('marketplaceName') or 'n/a'}",
+                f"- **Period**: {period}",
                 f"- **Total cost**: {render_usd(skill.get('totalCost'))}",
                 f"- **Calls**: {self._render_count(skill.get('callCount'))}",
                 f"- **Traces**: {self._render_count(skill.get('traceCount'))}",
@@ -3983,8 +4008,7 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                 logger.info(
                     "get_skill returned 404 (no usage in the period, or not a skill of this team)"
                 )
-                requested = str(arguments.get("period") or "THIRTY_DAYS").upper()
-                wider = self._wider_skill_periods(requested)
+                wider = self._wider_skill_periods(period)
                 if wider:
                     widen_step = (
                         f"- Try a wider period ({', '.join(wider)}): usage is only "
@@ -3992,12 +4016,12 @@ UNPAID invoices contribute their full amount; PARTIALLY_PAID invoices contribute
                     )
                 else:
                     widen_step = (
-                        f"- {requested} is the widest period; a wider window will not "
+                        f"- {period} is the widest period; a wider window will not "
                         "find usage that this one missed"
                     )
                 return [TextContent(type="text", text=f"""**Skill Detail**
 
-No usage recorded for '{skill_id}' in the requested period ({requested}), or the id may not name a skill of this team: the platform answers not found for both.
+No usage recorded for '{skill_id}' in the requested period ({period}), or the id may not name a skill of this team: the platform answers not found for both.
 
 **Next steps:**
 - Use `list_skills` to confirm '{skill_id}' is one of this team's skill ids; an id of another kind (an alert, a product) is not a skill id
@@ -5717,10 +5741,49 @@ No usage recorded for '{skill_id}' in the requested period ({requested}), or the
         offset = self._validate_optional_int(arguments, "people_offset", 0)
         return 0 if offset is None else offset
 
+    def _refuse_merged_prs_department(
+        self, arguments: Dict[str, Any], action: str, source: str
+    ) -> None:
+        department_id = arguments.get("department_id")
+        if department_id is None:
+            return
+        if source == "gitlab":
+            suggestions = [
+                "Drop department_id for the whole organization: this tool has no merged count "
+                "by department for GitLab"
+            ]
+            usage = (
+                "get_merged_prs(source='gitlab', start_date='2026-08-01', end_date='2026-08-31')"
+            )
+        else:
+            suggestions = [
+                "For one department's merged total, call get_pr_health with department_id and read "
+                "'Merged in the window'. It follows the team's PR-health settings, so it can differ "
+                "from this report: its counts start at the team's cutoff date, or six months ago "
+                f"when none is set, and its window must be under {self._PR_HEALTH_MAX_WINDOW_DAYS} days",
+                "Or drop department_id for the whole organization, or pass group_by='repository' "
+                "with email for one person",
+            ]
+            usage = (
+                "get_pr_health(source='github', start_date='2026-08-01', "
+                "end_date='2026-08-31', department_id=12)"
+            )
+        raise create_structured_validation_error(
+            message=(
+                f"{action} does not take department_id: it counts the whole organization. "
+                "Nothing was read."
+            ),
+            field="department_id",
+            value=department_id,
+            suggestions=suggestions,
+            examples={"usage": usage},
+        )
+
     def _validate_merged_prs_request(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Pre-flight for get_merged_prs; returns the keyword arguments for get_vcs_prs."""
         action = "get_merged_prs"
         source, start, end = self._validate_vcs_window(arguments, action)
+        self._refuse_merged_prs_department(arguments, action, source)
         granularity = self._validate_vcs_choice(
             arguments, "granularity", self._MERGED_PRS_GRANULARITIES, action
         )
@@ -7684,20 +7747,28 @@ If you're seeing this error, please report it as it indicates a reliability issu
         lines.append(f"# Cost Anomaly Analysis — {period}")
         lines.append("")
 
+        history: Dict[str, Dict[str, Any]] = result.get("entity_history") or {}
+        short = {dim: counts for dim, counts in history.items() if counts["unchecked"]}
+        fully_short = [
+            dim for dim, counts in short.items() if counts["unchecked"] == counts["entities"]
+        ]
+        checked = [
+            dim for dim, counts in history.items() if counts["entities"] > counts["unchecked"]
+        ]
+
         summary_bits = [
             f"**Sensitivity:** {sensitivity}",
             f"**Total anomalies detected:** {total}",
         ]
-        if "time_groups_analyzed" in result:
-            summary_bits.append(
-                f"**Time groups analyzed for anomalies:** {result['time_groups_analyzed']}"
-            )
-        elif "time_groups_by_dimension" in result:
-            per_dimension = ", ".join(
-                f"{dimension} {count}"
-                for dimension, count in result["time_groups_by_dimension"].items()
-            )
-            summary_bits.append(f"**Time groups analyzed for anomalies:** {per_dimension}")
+        time_groups = ", ".join(
+            f"{dimension} {count}"
+            for dimension, count in (result.get("time_groups_by_dimension") or {}).items()
+            if dimension not in fully_short
+        )
+        if "time_groups_analyzed" in result and (checked or not short):
+            time_groups = str(result["time_groups_analyzed"])
+        if time_groups:
+            summary_bits.append(f"**Time groups analyzed for anomalies:** {time_groups}")
         lines.append(" · ".join(summary_bits))
         lines.append("")
 
@@ -7717,11 +7788,22 @@ If you're seeing this error, please report it as it indicates a reliability issu
             lines.append(f"> ⚠️ Partly read: {partly}")
             lines.append("")
 
+        if short:
+            unchecked = "; ".join(
+                f"{dim}: {counts['unchecked']} of {counts['entities']} ({counts['reason']})"
+                for dim, counts in short.items()
+            )
+            lines.append(f"> ⚠️ Too little history, so not checked for anomalies: {unchecked}")
+            lines.append("")
+
         entities_analyzed = result.get("entities_analyzed") or {}
         if entities_analyzed or not_read:
             lines.append("## Entities Analyzed")
             for dim, count in entities_analyzed.items():
-                lines.append(f"- **{dim}**: {count}")
+                shown = str(count)
+                if dim in short:
+                    shown = f"{count - short[dim]['unchecked']} of {count} checked"
+                lines.append(f"- **{dim}**: {shown}")
             for dim, reason in not_read.items():
                 lines.append(f"- **{dim}**: not read ({reason})")
             lines.append("")
@@ -7758,7 +7840,9 @@ If you're seeing this error, please report it as it indicates a reliability issu
                     lines.append(f"- **{name}** ({label}): {a['context']}")
                 lines.append("")
         else:
-            lines.append("_No anomalies detected for the analyzed period._")
+            lines.append(
+                self._no_anomalies_sentence(short, fully_short, checked, list(not_read))
+            )
             lines.append("")
 
         tps = result.get("time_period_summary")
@@ -7784,6 +7868,24 @@ If you're seeing this error, please report it as it indicates a reliability issu
             lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"
+
+    @staticmethod
+    def _no_anomalies_sentence(
+        short: Dict[str, Dict[str, Any]],
+        fully_short: List[str],
+        checked: List[str],
+        unread: List[str],
+    ) -> str:
+        """The nothing-found sentence, which clears only the dimensions that had an entity to check."""
+        if not short and not unread:
+            return "_No anomalies detected for the analyzed period._"
+        if not checked:
+            return "_Nothing could be checked for anomalies, so this is not an all-clear._"
+        sentence = f"No anomalies detected among the entities checked in {', '.join(checked)}."
+        nothing_checked_in = [*fully_short, *unread]
+        if nothing_checked_in:
+            sentence += f" Nothing could be checked in {', '.join(nothing_checked_in)}."
+        return f"_{sentence}_"
 
     def _render_new_entities(self, result: Dict[str, Any], lines: List[str]) -> None:
         detection: Dict[str, Any] = result.get("new_entity_detection") or {}
@@ -8257,7 +8359,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
                 "include_dimensions": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Dimensions analyze_cost_anomalies collects series for: providers (default), models, customers, api_keys, agents. One name or a comma-separated text is read as a list. New-entity detection covers providers, agents and api_keys only",
+                    "description": "Dimensions analyze_cost_anomalies collects series for: providers (default), models, customers, api_keys, agents. One name or a comma-separated text is read as a list. models and customers can be checked only where the deployment reads their cost over time, and the answer says when they were not. New-entity detection covers providers, agents and api_keys only",
                 },
                 "detect_new_entities": {
                     "type": "boolean",
@@ -8278,7 +8380,7 @@ If you're seeing this error, please report it as it indicates a reliability issu
                 # Billing listings: list_invoices / list_refunds / list_period_charges
                 "start_date": {
                     "type": "string",
-                    "description": f"Start of the window. yyyy-MM-dd for the analytics cost reads (optional, with end_date, in place of period; both days included, at most {CALENDAR_RANGE_MAX_DAYS} days), for get_pr_health and the PR-health reads (optional, with end_date, on get_pr_health_trend and get_pr_health_follow_through), yyyy-MM-dd (the whole UTC day, both days included) or an ISO-8601 instant with Z or an offset for get_coverage_ratio (optional, with end_date, in place of period), pass-through for the billing listings",
+                    "description": f"Start of the window. yyyy-MM-dd for the analytics cost reads (optional, with end_date, in place of period; both days included, at most {CALENDAR_RANGE_MAX_DAYS} days), for get_pr_health and the PR-health reads (optional, with end_date, on get_pr_health_trend and get_pr_health_follow_through), yyyy-MM-dd (the whole UTC day, both days included) or an ISO-8601 instant with Z or an offset for get_coverage_ratio (optional, with end_date, in place of period), pass-through for the billing listings; not taken by list_skills and get_skill, which use period",
                 },
                 "end_date": {
                     "type": "string",

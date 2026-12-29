@@ -7,6 +7,8 @@ name or address into the email that check_limits and the department actions take
 
 from typing import Any, Dict, List, NoReturn, Optional
 
+from ..auth.caller_scope import ScopedLogin
+from ..auth.scoped_login_refusal import caller_may_run, names_a_feature_gate, running_login
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.error_handling import (
     ErrorCodes,
@@ -26,7 +28,6 @@ QUERY_MAX_LENGTH = 320
 # Department.name is a 256-character column upstream; names shown beside it get the same bound.
 _SHOWN_TEXT_MAX_LENGTH = 256
 
-_FEATURE_OFF_MESSAGE = "feature not available"
 _TEAM_NOT_FOUND_MESSAGE = "team not found"
 _AMBIENT_TEAM = "(ambient team)"
 
@@ -45,13 +46,18 @@ DIRECTORY_SEARCH_QUERY_NOTE = (
 
 DIRECTORY_SEARCH_ACCESS_NOTE = (
     "The platform serves the people search only where Check limits is on for the team. "
-    "Through this server it is open to administrator and Read Only logins; a Department "
-    "Admin or Member login is refused before anything is sent."
+    "Administrator and Read Only logins search the whole team; a Department Admin finds only "
+    "people whose primary department is one they administer; a Member login is refused before "
+    "anything is sent."
 )
 
 CHECK_LIMITS_OTHER_TEAM_NOTE = (
     "check_limits reads only the team this connection is signed in to, so it cannot say "
     "whether a person found with team_id is blocked in that team."
+)
+
+DEPARTMENT_ADMIN_SEARCH_REACH = (
+    "As a Department Admin you find only people whose primary department is one you administer."
 )
 
 TOP_LEVEL_QUERY_ALTERNATIVE = (
@@ -127,7 +133,7 @@ def _raise_search_error(error: ReveniumAPIError, query: str, team_id: Optional[s
     platform_text = error.platform_message
     lowered = platform_text.lower()
     team_value = team_id or _AMBIENT_TEAM
-    if error.status_code == 403 and _FEATURE_OFF_MESSAGE in lowered:
+    if error.status_code == 403 and names_a_feature_gate(platform_text):
         raise ToolError(
             message="Check limits is off for this team, and the people search is part of it",
             error_code=ErrorCodes.API_AUTHORIZATION,
@@ -153,7 +159,7 @@ def _raise_search_error(error: ReveniumAPIError, query: str, team_id: Optional[s
             error_code=ErrorCodes.RESOURCE_NOT_FOUND,
             field="team_id",
             value=team_value,
-            suggestions=["Verify the team id with list(resource_type='teams')", platform_text],
+            suggestions=[*_team_listing_hint(), platform_text],
         ) from error
     if error.answers_an_unmapped_route:
         raise ToolError(
@@ -173,6 +179,12 @@ def _raise_search_error(error: ReveniumAPIError, query: str, team_id: Optional[s
             suggestions=[platform_text, DIRECTORY_SEARCH_QUERY_NOTE],
         ) from error
     raise error
+
+
+def _team_listing_hint() -> List[str]:
+    if not caller_may_run("get_customers", "list"):
+        return []
+    return ["Verify the team id with list(resource_type='teams')"]
 
 
 class DirectoryPeopleSearch:
@@ -213,11 +225,18 @@ def format_directory_people_text(result: Dict[str, Any]) -> str:
     lines = [f"## Directory people starting with {query} in {scope}", ""]
     if result.get("warning"):
         lines += [f"WARNING: {result['warning']}", ""]
+    searched_by_a_department_admin = running_login() is ScopedLogin.DEPARTMENT_ADMIN
+    if searched_by_a_department_admin:
+        lines += [DEPARTMENT_ADMIN_SEARCH_REACH, ""]
     if not people:
         if not result.get("warning"):
+            searched = (
+                "whose primary department is one you administer"
+                if searched_by_a_department_admin
+                else "in the directory"
+            )
             lines += [
-                "No active person in the directory has an email, name or last name "
-                f"starting with {query}.",
+                f"No active person {searched} has an email, name or last name starting with {query}.",
                 "",
             ]
         return "\n".join(lines + [DIRECTORY_SEARCH_MATCH_NOTE])

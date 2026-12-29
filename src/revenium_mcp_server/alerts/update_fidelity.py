@@ -16,9 +16,17 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
+    TypeVar,
+    cast,
 )
 
-from ..alert_metrics import METRIC_BUCKETS, check_metric_rules, is_quality_rate
+from ..alert_metrics import (
+    METRIC_BUCKETS,
+    check_metric_rules,
+    format_alert_value,
+    is_money_metric,
+    is_quality_rate,
+)
 from ..alert_operators import (
     ACCEPTED_OPERATORS,
     CHANGE_OPERATORS,
@@ -30,24 +38,21 @@ from ..alert_operators import (
     REJECTED_OPERATORS,
     normalize_filter_operator,
     rejected_operator_message,
+    threshold_is_percentage,
 )
 from ..change_reason_contract import CHANGE_REASON_FIELD
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.error_handling import ErrorCodes, ToolError, create_structured_validation_error
 from ..common.person_confirmation import CONFIRM_PERSON_FIELD
 from ..models import MetricType
+from .alert_periods import accepted_period_durations
 
 # A flat `period` takes what periodDuration takes for that alert type and data source:
 # the budget periods of create_cumulative_usage_alert, the windows a threshold or
 # relative-change alert keeps, and for provider alerts what AlertCapabilityRegistry
 # accepts on the platform.
 _BUDGET_PERIODS = frozenset({"DAILY", "WEEKLY", "MONTHLY", "QUARTERLY"})
-_WINDOW_PERIODS = frozenset({"FIFTEEN_MINUTES", "THIRTY_MINUTES", "ONE_HOUR", "TWELVE_HOURS", "DAILY"})
 _PROVIDER_WINDOW_PERIODS = frozenset({"DAILY", "WEEKLY", "MONTHLY"})
-# Every periodDuration the platform keeps on a threshold or relative-change alert that
-# is not provider-sourced. Anything else it answers with "Could not find a tracking
-# period" (ONE_DAY, TWO_HOURS, lower-case names), so create and update check this list.
-_PLATFORM_WINDOW_PERIODS = _WINDOW_PERIODS | {"WEEKLY", "MONTHLY", "THIRTY_DAYS", "QUARTERLY"}
 
 # The platform answers any other alert type on a provider-sourced alert with
 # "Provider alerts support only THRESHOLD, CUMULATIVE_USAGE alert types".
@@ -202,17 +207,8 @@ FILTER_MAX_VALUES = 50
 
 _SHORT_PERIODS = ("ONE_MINUTE", "FIVE_MINUTES", "TEN_MINUTES")
 
-_PERIOD_ORDER = (
-    "FIFTEEN_MINUTES",
-    "THIRTY_MINUTES",
-    "ONE_HOUR",
-    "TWELVE_HOURS",
-    "DAILY",
-    "WEEKLY",
-    "MONTHLY",
-    "THIRTY_DAYS",
-    "QUARTERLY",
-)
+# The contract lists THIRTY_DAYS ahead of DAILY.
+_LISTED_AFTER = {"THIRTY_DAYS": "MONTHLY"}
 
 
 def periods_for(alert_type: Optional[str], data_source: Optional[str]) -> FrozenSet[str]:
@@ -221,19 +217,34 @@ def periods_for(alert_type: Optional[str], data_source: Optional[str]) -> Frozen
         return _BUDGET_PERIODS
     if data_source == "PROVIDER":
         return _PROVIDER_WINDOW_PERIODS
-    return _PLATFORM_WINDOW_PERIODS
+    return frozenset(accepted_period_durations())
 
 
 def ordered_periods_for(alert_type: Optional[str], data_source: Optional[str]) -> List[str]:
-    """periods_for, shortest first, for naming the valid values in a refusal."""
+    """periods_for in the contract's order, THIRTY_DAYS after MONTHLY, for naming the valid values."""
     return _in_order(periods_for(alert_type, data_source))
 
 
 def platform_periods_for(alert_type: Optional[str], data_source: Optional[str]) -> List[str]:
-    """Every periodDuration the platform keeps on an alert of this type and data source, shortest first."""
+    """The periodDuration values a new alert of this type and data source can take.
+
+    In the contract's order, THIRTY_DAYS after MONTHLY.
+    """
     if provider_refuses_alert_type(alert_type, data_source):
         return []
     return ordered_periods_for(str(alert_type or "").upper(), str(data_source or "").upper())
+
+
+def periods_by_alert_type_and_data_source() -> Dict[str, Dict[str, List[str]]]:
+    """platform_periods_for for every alert type and data source that takes a period."""
+    return {
+        alert_type: {
+            data_source: periods
+            for data_source in DATA_SOURCES
+            if (periods := platform_periods_for(alert_type, data_source))
+        }
+        for alert_type in ALERT_TYPES
+    }
 
 
 def provider_refuses_alert_type(alert_type: Optional[str], data_source: Optional[str]) -> bool:
@@ -836,6 +847,165 @@ def _check_provider_group_by(alert: Mapping[str, Any], _stored: Any) -> Optional
     )
 
 
+_PERCENT_SETTING_ON = ("true", "1", "yes")
+_PERCENT_OPERATOR_FOR = {"INCREASES_BY": "PERCENT_INCREASE", "DECREASES_BY": "PERCENT_DECREASE"}
+
+
+_Setting = TypeVar("_Setting")
+
+
+def percent_setting_is_on(value: Any) -> bool:
+    """Whether a percent setting, sent as a boolean or as text, is on."""
+    if isinstance(value, bool):
+        return value
+    return str(value).lower() in _PERCENT_SETTING_ON
+
+
+PERCENT_SETTING_SPELLINGS = ("isPercentage", "is_percentage")
+
+
+def read_percent_setting(value: Any, field: str) -> Optional[bool]:
+    """The one reader of a percent setting a caller sent; None means it was not given."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if not text:
+            return None
+        if text in ("true", "false"):
+            return text == "true"
+    raise create_structured_validation_error(
+        message=f"{field} must be true or false, got {value!r}",
+        field=field,
+        value=value,
+        suggestions=["Send true or false; true is for a percentage threshold such as an error rate"],
+    )
+
+
+def with_percent_settings_read(place: Mapping[str, Any], prefix: str = "") -> Dict[str, Any]:
+    """A copy of ``place`` whose percent settings are booleans, or absent when not given."""
+    read = dict(place)
+    for name in PERCENT_SETTING_SPELLINGS:
+        if name not in read:
+            continue
+        setting = read_percent_setting(read[name], prefix + name)
+        if setting is None:
+            del read[name]
+        else:
+            read[name] = setting
+    return read
+
+
+def agreed_percent_setting(
+    named: Sequence[Tuple[str, Optional[_Setting]]], outcome: str
+) -> Optional[_Setting]:
+    """The percent setting every named place gives, None when none does; refuses a disagreement."""
+    given = [(field, value) for field, value in named if value is not None]
+    if not given:
+        return None
+    first_field, first = given[0]
+    for field, value in given[1:]:
+        if percent_setting_is_on(value) != percent_setting_is_on(first):
+            raise create_structured_validation_error(
+                message=(
+                    f"{first_field} '{first}' and {field} '{value}' disagree; "
+                    f"send one of them. Nothing was {outcome}."
+                ),
+                field=first_field,
+                value=first,
+            )
+    return first
+
+
+def percent_setting_on_an_amount(alert: Mapping[str, Any]) -> bool:
+    """Whether the percent setting is on for a threshold the platform compares as an amount."""
+    return (
+        percent_setting_is_on(alert.get("isPercentage"))
+        and bool(alert.get("metricType"))
+        and bool(alert.get("operatorType"))
+        and threshold_number(alert.get("threshold")) is not None
+        and not threshold_is_percentage(alert)
+    )
+
+
+def _written_threshold(alert: Mapping[str, Any]) -> str:
+    return _plain_number(cast(float, threshold_number(alert["threshold"])))
+
+
+def _worded_amount(alert: Mapping[str, Any]) -> str:
+    """What an amount threshold stands for, such as "$5.00" or "a change of 20"."""
+    metric = alert["metricType"]
+    money = is_money_metric(metric)
+    figure = (
+        format_alert_value(cast(float, threshold_number(alert["threshold"])), metric)
+        if money
+        else _written_threshold(alert)
+    )
+    if str(alert["operatorType"]).upper() in _PERCENT_OPERATOR_FOR:
+        return f"a change of {figure}"
+    return figure if money else f"an amount of {figure}"
+
+
+def _amount_meaning(alert: Mapping[str, Any]) -> str:
+    return f"{_written_threshold(alert)} on {alert['metricType']} means {_worded_amount(alert)}"
+
+
+OPEN_FIRING_CLOSED = "Any open firing of this alert is closed by this change."
+
+
+def percent_setting_turned_off_note(alert: Mapping[str, Any]) -> Optional[str]:
+    """What a write says when it turns off a percent setting left on an amount."""
+    if not percent_setting_on_an_amount(alert):
+        return None
+    sentences = [f"The percent setting was turned off: {_amount_meaning(alert)}."]
+    percent_operator = _PERCENT_OPERATOR_FOR.get(str(alert["operatorType"]).upper())
+    if percent_operator:
+        sentences.append(f"For a percentage change, use the {percent_operator} operator.")
+    return " ".join([*sentences, OPEN_FIRING_CLOSED])
+
+
+def without_percent_setting_on_an_amount(alert: Mapping[str, Any]) -> Dict[str, Any]:
+    if not percent_setting_on_an_amount(alert):
+        return dict(alert)
+    return {**alert, "isPercentage": False}
+
+
+def _percentage_change_advice(alert: Mapping[str, Any]) -> str:
+    if _is_provider(alert.get("dataSource")) or _counts_tool_events(alert):
+        return ""
+    return (
+        "For a percentage change from one period to the next, use a RELATIVE_CHANGE alert with "
+        "PERCENT_INCREASE or PERCENT_DECREASE. "
+    )
+
+
+def _check_percent_setting(alert: Mapping[str, Any], _stored: Any) -> Optional[RuleBreach]:
+    if not percent_setting_on_an_amount(alert):
+        return None
+    operator = str(alert["operatorType"]).upper()
+    asked = f"You asked for {_written_threshold(alert)}%, but {_amount_meaning(alert)}."
+    percent_operator = _PERCENT_OPERATOR_FOR.get(operator)
+    if percent_operator:
+        message = (
+            f"{operator} compares an amount, such as dollars, not a percentage. {asked} "
+            f"Use {percent_operator} for a percentage change, or send isPercentage false if you "
+            f"mean {_worded_amount(alert)}."
+        )
+    else:
+        message = (
+            f"The limit is an amount, such as dollars, not a percentage. {asked} "
+            "Send the amount you want: for a share of a budget, work it out first "
+            f"(5% of 1,000 is 50). {_percentage_change_advice(alert)}"
+            f"Send isPercentage false only if you mean {_worded_amount(alert)}."
+        )
+    return RuleBreach(
+        "isPercentage",
+        alert["isPercentage"],
+        message,
+        ("State the amount you want as the threshold, such as dollars for a cost metric",),
+    )
+
+
 _SERVICE = "AIAnomalyService.kt"
 _REGISTRY = "AlertCapabilityRegistry.kt validate()"
 _FILTERS = "AIAnomalyFilterService.parseFilters / FilterValueValidation.kt"
@@ -916,6 +1086,12 @@ PLATFORM_ALERT_RULES: Tuple[PlatformRule, ...] = (
         "QUALITY_RATE rule",
         f"{_SERVICE} validateQualityRateRule (minSampleCount off QUALITY_RATE: stricter than the platform)",
         frozenset({"metricType", "alertType", "groupBy", "filters", "minSampleCount"}), _check_quality_rate,
+    ),
+    PlatformRule(
+        "percent setting on an amount",
+        "AIAnomaly.condition() and AIAlertMonitor.PERCENT_CHANGE_OPERATORS "
+        "(INCREASES_BY and DECREASES_BY: stricter than the platform)",
+        frozenset({"isPercentage", "metricType", "operatorType"}), _check_percent_setting,
     ),
 )
 
@@ -1017,29 +1193,73 @@ def refuse_unknown_data_source(alert_fields: Mapping[str, Any]) -> None:
 
 
 def _in_order(periods: FrozenSet[str]) -> List[str]:
-    return [name for name in _PERIOD_ORDER if name in periods]
+    contract = accepted_period_durations()
+
+    def position(name: str) -> Tuple[int, bool]:
+        anchor = _LISTED_AFTER.get(name, name)
+        if anchor not in contract:
+            anchor = name
+        return contract.index(anchor), anchor != name
+
+    return sorted((name for name in contract if name in periods), key=position)
 
 
-def resolve_update_period(
-    period: Any, alert_type: Optional[str], data_source: Optional[str]
+def resolve_flat_period(
+    period: Any,
+    alert_type: Optional[str],
+    data_source: Optional[str],
+    outcome: str,
+    field: str = "period",
+    given: Any = None,
 ) -> str:
-    """The platform's periodDuration for a flat `period`, or a refusal naming the valid ones."""
+    """The platform's periodDuration for a flat period field, or a refusal naming the valid ones.
+
+    ``outcome`` is the past tense of the write, "created" or "updated".
+    """
     allowed = periods_for(alert_type, data_source)
     candidate = str(period).strip().upper().replace(" ", "_").replace("-", "_")
     if candidate in allowed:
         return candidate
     valid = ordered_periods_for(alert_type, data_source)
+    quoted = period if given is None else given
     raise create_structured_validation_error(
         message=(
-            f"period '{period}' is not valid for a {alert_type or 'this'} alert; "
-            f"use one of {', '.join(valid)}. Nothing was updated."
+            f"{field} '{quoted}' is not valid for a {alert_type or 'this'} alert; "
+            f"use one of {', '.join(valid)}. Nothing was {outcome}."
         ),
-        field="period",
-        value=period,
+        field=field,
+        value=quoted,
         suggestions=[
-            f"Send period as one of: {', '.join(name.lower() for name in valid)}",
+            f"Send {field} as one of: {', '.join(name.lower() for name in valid)}",
         ],
     )
+
+
+@dataclass(frozen=True)
+class NamedPeriod:
+    """A period field the caller sent, and the periodDuration it stands for."""
+
+    field: str
+    given: Any
+    period_duration: str
+
+
+def agreed_period(named: Sequence[NamedPeriod], outcome: str) -> Optional[str]:
+    """The periodDuration every named field stands for, None when none is named; refuses a disagreement."""
+    if not named:
+        return None
+    first = named[0]
+    for other in named[1:]:
+        if other.period_duration != first.period_duration:
+            raise create_structured_validation_error(
+                message=(
+                    f"{first.field} '{first.given}' and {other.field} '{other.given}' disagree; "
+                    f"send one of them. Nothing was {outcome}."
+                ),
+                field=first.field,
+                value=first.given,
+            )
+    return first.period_duration
 
 
 _FILTER_ROW_KEYS = ("dimension", "operator", "value", "values")

@@ -1,8 +1,7 @@
 """Mop-up coverage tests for metering_management.py.
 
 Targets the ~600 uncovered lines remaining after existing test suites:
-- Validation edge cases (non-int types, optional field validation, subscriber/credential)
-- _validate_transaction_inputs_with_details async path
+- _validate_transaction_inputs_async verdicts and message grouping
 - _handle_lookup_recent_transactions + _fetch_recent_transactions_paginated
 - _handle_analyze_recent_transactions
 - Content builders (_build_submission/lookup/integration/validation/field_doc/business_rules)
@@ -63,124 +62,6 @@ def make_mgr() -> MeteringTransactionManager:
 
 
 # ===========================================================================
-# _validate_transaction_inputs — edge cases (lines 301-420)
-# ===========================================================================
-
-
-class TestValidateTransactionInputsEdgeCases:
-    """Cover edge cases in _validate_transaction_inputs for non-int types,
-    optional field validation, subscriber/credential nested validation."""
-
-    def setup_method(self):
-        self.mgr = make_mgr()
-
-    def test_non_int_numeric_field_rejects_float(self):
-        """Line 301: non-int type for numeric field."""
-        args = {**VALID_TRANSACTION, "input_tokens": 1500.5}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_optional_string_field_non_string_type(self):
-        """Line 337: optional string field with non-string type."""
-        args = {**VALID_TRANSACTION, "organization_name": 12345}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_optional_string_field_injection_chars(self):
-        """Line 341: optional string field with injection characters."""
-        args = {**VALID_TRANSACTION, "task_type": "test<script>"}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_optional_string_field_too_long(self):
-        """Line 341: optional string field exceeding 500 chars."""
-        args = {**VALID_TRANSACTION, "trace_id": "x" * 501}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_id_empty_string(self):
-        """Line 355: subscriber.id is empty string."""
-        args = {**VALID_TRANSACTION, "subscriber": {"id": "   "}}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_id_too_long(self):
-        """Line 358: subscriber.id exceeds 500 chars."""
-        args = {**VALID_TRANSACTION, "subscriber": {"id": "x" * 501}}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_email_empty(self):
-        """Line 364: subscriber.email is empty string."""
-        args = {**VALID_TRANSACTION, "subscriber": {"email": "   "}}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_email_too_long(self):
-        """Line 367: subscriber.email exceeds 500 chars."""
-        args = {**VALID_TRANSACTION, "subscriber": {"email": "a" * 501}}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_credential_not_dict(self):
-        """Line 373: subscriber.credential is not a dict."""
-        args = {**VALID_TRANSACTION, "subscriber": {"credential": "bad"}}
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_credential_name_empty(self):
-        """Line 382: credential.name is empty."""
-        args = {
-            **VALID_TRANSACTION,
-            "subscriber": {"credential": {"name": "  ", "value": "val"}},
-        }
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_credential_name_too_long(self):
-        """Line 388: credential.name too long."""
-        args = {
-            **VALID_TRANSACTION,
-            "subscriber": {"credential": {"name": "n" * 501}},
-        }
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_credential_value_not_string(self):
-        """Line 396: credential.value is not a string."""
-        args = {
-            **VALID_TRANSACTION,
-            "subscriber": {"credential": {"name": "key", "value": 12345}},
-        }
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_subscriber_credential_value_too_long(self):
-        """Line 400: credential.value too long."""
-        args = {
-            **VALID_TRANSACTION,
-            "subscriber": {"credential": {"name": "key", "value": "v" * 501}},
-        }
-        result = self.mgr._validate_transaction_inputs(args)
-        assert result is False
-
-    def test_validate_catches_exception_returns_false(self):
-        """Line 416-420: exception in validation returns False."""
-        mgr = make_mgr()
-        # Pass arguments where the numeric field value causes an exception
-        # by using a custom object that breaks the isinstance check
-        class BadValue:
-            def __lt__(self, other):
-                raise RuntimeError("boom")
-            def __gt__(self, other):
-                raise RuntimeError("boom")
-        args = {"model": "except-test", "provider": "TEST",
-                "input_tokens": BadValue(), "output_tokens": 5, "duration_ms": 100}
-        result = mgr._validate_transaction_inputs(args)
-        assert result is False
-
-
-# ===========================================================================
 # _validate_field_combinations — task tracking & product billing warnings
 # ===========================================================================
 
@@ -205,12 +86,13 @@ class TestFieldCombinationWarnings:
 
 
 # ===========================================================================
-# _validate_transaction_inputs_with_details — async detailed validation
+# _validate_transaction_inputs_async: detail verdicts
 # ===========================================================================
 
 
-class TestValidateTransactionInputsWithDetails:
-    """Cover the async detailed validation path (lines 1107-1394)."""
+@pytest.mark.usefixtures("bypass_response_cache")
+class TestLiveValidatorDetailVerdicts:
+    """Type, conversion and message-grouping verdicts of the live validator."""
 
     def setup_method(self):
         self.mgr = make_mgr()
@@ -218,118 +100,118 @@ class TestValidateTransactionInputsWithDetails:
     async def test_model_non_string_type_error(self):
         """Line 1175: model field with non-string type."""
         args = {**VALID_TRANSACTION, "model": 123}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "model" in result["message"]
 
     async def test_operation_type_non_string(self):
         """Line 1192: operation_type non-string."""
         args = {**VALID_TRANSACTION, "operation_type": 42}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "operation_type" in result["message"]
 
     async def test_operation_type_empty_string(self):
         """Line 1194: operation_type empty string."""
         args = {**VALID_TRANSACTION, "operation_type": "  "}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "operation_type" in result["message"]
 
     async def test_is_streamed_string_false_converts(self):
         """Line 1208: is_streamed string 'false' converts to False."""
         args = {**VALID_TRANSACTION, "is_streamed": "false"}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is True
         assert args["is_streamed"] is False
 
     async def test_is_streamed_invalid_string(self):
         """Line 1210: is_streamed invalid string value."""
         args = {**VALID_TRANSACTION, "is_streamed": "maybe"}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "is_streamed" in result["message"]
 
     async def test_is_streamed_non_bool_type(self):
         """Line 1212: is_streamed with non-boolean, non-string type."""
         args = {**VALID_TRANSACTION, "is_streamed": 42}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "is_streamed" in result["message"]
 
     async def test_optional_string_non_string_type(self):
         """Line 1229: optional string field with non-string."""
         args = {**VALID_TRANSACTION, "organization_name": 999}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "organization_name" in result["message"]
 
     async def test_optional_string_empty(self):
         """Line 1232: optional string field empty."""
         args = {**VALID_TRANSACTION, "task_type": "  "}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "task_type" in result["message"]
 
     async def test_response_quality_score_non_number(self):
         """Line 1254: response_quality_score with non-number type."""
         args = {**VALID_TRANSACTION, "response_quality_score": [1, 2]}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "response_quality_score" in result["message"]
 
     async def test_response_quality_score_invalid_string(self):
         """Line 1264: response_quality_score with unconvertible string."""
         args = {**VALID_TRANSACTION, "response_quality_score": "not_a_number"}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "response_quality_score" in result["message"]
 
     async def test_timestamp_non_string_type(self):
         """Line 1273: timestamp field with non-string type."""
         args = {**VALID_TRANSACTION, "request_time": 12345}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "request_time" in result["message"]
 
     async def test_time_to_first_token_string_conversion(self):
         """Line 1300: time_to_first_token string conversion."""
         args = {**VALID_TRANSACTION, "time_to_first_token": "500"}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is True
         assert args["time_to_first_token"] == 500
 
     async def test_time_to_first_token_non_int_type(self):
         """Line 1303: time_to_first_token non-int type."""
         args = {**VALID_TRANSACTION, "time_to_first_token": 12.5}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "time_to_first_token" in result["message"]
 
     async def test_time_to_first_token_invalid_string(self):
         """Line 1314: time_to_first_token invalid string."""
         args = {**VALID_TRANSACTION, "time_to_first_token": "abc"}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "time_to_first_token" in result["message"]
 
     async def test_range_error_categorization(self):
         """Line 1336: range errors in error categorization."""
         args = {**VALID_TRANSACTION, "input_tokens": -5}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
         assert "Must be" in result["message"] or "positive" in result["message"]
 
     async def test_field_error_categorization(self):
         """Line 1348: field errors category."""
         args = {**VALID_TRANSACTION, "organization_name": "x" * 501}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert result["valid"] is False
 
     async def test_boolean_error_guidance(self):
         """Line 1366: boolean error guidance in detailed output."""
         args = {**VALID_TRANSACTION, "is_streamed": "maybe"}
-        result = await self.mgr._validate_transaction_inputs_with_details(args)
+        result = await self.mgr._validate_transaction_inputs_async(args)
         assert "boolean" in result["message"].lower() or "Booleans" in result["message"]
 
     async def test_exception_returns_error(self):
@@ -338,7 +220,7 @@ class TestValidateTransactionInputsWithDetails:
         mgr._check_for_old_subscriber_format = MagicMock(
             side_effect=RuntimeError("test error")
         )
-        result = await mgr._validate_transaction_inputs_with_details(VALID_TRANSACTION.copy())
+        result = await mgr._validate_transaction_inputs_async(VALID_TRANSACTION.copy())
         assert result["valid"] is False
         assert "Validation error" in result["message"]
 

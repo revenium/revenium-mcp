@@ -295,28 +295,16 @@ class TestProductManagerCreate:
         assert "product_data" in str(exc_info.value).lower() or "description" in str(exc_info.value).lower()
 
     @pytest.mark.asyncio
-    async def test_create_product_with_description_nlp_fallback(self, product_manager, mock_client):
-        """Create with description but no NLP processor uses fallback parsing."""
-        mock_client.get_sources.return_value = {}
-        mock_client._extract_embedded_data.return_value = []
-        mock_client.create_product.return_value = {"id": "p_nlp", "name": "API Service"}
+    async def test_create_product_refuses_a_description_without_a_plan(
+        self, product_manager, mock_client
+    ):
+        """A description without a plan is refused before anything is sent, not given a $0 plan."""
+        with pytest.raises(ToolError) as refused:
+            await product_manager.create_product({"description": "A premium API access plan"})
 
-        with patch(
-            "src.revenium_mcp_server.product_validation_engine.ProductValidationEngine"
-        ) as MockEngine:
-            MockEngine.validate_for_mcp.return_value = {"isError": False, "content": []}
-            with patch(
-                "src.revenium_mcp_server.tools_decomposed.product_management.get_config_value",
-                return_value=None,
-            ):
-                result = await product_manager.create_product(
-                    {"description": "A premium API access plan"}
-                )
-
-        assert result["action"] == "create"
-        create_call_data = mock_client.create_product.call_args[0][0]
-        # Fallback parsing should detect "api" and set name
-        assert create_call_data["name"] == "API Service"
+        assert "A description does not set a price" in refused.value.message
+        assert "nothing was sent" in refused.value.message
+        mock_client.create_product.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_create_product_validation_failure_raises(self, product_manager, mock_client):
@@ -774,9 +762,11 @@ class TestProductManagementHandleAction:
 
     @pytest.mark.asyncio
     async def test_delete_dry_run_returns_preview(self, product_mgmt):
-        """Delete with dry_run=True returns warning preview without deleting."""
+        """Delete with dry_run=True reads the product and returns a warning preview without deleting."""
         with patch.object(product_mgmt, "get_client", new_callable=AsyncMock) as mock_gc:
             mock_client = MagicMock()
+            mock_client.get_product_by_id = AsyncMock(return_value={"id": "p1", "name": "Stored"})
+            mock_client.delete_product = AsyncMock()
             mock_gc.return_value = mock_client
 
             result = await product_mgmt.handle_action(
@@ -787,6 +777,9 @@ class TestProductManagementHandleAction:
         assert len(result) >= 1
         assert "DRY RUN" in result[0].text
         assert "cannot be undone" in result[0].text.lower() or "warning" in result[0].text.lower()
+        assert "p1 (Stored)" in result[0].text
+        mock_client.get_product_by_id.assert_awaited_once_with("p1")
+        mock_client.delete_product.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_list_action_returns_formatted_products(self, product_mgmt):
@@ -829,15 +822,6 @@ class TestProductManagementHandleAction:
 
 class TestProductValidator:
     """Test ProductValidator behavior."""
-
-    def test_validator_initializes_with_schema_discovery(self):
-        """Validator initializes schema_discovery attribute accessible from outside."""
-        validator = ProductValidator()
-        # schema_discovery should be set (either real or None depending on import)
-        # schema_discovery attribute is accessible and functional
-        val = validator.schema_discovery
-        # It may be None (if schema discovery is unavailable) or a real object
-        assert val is None or callable(val.get_capabilities)
 
     @pytest.mark.asyncio
     async def test_get_capabilities_without_ucm_raises_error(self):

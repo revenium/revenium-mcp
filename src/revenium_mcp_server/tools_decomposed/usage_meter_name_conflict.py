@@ -86,13 +86,18 @@ async def read_existing_usage_meters(client: ReveniumClient) -> ExistingUsageMet
     raise _lookup_failed(f"the tenant has more than {checked} usage meters")
 
 
+def system_usage_meter_note(cannot_be: str) -> str:
+    """The sentence a refusal adds for a system usage meter, which the platform owns."""
+    return f"It is a system usage meter, which cannot be {cannot_be}."
+
+
 def _existing_usage_meter_error(existing: Dict[str, Any], field: str) -> ToolError:
     existing_id = existing.get("id", "unknown")
     name = existing.get("name")
     suggestions = [f"Read it with {tool_call(_TOOL, 'get', element_id=existing_id)}"]
     system_note = ""
     if existing.get("isSystem"):
-        system_note = " It is a system usage meter, which cannot be changed."
+        system_note = f" {system_usage_meter_note('changed')}"
     else:
         suggestions.append(
             f"Change it with {tool_call(_TOOL, 'update', element_id=existing_id)} "

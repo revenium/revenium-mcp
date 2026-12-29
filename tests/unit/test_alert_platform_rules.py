@@ -146,6 +146,9 @@ BREACHES: Dict[str, Breach] = {
         {"metricType": "TOOL_CALL_COUNT", "groupBy": "MODEL"},
         "Alerts on tool usage support grouping only by TOOL, AGENT, PRODUCT; got MODEL",
     ),
+    "percent setting on an amount": Breach(
+        {"isPercentage": True}, "a1", {"isPercentage": True}, "100 on TOTAL_COST means $100.00"
+    ),
 }
 
 
@@ -241,6 +244,11 @@ PASSES: Dict[str, Pass] = {
     ),
     "tool metric groupBy": Pass(
         {"metricType": "TOOL_COST", "groupBy": "PRODUCT"}, "a1", {"metricType": "TOOL_COST", "groupBy": "PRODUCT"}
+    ),
+    "percent setting on an amount": Pass(
+        {"metricType": "ERROR_RATE", "isPercentage": True},
+        "a1",
+        {"metricType": "ERROR_RATE", "isPercentage": True},
     ),
 }
 
@@ -592,50 +600,43 @@ async def test_a_quick_create_preview_of_a_metric_the_platform_has_is_successful
     assert platform.created_bodies == []
 
 
-def _enums(node):
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key == "enum":
-                yield from value
-            else:
-                yield from _enums(value)
-    elif isinstance(node, list):
-        for value in node:
-            yield from _enums(value)
+def test_no_metric_bucket_names_a_per_second_metric_the_platform_lacks():
+    """BACK-4802: no metric bucket holds a per-second metric the platform does not have.
 
-
-def test_no_published_metric_list_names_a_per_second_metric_the_platform_lacks():
-    """BACK-4802: no published list offers a per-second metric the platform does not have.
-
-    COST_PER_SECOND is one the platform has, so a list may offer it.
+    COST_PER_SECOND is one the platform has, so a bucket may hold it.
     """
     from src.revenium_mcp_server.alert_metrics import METRIC_BUCKETS
     from src.revenium_mcp_server.alerts.update_fidelity import platform_metric_types
-    from src.revenium_mcp_server.json_schema_validator import JSONSchemaValidator
 
     bucketed = [metric for metrics in METRIC_BUCKETS.values() for metric in metrics]
-    enumerated = [str(value) for value in _enums(JSONSchemaValidator()._build_alerts_schema())]
 
     def lacked(name):
         return "PER_SECOND" in name.upper() and name.upper() not in platform_metric_types()
 
     assert [name for name in bucketed if lacked(name)] == []
-    assert [name for name in enumerated if lacked(name)] == []
 
 
-def _published_examples():
-    from src.revenium_mcp_server.schema_discovery import SchemaDiscoveryEngine
-
-    return SchemaDiscoveryEngine().get_agent_friendly_summary("anomalies")[
-        "natural_language_examples"
-    ]
+_NATURAL_LANGUAGE_ALERTS = (
+    "Alert when cost per transaction exceeds $0.50",
+    "Notify when error rate is above 5% for 15 minutes",
+    "Alert when total daily cost exceeds $1000",
+    "Notify when tokens per minute drops below 100",
+    "Alert when costs exceed $50 per hour",
+    "Alert when monthly spending exceeds $5000",
+    "Notify when weekly token usage reaches 1 million",
+    "Alert when daily token usage exceeds 1,000,000",
+    "Notify when quarterly costs exceed $25,000",
+    "Notify when weekly spending exceeds $1500",
+    "Alert when monthly token usage exceeds 5 million",
+    "Alert when daily costs exceed $500",
+)
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("no_configured_defaults")
-@pytest.mark.parametrize("text", _published_examples())
+@pytest.mark.parametrize("text", _NATURAL_LANGUAGE_ALERTS)
 async def test_every_natural_language_example_creates_without_a_per_second_refusal(text):
-    """BACK-4802: an example the tool publishes never resolves to a metric the platform lacks."""
+    """BACK-4802: a plain-language alert never resolves to a metric the platform lacks."""
     platform = _platform()
     tools = _tools(platform)
 
@@ -735,7 +736,7 @@ async def test_every_create_from_text_example_the_tool_publishes_is_accepted():
     creates an alert over all usage says something the alert does not do.
     """
     examples = await _create_from_text_examples_the_tool_publishes(_tools(_platform()))
-    examples |= set(_published_examples())
+    examples |= set(_NATURAL_LANGUAGE_ALERTS)
     assert "Alert when monthly token count exceeds 1000" in examples
     assert {
         "Notify when token usage goes above 10000 per hour",

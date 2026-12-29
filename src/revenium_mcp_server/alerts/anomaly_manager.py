@@ -6,12 +6,12 @@ for AI anomalies in the Revenium platform.
 
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Union
 
 from loguru import logger
 from mcp.types import EmbeddedResource, ImageContent, TextContent
 
-from ..auth.scoped_login_refusal import ScopedLoginRefused
+from ..auth.scoped_login_refusal import ScopedLoginRefused, caller_may_run
 from ..client import ReveniumAPIError, ReveniumClient
 from ..common.change_history import (
     read_change_history,
@@ -52,7 +52,8 @@ from ..alert_operators import (
     rejected_operator_message,
     threshold_is_percentage,
 )
-from ..validators import InputValidator
+from ..validators import SUB_FIFTEEN_MINUTE_PERIODS, TIME_WINDOW_PERIODS, InputValidator
+from .alert_periods import PLATFORM_REFUSED_PERIODS
 from .anomaly_inventory import read_every_anomaly
 from .rule_notices import rule_notices_block, rule_notices_rows
 from .rule_metric_filter import (
@@ -67,24 +68,45 @@ from .notification_recipients import (
     update_recipients,
 )
 from .update_fidelity import (
+    OPEN_FIRING_CLOSED,
     RECOMPUTED_ALERT_FIELDS,
     WRITE_ONLY_ALERT_FIELDS,
+    NamedPeriod,
+    PERCENT_SETTING_SPELLINGS,
+    agreed_percent_setting,
+    agreed_period,
     ordered_periods_for,
+    percent_setting_is_on,
+    percent_setting_turned_off_note,
+    read_percent_setting,
     refuse_negative_threshold,
     refuse_platform_rule_breach,
     refuse_unknown_data_source,
     refuse_update_rule_breach,
     refuse_unsupported_alert_fields,
     refuses_tool_metrics_for_the_organization,
-    resolve_update_period,
+    resolve_flat_period,
     threshold_number,
     verify_update_applied,
+    with_percent_settings_read,
     without_recomputed_fields,
 )
 
 _RESOLVED_AFTER_CONVERSION = frozenset(RECIPIENT_FIELDS) | {"period"} | WRITE_ONLY_ALERT_FIELDS
 
 _NOT_PASSED_THROUGH = _RESOLVED_AFTER_CONVERSION | RECOMPUTED_ALERT_FIELDS
+
+_CREATE_PERIOD_FIELDS = ("period", "trackingPeriod", "tracking_period", "periodDuration")
+
+
+def _rule_period_name(given: Any) -> Any:
+    """The platform's name for a period sent beside detection_rules, in a time_window spelling or a day-count name."""
+    text = str(given).strip()
+    key = text.upper().replace(" ", "_").replace("-", "_")
+    if key in SUB_FIFTEEN_MINUTE_PERIODS:
+        return given
+    return TIME_WINDOW_PERIODS.get(text.lower()) or PLATFORM_REFUSED_PERIODS.get(key, given)
+
 
 # Fields every stored alert carries; an update may change them but never empty them.
 _REQUIRED_UPDATE_FIELDS = frozenset(
@@ -110,7 +132,6 @@ def _changes_nothing(key: str, value: Any) -> bool:
 
 
 _DETECTION_RULE_FLAG_SPELLINGS = (
-    ("is_percentage", "isPercentage"),
     ("trigger_after_persists_duration", "triggerAfterPersistsDuration"),
     ("min_sample_count", "minSampleCount"),
 )
@@ -131,6 +152,13 @@ class UpdatePlan:
     body: Dict[str, Any]
     changes: Dict[str, Any]
     stored: Dict[str, Any]
+    percent_setting_note: Optional[str] = None
+
+    @property
+    def notes(self) -> List[str]:
+        """What the answer to this update says beyond what it changed."""
+        reason_note = UNRECORDED_REASON_NOTE if self.changes_only_the_reason else None
+        return [note for note in (reason_note, self.percent_setting_note) if note]
 
     @property
     def changes_only_the_reason(self) -> bool:
@@ -239,6 +267,10 @@ def _is_client_error(error: Exception) -> bool:
     return isinstance(error, ReveniumAPIError) and 400 <= (error.status_code or 0) < 500
 
 
+def _platform_text(error: Exception) -> str:
+    return error.platform_message if isinstance(error, ReveniumAPIError) else str(error)
+
+
 def _carries_platform_error_codes(error: Exception) -> bool:
     return isinstance(error, ReveniumAPIError) and error.lists_coded_errors
 
@@ -311,6 +343,14 @@ async def put_anomaly(
         await _refuse_unknown_slack_configuration(client, body if blamable is None else blamable, e, verb)
         raise
     return updated
+
+
+def _where_the_login_reads_channels() -> str:
+    if not caller_may_run("get_slack", "list_configurations"):
+        return ""
+    return (
+        "; get_slack(action='list_configurations') lists each configuration's workspace and channel"
+    )
 
 
 class AnomalyManager:
@@ -791,28 +831,41 @@ class AnomalyManager:
 
     @classmethod
     def _detection_rules_flags(cls, anomaly_data: Dict[str, Any]) -> Dict[str, Any]:
-        """The percent flag and persist wait a detection_rules payload names, in either spelling."""
+        """The percent setting, persist wait and sample floor a detection_rules payload names."""
         flags: Dict[str, Any] = {}
         for snake, camel in _DETECTION_RULE_FLAG_SPELLINGS:
             given = [anomaly_data[name] for name in (snake, camel) if anomaly_data.get(name) is not None]
             if given:
                 flags[snake] = given[0]
-        if "is_percentage" in flags:
-            flags["is_percentage"] = cls._percentage_flag(flags["is_percentage"])
+        percent_setting = cls._detection_rules_percent_setting(anomaly_data)
+        if percent_setting is not None:
+            flags["is_percentage"] = percent_setting
         return flags
 
+    @classmethod
+    def _detection_rules_percent_setting(cls, anomaly_data: Dict[str, Any]) -> Optional[bool]:
+        """The percent setting named at the top level or in the first rule, the only rule converted."""
+        places = [("", anomaly_data)]
+        first_rule = anomaly_data["detection_rules"][0]
+        if isinstance(first_rule, dict):
+            places.append(("detection_rules[0].", first_rule))
+        named = [
+            (prefix + name, read_percent_setting(place.get(name), prefix + name))
+            for prefix, place in places
+            for name in PERCENT_SETTING_SPELLINGS
+        ]
+        return agreed_percent_setting(named, "created")
+
     @staticmethod
-    def _percentage_flag(value: Any) -> bool:
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, str) and value.strip().lower() in ("true", "false"):
-            return value.strip().lower() == "true"
-        raise ValidationError(
-            message=f"is_percentage must be true or false, got {value!r}",
-            field="is_percentage",
-            value=value,
-            expected="true or false",
+    def _with_snake_case_percent_setting(anomaly_data: Dict[str, Any]) -> Dict[str, Any]:
+        """A direct-format payload whose is_percentage is also read as isPercentage."""
+        flag = anomaly_data.get("is_percentage")
+        if flag is None:
+            return anomaly_data
+        agreed_percent_setting(
+            [(name, anomaly_data.get(name)) for name in PERCENT_SETTING_SPELLINGS], "created"
         )
+        return {**anomaly_data, "isPercentage": flag}
 
     def prepare_create(self, anomaly_data: Dict[str, Any], team_id: Optional[str]) -> Dict[str, Any]:
         """The body a create would send, after every check and conversion the create runs.
@@ -822,11 +875,13 @@ class AnomalyManager:
         """
         if isinstance(anomaly_data, dict):
             refuse_unsupported_alert_fields(anomaly_data, "created")
+            anomaly_data = with_percent_settings_read(anomaly_data)
         # Before the shape check, whose periodDuration list would otherwise answer
         # TEN_MINUTES with an unflagged "invalid value" instead of the period rule.
         # A detection_rules payload names its metric only after conversion, so the
         # rules run on the converted body below instead.
         if isinstance(anomaly_data, dict) and "detection_rules" not in anomaly_data:
+            anomaly_data = self._with_snake_case_percent_setting(anomaly_data)
             refuse_platform_rule_breach(anomaly_data)
         validated_data = self.validate_anomaly_payload(anomaly_data)
         change_reason = self._caller_change_reason(anomaly_data)
@@ -875,6 +930,10 @@ class AnomalyManager:
                 else:
                     api_data["periodDuration"] = "FIFTEEN_MINUTES"  # Safe default
 
+        named_period = self._period_named_on_create(anomaly_data, validated_data, api_data)
+        if named_period is not None:
+            api_data["periodDuration"] = named_period
+
         # The detection_rules conversion picks the period from time_window (15m when blank).
         refuse_platform_rule_breach(api_data)
         refuse_negative_threshold(api_data.get("threshold"))
@@ -883,6 +942,34 @@ class AnomalyManager:
         if confirm_person is not None:
             api_data[CONFIRM_PERSON_FIELD] = confirm_person
         return api_data
+
+    @staticmethod
+    def _period_named_on_create(
+        anomaly_data: Dict[str, Any], validated_data: Dict[str, Any], api_data: Dict[str, Any]
+    ) -> Optional[str]:
+        """The periodDuration every period field the caller sent stands for; None when they sent none."""
+        has_rules = "detection_rules" in validated_data
+        named = [
+            NamedPeriod(
+                field,
+                given,
+                resolve_flat_period(
+                    _rule_period_name(given) if has_rules else given,
+                    api_data.get("alertType"),
+                    api_data.get("dataSource"),
+                    "created",
+                    field=field,
+                    given=given,
+                ),
+            )
+            for field in _CREATE_PERIOD_FIELDS
+            if (given := anomaly_data.get(field)) and str(given).strip()
+        ]
+        if has_rules:
+            time_window = validated_data["detection_rules"][0].get("time_window")
+            if time_window:
+                named.append(NamedPeriod("time_window", time_window, api_data["periodDuration"]))
+        return agreed_period(named, "created")
 
     @staticmethod
     def _caller_change_reason(anomaly_data: Dict[str, Any]) -> Optional[str]:
@@ -932,10 +1019,9 @@ class AnomalyManager:
 
                 # Create a proper ToolError following the error handling architecture
                 raise ToolError(
-                    message="Alert creation failed due to data format issues",
+                    message=f"Alert creation failed: {_platform_text(e)}",
                     error_code=ErrorCodes.VALIDATION_ERROR,
                     field="anomaly_data",
-                    value="See debug logs for details",
                     suggestions=[
                         "Use convenience methods for easier setup:",
                         "• create_threshold_alert(name='Alert', threshold=100, period_minutes=15)",
@@ -1015,6 +1101,10 @@ class AnomalyManager:
 
         refuse_unsupported_alert_fields(update_data, "updated")
         refuse_unknown_data_source(update_data)
+        update_data = with_percent_settings_read(update_data)
+        agreed_percent_setting(
+            [(name, update_data.get(name)) for name in PERCENT_SETTING_SPELLINGS], "updated"
+        )
         change_reason = self._caller_change_reason(update_data)
         confirm_person = caller_confirm_person(update_data)
 
@@ -1136,10 +1226,7 @@ class AnomalyManager:
                     )
             elif key == "is_percentage":
                 # Convert 'is_percentage' to 'isPercentage'
-                if isinstance(value, bool):
-                    converted_updates["isPercentage"] = value
-                else:
-                    converted_updates["isPercentage"] = str(value).lower() in ["true", "1", "yes"]
+                converted_updates["isPercentage"] = value
             elif key == "trigger_after_persists_duration":
                 # Convert 'trigger_after_persists_duration' to 'triggerAfterPersistsDuration'
                 converted_updates["triggerAfterPersistsDuration"] = (
@@ -1184,11 +1271,33 @@ class AnomalyManager:
 
         self._check_update_operator(converted_updates, merged_data)
         refuse_an_update_that_notifies_nobody(converted_updates, merged_data)
+        percent_setting_note = self._turn_off_leftover_percent_setting(
+            converted_updates, merged_data, current_anomaly
+        )
 
         # The platform checks the whole merged alert on every update, stored values included.
         refuse_update_rule_breach(merged_data, current_anomaly, converted_updates)
 
-        return UpdatePlan(anomaly_id, merged_data, converted_updates, current_anomaly)
+        return UpdatePlan(
+            anomaly_id, merged_data, converted_updates, current_anomaly, percent_setting_note
+        )
+
+    @staticmethod
+    def _turn_off_leftover_percent_setting(
+        converted_updates: Dict[str, Any],
+        merged_data: Dict[str, Any],
+        stored: Mapping[str, Any],
+    ) -> Optional[str]:
+        """Turn off a stored percent setting on an amount; a setting the caller sent is judged instead."""
+        if "isPercentage" in converted_updates:
+            cleared = percent_setting_is_on(stored.get("isPercentage")) and not percent_setting_is_on(
+                converted_updates["isPercentage"]
+            )
+            return OPEN_FIRING_CLOSED if cleared else None
+        note = percent_setting_turned_off_note(merged_data)
+        if note:
+            converted_updates["isPercentage"] = merged_data["isPercentage"] = False
+        return note
 
     @handle_alert_tool_errors("update_anomaly")
     async def update_anomaly(
@@ -1222,8 +1331,7 @@ class AnomalyManager:
         )
         if updated_anomaly.get("periodDuration"):
             result_text += f"\n**Check Frequency:** {updated_anomaly['periodDuration']}"
-        if plan.changes_only_the_reason:
-            result_text += f"\n**Note:** {UNRECORDED_REASON_NOTE}"
+        result_text += "".join(f"\n**Note:** {note}" for note in plan.notes)
         result_text += rule_notices_block(updated_anomaly)
 
         # An update is the one call that can change the filters, so it confirms
@@ -1254,8 +1362,8 @@ class AnomalyManager:
             "message": "**Dry Run Successful**: Update data is valid and ready for application",
             "would_update": {"anomaly_id": plan.anomaly_id, "changes": plan.changes},
         }
-        if plan.changes_only_the_reason:
-            validation_result["note"] = UNRECORDED_REASON_NOTE
+        if plan.notes:
+            validation_result["note"] = " ".join(plan.notes)
         result_text = f"**DRY RUN MODE**\n\n{json.dumps(validation_result, indent=2)}"
         return [TextContent(type="text", text=result_text)]
 
@@ -1273,22 +1381,17 @@ class AnomalyManager:
     ) -> None:
         if "period" not in update_data:
             return
-        period_duration = resolve_update_period(
+        period_duration = resolve_flat_period(
             update_data["period"],
             converted_updates.get("alertType", current_anomaly.get("alertType")),
             converted_updates.get("dataSource", current_anomaly.get("dataSource")),
+            "updated",
         )
+        named = [NamedPeriod("period", update_data["period"], period_duration)]
         explicit = converted_updates.get("periodDuration")
-        if explicit is not None and explicit != period_duration:
-            raise create_structured_validation_error(
-                message=(
-                    f"period '{update_data['period']}' and periodDuration '{explicit}' disagree; "
-                    "send one of them. Nothing was updated."
-                ),
-                field="period",
-                value=update_data["period"],
-            )
-        converted_updates["periodDuration"] = period_duration
+        if explicit is not None:
+            named.append(NamedPeriod("periodDuration", explicit, explicit))
+        converted_updates["periodDuration"] = agreed_period(named, "updated")
 
     @handle_alert_tool_errors("delete_anomaly")
     async def delete_anomaly(
@@ -1474,7 +1577,8 @@ class AnomalyManager:
                 except ScopedLoginRefused as refusal:
                     refusal.mark_stated()
                     slack_details.append(
-                        f"  - Configuration ID: {config_id} (channel details are {refusal.brief})"
+                        f"  - Configuration ID: {config_id} (channel details are {refusal.brief}"
+                        f"{_where_the_login_reads_channels()})"
                     )
                 except Exception as e:
                     # Handle cases where Slack configuration might not exist or API call fails
@@ -1559,6 +1663,8 @@ class AnomalyManager:
 
         # CRITICAL FIX: Process convenience notification fields before validation
         processed_data = self._process_convenience_notification_fields(anomaly_data.copy())
+        if processed_data.get("webhookConfigurations") is None:
+            processed_data.pop("webhookConfigurations", None)
 
         # The platform still declares EQUAL_TO and NOT_EQUAL_TO but refuses both on
         # create and update, so name the alternative it names rather than letting the
@@ -1663,6 +1769,7 @@ class AnomalyManager:
             "enabled": "boolean",
             "notificationAddresses": "list",
             "slackConfigurations": "list",
+            "webhookConfigurations": "list",
             "triggerAfterPersistsDuration": "string",
             "filters": "list",
             # Both used to be dropped here rather than forwarded, so a caller that set
