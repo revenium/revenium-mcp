@@ -178,7 +178,6 @@ _MONEY_AFTER = re.compile(
 )
 _PRICE = re.compile(r"\bprices?\b", re.IGNORECASE)
 _CENTS = re.compile(r"\s*-?cents?\b", re.IGNORECASE)
-_PERCENT = re.compile(r"\s*(?:%|(?:percent|pct)\b)", re.IGNORECASE)
 _SHARE = re.compile(
     r"\b(?:percent(?:age)?|share|proportion)\s+of\b"
     r"|\bfail(?:ure)?\s+(?:rate|percent(?:age)?)\b",
@@ -264,7 +263,9 @@ def names_an_amount_of_money(text: str, threshold_end: int) -> bool:
     return bool(_MONEY_NOUN.search(before)) and not _ANY_CALLS.search(before)
 
 
-def measure_of_calls(text: str, threshold_end: int, asks_for_a_rate: bool) -> Optional[str]:
+def measure_of_calls(
+    text: str, threshold_end: int, is_percentage: bool, asks_for_a_rate: bool
+) -> Optional[str]:
     """The metric for failed or costly calls the threshold counts, or None when none is read.
 
     Raises a refusal for texts it reads as slow calls, one kind of failed calls, a rate of
@@ -293,16 +294,16 @@ def measure_of_calls(text: str, threshold_end: int, asks_for_a_rate: bool) -> Op
     if _counts(SLOW_CALLS, counted) or _SLOW_AFTER_THE_NUMBER.match(text, threshold_end):
         _refuse_slow_calls(text)
     if failed:
-        return _measure_of_failed_calls(text, threshold_end, asks_for_a_rate)
+        return _measure_of_failed_calls(text, is_percentage, asks_for_a_rate)
     if of_one_kind:
         _refuse_one_kind_of_failed_calls(text)
     return _cost_of_calls(text, before, counted, threshold_end)
 
 
-def _measure_of_failed_calls(text: str, threshold_end: int, asks_for_a_rate: bool) -> str:
+def _measure_of_failed_calls(text: str, is_percentage: bool, asks_for_a_rate: bool) -> str:
     if _CHANGE.search(text):
         return "ERROR_COUNT"
-    if _PERCENT.match(text, threshold_end) or _names(_SHARE, text, _SHARE_SET_ASIDE):
+    if is_percentage or _names(_SHARE, text, _SHARE_SET_ASIDE):
         return "ERROR_RATE"
     if asks_for_a_rate:
         _refuse_a_rate_of_failed_calls(text)

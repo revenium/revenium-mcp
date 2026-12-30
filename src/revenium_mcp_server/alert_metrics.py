@@ -107,10 +107,6 @@ METRIC_BUCKETS: Dict[str, Tuple[str, ...]] = {
 
 BUCKET_NAMES: Tuple[str, ...] = tuple(METRIC_BUCKETS)
 
-BUCKETED_METRICS: Tuple[str, ...] = tuple(
-    metric for metrics in METRIC_BUCKETS.values() for metric in metrics
-)
-
 _BUCKET_BY_METRIC: Dict[str, str] = {
     metric: bucket for bucket, metrics in METRIC_BUCKETS.items() for metric in metrics
 }

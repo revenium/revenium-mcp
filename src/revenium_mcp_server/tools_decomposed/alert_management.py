@@ -553,7 +553,22 @@ def _grouped_budget_parts(entry: Dict[str, Any], group_count: int) -> List[str]:
         parts.append(f"{over} of {group_count} groups at or over the threshold")
     else:
         parts.append(f"{group_count} groups")
+    close = entry.get("groupsCloseToLimit")
+    if isinstance(close, int):
+        parts.append(
+            f"groups at 80% or more of the threshold and under 100%: {close} (the unattributed group "
+            "and deleted departments' groups are not counted)"
+        )
+    closest = entry.get("closestGroups")
+    if closest:
+        named = ", ".join(_group_with_spend(entry, group) for group in closest)
+        parts.append(f"groups nearest the threshold and still under it: {named}")
     return parts
+
+
+def _group_with_spend(entry: Dict[str, Any], group: Dict[str, Any]) -> str:
+    name = group.get("groupDisplayName") or group.get("groupValue")
+    return f"{_single_line(name, _NAME_MAX_LENGTH)} {_budget_figure(entry, group.get('currentValue'))}"
 
 
 def _highest_group_part(worst: Any) -> List[str]:
@@ -2834,6 +2849,10 @@ reset_budget(anomaly_id="anom_123")
 # Team snapshot — every CUMULATIVE_USAGE alert's current-period spend
 # vs. its threshold, with pace-vs-linear status. Paginated.
 get_budget_portfolio(page=0, size=20)
+
+# For each budget split per group, also name the groups nearest the limit
+# that are still under it, at most 10 and never more than group_limit.
+get_budget_portfolio(page=0, group_limit=10)
 
 # Page 0 plus, per budget period, spend and limit totals and at-risk and
 # limit-reached counts over every budget you can read on the team, not only
@@ -5766,7 +5785,11 @@ create(resource_type="anomalies", anomaly_data={
                     "type": "integer",
                     "minimum": BUDGET_PORTFOLIO_GROUP_LIMIT_RANGE[0],
                     "maximum": BUDGET_PORTFOLIO_GROUP_LIMIT_RANGE[1],
-                    "description": "get_budget_portfolio only: for a per-group budget, return only this many of its highest groups (omit for every group)",
+                    "description": (
+                        "get_budget_portfolio only: for a per-group budget, return only this many of its "
+                        "highest groups (omit for every group) and also name the groups nearest the limit "
+                        "that are still under it, at most 10 and never more than group_limit"
+                    ),
                 },
                 "period_totals": {
                     "anyOf": [{"type": "boolean"}, {"type": "string"}],

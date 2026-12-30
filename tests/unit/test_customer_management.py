@@ -3211,6 +3211,23 @@ DEV_CODING_ASSISTANT_FILTER_SETTINGS = {
     "confirmedProviders": ["ClaudeCode"],
 }
 
+SPEND_SOURCES = {
+    "ClaudeCode": "TEAM_CHOICE",
+    "ClaudeCowork": "TEAM_CHOICE",
+    "CursorIde": "TEAM_CHOICE",
+    "GeminiCli": "TEAM_CHOICE",
+    "CodexCli": "TEAM_CHOICE",
+    "GithubCopilot": "VENDOR_BILL",
+}
+
+# The same settings in the shape of platform 2.31, which adds spendSources and always lists
+# GitHub Copilot as confirmed.
+FILTER_SETTINGS_WITH_SPEND_SOURCES = {
+    **DEV_CODING_ASSISTANT_FILTER_SETTINGS,
+    "confirmedProviders": ["ClaudeCode", "GithubCopilot"],
+    "spendSources": SPEND_SOURCES,
+}
+
 
 class TestTeamCodingAssistantBillingSettingsRead:
     """TeamManager.get_coding_assistant_billing_settings (BACK-3945)."""
@@ -3232,18 +3249,67 @@ class TestTeamCodingAssistantBillingSettingsRead:
         self, team_manager, mock_client
     ):
         mock_client.get_team_coding_assistant_filter_settings.return_value = (
-            DEV_CODING_ASSISTANT_FILTER_SETTINGS
+            FILTER_SETTINGS_WITH_SPEND_SOURCES
         )
 
         result = await team_manager.get_coding_assistant_billing_settings({"team_id": "jR2kmLs"})
 
         assert result["team_id"] == "jR2kmLs"
         for camel in CODING_ASSISTANT_BILLING_DISPLAY_FIELDS:
-            assert result[camel] == DEV_CODING_ASSISTANT_FILTER_SETTINGS[camel]
-        assert result["confirmedProviders"] == ["ClaudeCode"]
+            assert result[camel] == FILTER_SETTINGS_WITH_SPEND_SOURCES[camel]
+        assert result["confirmedProviders"] == ["ClaudeCode", "GithubCopilot"]
+        assert result["spendSources"] == SPEND_SOURCES
         assert result["billing_semantics"] == CODING_ASSISTANT_BILLING_SEMANTICS_NOTE
         assert result["confirmation_semantics"] == CODING_ASSISTANT_CONFIRMATION_NOTE
         assert result["read_only"] == CODING_ASSISTANT_BILLING_READ_ONLY_NOTE
+
+    @pytest.mark.asyncio
+    async def test_a_platform_without_spend_sources_gets_the_fields_it_sent_and_no_more(
+        self, team_manager, mock_client
+    ):
+        """BACK-8431: platform 2.30 sends no spendSources, so none may be invented."""
+        mock_client.get_team_coding_assistant_filter_settings.return_value = (
+            DEV_CODING_ASSISTANT_FILTER_SETTINGS
+        )
+
+        result = await team_manager.get_coding_assistant_billing_settings({"team_id": "jR2kmLs"})
+
+        assert "spendSources" not in result
+        assert result["apiRateProviders"] == ["ClaudeCode"]
+        assert result["confirmedProviders"] == ["ClaudeCode"]
+
+    def test_billing_note_does_not_call_a_vendor_billed_assistant_an_estimate(self):
+        """BACK-8431: GitHub Copilot is counted from GitHub's bill on platform 2.31. The
+        note also accompanies 2.30 answers, so it speaks of Copilot only under the
+        condition that the settings carry spendSources."""
+        sentences = CODING_ASSISTANT_BILLING_SEMANTICS_NOTE.split(". ")
+        assert not any(s.startswith("Every other assistant") for s in sentences)
+
+        copilot = [s for s in sentences if "GitHub Copilot" in s]
+        assert len(copilot) == 1
+        assert copilot[0].startswith("When the settings carry spendSources, ")
+        assert "TEAM_CHOICE means apiRateProviders decides" in copilot[0]
+        assert (
+            "VENDOR_BILL (GitHub Copilot's value) means the vendor's bill is the source "
+            "and apiRateProviders never lists the assistant"
+        ) in copilot[0]
+        assert (
+            "spend counted from a vendor's bill is outside the totals of the analytics cost "
+            "reads by provider"
+        ) in copilot[0]
+
+        estimate = [s for s in sentences if "API-equivalent estimate" in s]
+        assert len(estimate) == 1
+        assert estimate[0].startswith(
+            "Every assistant outside apiRateProviders that is not marked VENDOR_BILL"
+        )
+
+    def test_confirmation_note_ties_the_always_listed_assistant_to_spend_sources(self):
+        assert (
+            "An assistant spendSources marks VENDOR_BILL is always listed, whether "
+            "or not anyone confirmed it"
+        ) in CODING_ASSISTANT_CONFIRMATION_NOTE
+        assert "Copilot" not in CODING_ASSISTANT_CONFIRMATION_NOTE
 
     def test_confirmation_note_follows_the_filter_settings_contract(self):
         """BACK-4913: team_explicit also covers a new team's answered defaults, and a
@@ -3338,6 +3404,7 @@ class TestTeamCodingAssistantBillingSettingsRead:
 
         assert "get_coding_assistant_billing_settings(team_id='jR2kmLs')" in text
         assert "`confirmedProviders`" in text
+        assert "`spendSources` (when the platform returns it)" in text
         assert CODING_ASSISTANT_BILLING_READ_ONLY_NOTE in text
 
 

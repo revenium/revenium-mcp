@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "revenium-mcp"
-version = "0.16.0"
+version = "0.17.0"
 description = "Model Context Protocol (MCP) server for Revenium API monitoring, analytics, and AI spending management"
 readme = "README.md"
 license = "MIT"
@@ -198,10 +198,6 @@ ignore_missing_imports = true
 [[tool.mypy.overrides]]
 module = ["revenium_mcp_server.generated.*"]
 ignore_errors = true
-
-[[tool.mypy.overrides]]
-module = ["revenium_mcp_server.monitoring.metrics"]
-ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = [

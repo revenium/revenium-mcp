@@ -32,7 +32,7 @@ class TenantContextMiddleware(Middleware):
 
     Runs on every tool call (post-auth, pre-handler). Reads the verified
     AccessToken injected by FastMCP's OIDCProxy, runs the configured resolver,
-    and stores the result in _current_tenant so ToolBase.execute() can read it.
+    and stores the result in _current_tenant, which current_tenant_context() reads.
     """
 
     def __init__(

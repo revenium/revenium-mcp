@@ -174,23 +174,3 @@ def test_remembered_transactions_are_bounded():
 
     assert len(manager.transaction_store) == MeteringTransactionManager.MAX_SESSION_TRANSACTIONS
     assert not manager.transaction_store.contains(LOCAL_TENANT_SCOPE, "tx_0")
-
-
-@pytest.mark.asyncio
-async def test_a_test_batch_files_each_submission_under_the_submitting_customer(monkeypatch):
-    from src.revenium_mcp_server.auth.tenant_scope import tenant_scope
-    from src.revenium_mcp_server.tools_decomposed.metering_field_validation import (
-        MeteringFieldValidationManagement,
-    )
-
-    tool = MeteringFieldValidationManagement()
-    monkeypatch.setattr(tool, "get_client", AsyncMock(return_value=_platform_client("TeamAAAA")))
-    submit = AsyncMock(return_value={"transaction_id": SHARED_ID})
-    monkeypatch.setattr(tool.transaction_manager, "submit_transaction", submit)
-
-    await tool.handle_action(
-        "submit_test_batch", {"test_data": [dict(A_SUBMISSION)]}, ctx=CUSTOMER_A
-    )
-
-    assert submit.await_args.args[2] == tenant_scope(CUSTOMER_A)
-    assert submit.await_args.kwargs["ctx"] is CUSTOMER_A

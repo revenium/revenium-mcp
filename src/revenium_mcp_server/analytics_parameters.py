@@ -1,10 +1,9 @@
-"""Analytics parameters module for analytics registry.
+"""Analytics parameters module.
 
 This module provides the parameter classes and builders that are specific
 to analytics operations in the MCP server.
 """
 
-import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import List, Optional
@@ -141,86 +140,6 @@ class AdvancedAnalyticsParams:
     report_description: Optional[str] = None
     include_summary: bool = True
     include_recommendations: bool = False
-
-
-class AnalyticsParameterValidator:
-    """Validator for analytics parameters."""
-
-    @staticmethod
-    def validate_period(period: str) -> TimePeriod:
-        """Validate and convert period string to enum."""
-        try:
-            return TimePeriod(period)
-        except ValueError:
-            valid_periods = [p.value for p in TimePeriod]
-            raise ValueError(f"Invalid period '{period}'. Valid periods: {valid_periods}")
-
-    @staticmethod
-    def validate_aggregation(aggregation: str) -> AggregationType:
-        """Validate and convert aggregation string to enum."""
-        try:
-            return AggregationType(aggregation)
-        except ValueError:
-            valid_aggregations = [a.value for a in AggregationType]
-            raise ValueError(
-                f"Invalid aggregation '{aggregation}'. Valid aggregations: {valid_aggregations}"
-            )
-
-    @staticmethod
-    def validate_chart_type(chart_type: str) -> ChartType:
-        """Validate and convert chart type string to enum."""
-        try:
-            return ChartType(chart_type)
-        except ValueError:
-            valid_chart_types = [c.value for c in ChartType]
-            raise ValueError(
-                f"Invalid chart type '{chart_type}'. Valid chart types: {valid_chart_types}"
-            )
-
-    @staticmethod
-    def validate_threshold(threshold: float) -> float:
-        """Validate cost threshold."""
-        if threshold <= 0:
-            raise ValueError("Threshold must be a positive number")
-        return threshold
-
-    @staticmethod
-    def validate_confidence_level(confidence: float) -> float:
-        """Validate confidence level."""
-        if not 0.0 <= confidence <= 1.0:
-            raise ValueError("Confidence level must be between 0.0 and 1.0")
-        return confidence
-
-    @staticmethod
-    def validate_anomaly_sensitivity(sensitivity: float) -> float:
-        """Validate anomaly detection sensitivity."""
-        if not 0.0 <= sensitivity <= 1.0:
-            raise ValueError("Anomaly sensitivity must be between 0.0 and 1.0")
-        return sensitivity
-
-    @staticmethod
-    def validate_email_list(emails: List[str]) -> List[str]:
-        """Validate list of email addresses."""
-        email_pattern = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
-        invalid_emails = [email for email in emails if not email_pattern.match(email)]
-        if invalid_emails:
-            raise ValueError(f"Invalid email addresses: {invalid_emails}")
-        return emails
-
-    @staticmethod
-    def validate_currency_code(currency: str) -> str:
-        """Validate currency code."""
-        if len(currency) != 3 or not currency.isupper():
-            raise ValueError("Currency must be a 3-letter uppercase code (e.g., USD, EUR)")
-        return currency
-
-    @staticmethod
-    def validate_timezone(timezone: str) -> str:
-        """Validate timezone string."""
-        # Basic validation - in production would use pytz or similar
-        if not timezone or len(timezone) < 3:
-            raise ValueError("Invalid timezone format")
-        return timezone
 
 
 class AnalyticsParameterBuilder:

@@ -135,6 +135,7 @@ class SavingsFindings:
     period_start: Optional[str]
     period_end: Optional[str]
     totals: SavingsTotals
+    unread_notes: List[str]
     assistants: List[AssistantSavings]
     spend_to_inspect: List[SpendToInspect]
     insights: Optional[SavingsInsights]
@@ -151,6 +152,7 @@ def parse_savings_findings(envelope: Mapping[str, Any], level: str) -> SavingsFi
         period_start=period.get("start"),
         period_end=period.get("end"),
         totals=_parse_totals(_mapping(envelope.get("totals"))),
+        unread_notes=_strings(envelope.get("savingsNotes")),
         assistants=[_parse_assistant(item) for item in _mappings(envelope.get("assistants"))],
         spend_to_inspect=[_parse_spend(item) for item in _mappings(envelope.get("spendToInspect"))],
         insights=_parse_insights(envelope.get("insights")),

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-30
+
+### Added
+- `get_alerts` `get_budget_portfolio` shows, on the line of a budget split per group, how many groups are at 80% or more of the threshold and under 100%, and says that the unattributed group and deleted departments' groups are not counted. With `group_limit` it also names the groups nearest the threshold that are still under it, highest first, each with its spend: at most 10 and never more than `group_limit`, whether or not they have reached 80%. Both appear only when the platform sends them (from release 2.31); without them the line reads as before. (BACK-8430)
+- `manage_cost_controls` `create` and `update` take `warnLevels` in `control_data`: a budget's warning levels, each a percent of its limit (1 to 99.99, at most 2 decimals, at most 10, no repeats), one warning per level per period. On update, leaving it out keeps the levels and `null` or `[]` removes them. `get` returns them, and a `list` entry shows them when the budget has them. `warnThreshold` stays readable as the lowest level's amount. `get` also returns the read-only `warnThresholdAfter`, the warning amount the budget returns to when a this-period limit change ends, and a record read back unchanged is accepted. The platform's refusal of invalid levels, and of a `warnThreshold` changed without `warnLevels` on a budget whose levels set it (`WARN_LEVELS_OWN_THE_WARNING`), is shown as is. Before, `warnLevels` was refused as a field a cost control does not have. (BACK-5032)
+
+### Fixed
+- `get_customers` `get_coding_assistant_billing_settings` returns `spendSources`, which platform 2.31 adds to say where each coding assistant's spend is counted from: the team's answer in `apiRateProviders` (`TEAM_CHOICE`) or the vendor's bill (`VENDOR_BILL`). The explanation no longer calls an assistant marked `VENDOR_BILL`, such as GitHub Copilot, subscription or seat-based usage shown only as an estimate, says its spend is outside the totals of the analytics cost reads by provider, and says such an assistant is always listed in `confirmedProviders`. A platform that does not send the field gets the same fields as before
+- `manage_alerts` `create_from_text` reads "Alert when failed requests exceed 5 per cent" as an error rate above 5%, the same alert as "5 percent". It was read as a number of failed calls and then refused as a percentage on an amount. "per-cent", "percentage" and a hyphen after the number ("5-percent") are read the same way. A percentage on a limit that is an amount is still refused.
+- `manage_cost_controls` says what `notifyMeasuredPerson` and `copyDepartmentAdmins` send on platform 2.31.0, where it said "no message is sent yet" for both. A person is warned when they pass the warning line of a money budget, while the company's warnings feature is on; the daily summary of those warnings goes to the team's administrators and the person's department admins. The `get_enforcement_rules` help also says what `threshold` holds on a budget that gives each person their own number: 0, which is not a limit, or the caller's own number for a Member or Department Admin, and null under `lockedRules` (BACK-7725)
+- `get_business_analytics` `get_ai_assistant_savings` with `level` person prints the notes platform 2.31 sends when it could not read some savings figures, which name those figures. At the default `level` department the platform sends such notes with its department notes, which are printed as before, beside the general sentence. Without such notes, incomplete totals are now said to have figures that could not be fully read; the answer used to blame checks marked failed even when none was (BACK-8573)
+- `manage_alerts` `create_from_text` reads "Alert when failed requests are 5 per cent or less" and "5 percent or fewer" as at most 5%, the same alert as "5% or less". With a percent word between the number and "or less" or "or fewer", the alert was created to fire above the number. (BACK-8599)
+
 ## [0.16.0] - 2026-12-29
 
 ### Added
@@ -959,6 +972,7 @@ No functional changes. Changelog formatting update only.
 - Configuration via environment variables
 - System diagnostics and transaction verification tools
 
+[0.17.0]: https://github.com/revenium/revenium-mcp/releases/tag/v0.17.0
 [0.16.0]: https://github.com/revenium/revenium-mcp/releases/tag/v0.16.0
 [0.15.1]: https://github.com/revenium/revenium-mcp/releases/tag/v0.15.1
 [0.15.0]: https://github.com/revenium/revenium-mcp/releases/tag/v0.15.0

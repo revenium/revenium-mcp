@@ -355,7 +355,7 @@ class ResponseCacheManager:
         logger.debug("L1 request cache cleared")
 
     def get_cache_stats(self) -> Dict[str, Any]:
-        """Get cache performance statistics and update Prometheus metrics.
+        """Get cache performance statistics.
 
         Returns:
             Dictionary with cache hit/miss statistics and ratios
@@ -365,24 +365,6 @@ class ResponseCacheManager:
         total_lookups = total_hits + total_misses
 
         hit_rate = (total_hits / total_lookups) if total_lookups > 0 else 0
-
-        # Update Prometheus metrics if available
-        try:
-            from ..monitoring.metrics import update_cache_stats
-            for level in ["l1", "l2", "l3", "l4"]:
-                level_hits = self.stats.get(f"{level}_hits", 0)
-                level_misses = self.stats.get(f"{level}_misses", 0)
-                level_total = level_hits + level_misses
-                level_hit_rate = (level_hits / level_total) if level_total > 0 else 0
-
-                # Update metrics for different cache types
-                for cache_type in ["api", "validation", "ucm"]:
-                    update_cache_stats(
-                        cache_type, level, level_hit_rate, 0
-                    )  # Size tracking would need more work
-        except ImportError:
-            # Prometheus metrics not available, skip
-            pass
 
         return {
             **self.stats,

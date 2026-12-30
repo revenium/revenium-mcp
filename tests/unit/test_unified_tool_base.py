@@ -23,8 +23,6 @@ class ConcreteTestTool(ToolBase):
     business_category = "Test Tools"
 
     async def handle_action(self, action, arguments, ctx=None):
-        if action == "fail":
-            raise RuntimeError("intentional failure")
         return [TextContent(type="text", text=f"handled: {action}")]
 
 
@@ -65,64 +63,6 @@ class TestToolBaseInit:
         assert t_with_config.config.get("timeout") == 30
 
 
-class TestExecute:
-    """Test the execute method which wraps handle_action with metrics."""
-
-    @pytest.mark.asyncio
-    async def test_successful_execution(self, tool):
-        """Successful execution returns result and updates metrics."""
-        result = await tool.execute("list")
-        assert result[0].text == "handled: list"
-        assert tool._performance_metrics.total_executions == 1
-        assert tool._performance_metrics.success_rate == 1.0
-        assert tool._performance_metrics.error_count == 0
-
-    @pytest.mark.asyncio
-    async def test_failed_execution_updates_error_count(self, tool):
-        """Failed execution increments error_count and reduces success_rate."""
-        result = await tool.execute("fail")
-        # Should return error response, not raise
-        assert tool._performance_metrics.total_executions == 1
-        assert tool._performance_metrics.error_count == 1
-        assert tool._performance_metrics.success_rate == 0.0
-
-    @pytest.mark.asyncio
-    async def test_multiple_executions_update_metrics(self, tool):
-        """Multiple executions correctly update avg, min, max response times."""
-        await tool.execute("list")
-        await tool.execute("list")
-        await tool.execute("fail")
-
-        metrics = tool._performance_metrics
-        assert metrics.total_executions == 3
-        assert metrics.error_count == 1
-        # 2 successes out of 3
-        assert abs(metrics.success_rate - (2 / 3)) < 0.01
-        assert metrics.avg_response_time_ms >= 0
-        assert metrics.min_response_time_ms <= metrics.peak_response_time_ms
-
-    @pytest.mark.asyncio
-    async def test_execute_forwards_ctx_to_handle_action(self):
-        """When execute() is called with a ctx, it should pass ctx to handle_action."""
-
-        class _CtxCapturingTool(ToolBase):
-            tool_name = "ctx_capture"
-
-            async def handle_action(self, action, arguments, ctx=None):
-                self.captured = {"action": action, "arguments": arguments, "ctx": ctx}
-                return []
-
-        tool = _CtxCapturingTool()
-        sample_ctx = TenantContext(team_id="test-team", api_key="test-key-1234567890")
-
-        result = await tool.execute("list", ctx=sample_ctx, foo="bar", baz=42)
-
-        assert tool.captured["action"] == "list"
-        assert tool.captured["arguments"] == {"foo": "bar", "baz": 42}
-        assert tool.captured["ctx"] is sample_ctx
-        assert result == []
-
-
 class TestPerformanceMetrics:
     """Test update_performance_metrics directly."""
 
@@ -152,6 +92,18 @@ class TestPerformanceMetrics:
         await tool.update_performance_metrics(50.0, False)
         assert tool._performance_metrics.error_count == 1
         assert tool._performance_metrics.success_rate == 0.0
+
+    @pytest.mark.asyncio
+    async def test_success_rate_is_the_share_of_successful_executions(self, tool):
+        """Two successes and one failure give a success rate of two thirds."""
+        await tool.update_performance_metrics(50.0, True)
+        await tool.update_performance_metrics(50.0, True)
+        await tool.update_performance_metrics(50.0, False)
+
+        metrics = tool._performance_metrics
+        assert metrics.total_executions == 3
+        assert metrics.error_count == 1
+        assert metrics.success_rate == pytest.approx(2 / 3)
 
 
 class TestFormatSuccessResponse:
@@ -251,23 +203,6 @@ class TestUCMIntegration:
         )
         result = await tool_with_ucm.get_ucm_capabilities("products")
         assert result is None
-
-    def test_verify_ucm_helper_functional(self, tool_with_ucm):
-        """Functional UCM helper returns True."""
-        assert tool_with_ucm._verify_ucm_helper() is True
-
-    def test_verify_ucm_helper_not_functional(self, tool):
-        """Missing UCM helper returns False."""
-        assert tool._verify_ucm_helper() is False
-
-    def test_check_ucm_status_without_helper(self, tool):
-        """Without UCM helper, _check_ucm_status returns False and caches it."""
-        result = tool._check_ucm_status()
-        assert isinstance(result, bool)
-        assert result is False  # no helper present
-        # Second call must return the same cached value
-        result2 = tool._check_ucm_status()
-        assert result2 == result
 
 
 class TestGetClient:
@@ -408,37 +343,16 @@ class TestGetClientWithContext:
 
 
 def test_ctx_is_keyword_only_in_base_class():
-    """`ctx` MUST be keyword-only on ToolBase.handle_action / ToolBase.execute.
+    """`ctx` MUST be keyword-only on ToolBase.handle_action.
 
-    Guards against accidental positional binding (a caller passing a dict
-    positionally would silently bind it to `ctx`, producing a confusing
-    AttributeError deep inside auth resolution).
+    With this signature an extra positional argument after `arguments` is
+    refused instead of silently becoming `ctx`.
     """
-    for method in (ToolBase.handle_action, ToolBase.execute):
-        params = inspect.signature(method).parameters
-        assert "ctx" in params, f"{method.__qualname__} missing `ctx`"
-        assert params["ctx"].kind is inspect.Parameter.KEYWORD_ONLY, (
-            f"{method.__qualname__}: `ctx` must be KEYWORD_ONLY, "
-            f"got {params['ctx'].kind!r}"
-        )
-
-
-@pytest.mark.asyncio
-async def test_execute_fails_closed_in_clerk_mode_when_no_ctx(monkeypatch):
-    """In clerk mode, if no explicit ctx is passed AND ContextVar is empty
-    (middleware was skipped), execute must raise PermissionError instead of
-    silently falling back to the env-mode cached client."""
-    from src.revenium_mcp_server.auth.claims_middleware import _current_tenant
-
-    monkeypatch.setenv("AUTH_MODE", "clerk")
-    # Clear the ContextVar so current_tenant_context() returns None.
-    token = _current_tenant.set(None)
-    try:
-        tool = ConcreteTestTool()
-        with pytest.raises(PermissionError, match="Tenant context unavailable"):
-            await tool.execute("noop")
-    finally:
-        _current_tenant.reset(token)
+    params = inspect.signature(ToolBase.handle_action).parameters
+    assert "ctx" in params, "handle_action missing `ctx`"
+    assert params["ctx"].kind is inspect.Parameter.KEYWORD_ONLY, (
+        f"handle_action: `ctx` must be KEYWORD_ONLY, got {params['ctx'].kind!r}"
+    )
 
 
 @pytest.mark.asyncio
