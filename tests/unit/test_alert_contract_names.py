@@ -705,6 +705,9 @@ class TestTheCreateActionSendsOnlyContractNames:
             ("Alert when failed requests number fewer than 5 per day", "ERROR_COUNT", "LESS_THAN", 5, "DAILY"),
             ("Alert when fewer than 5% of requests fail", "ERROR_RATE", "LESS_THAN", 5, "FIFTEEN_MINUTES"),
             ("Alert when 5 or fewer requests fail per day", "ERROR_COUNT", "LESS_THAN_OR_EQUAL_TO", 5, "DAILY"),
+            ("Alert when failed requests are 5% or less", "ERROR_RATE", "LESS_THAN_OR_EQUAL_TO", 5, "FIFTEEN_MINUTES"),
+            ("Alert when failed requests are 5 per cent or less", "ERROR_RATE", "LESS_THAN_OR_EQUAL_TO", 5, "FIFTEEN_MINUTES"),
+            ("Alert when failed requests are 5 percent or fewer", "ERROR_RATE", "LESS_THAN_OR_EQUAL_TO", 5, "FIFTEEN_MINUTES"),
             ("Alert when failed requests exceed 5 per day, not fewer than 5", "ERROR_COUNT", "GREATER_THAN", 5, "DAILY"),
         ],
     )

@@ -105,7 +105,6 @@ PER_A_PERIOD = re.compile(
     re.IGNORECASE,
 )
 FEWER_THAN_THE_NUMBER = re.compile(r"(?<!no )(?<!not )\bfewer\s+than\s+[\d.,]+$", re.IGNORECASE)
-THE_NUMBER_OR_FEWER = re.compile(r"\s*(?:%\s*)?or\s+(?:fewer|less)\b(?!\s+than)", re.IGNORECASE)
 CALL_METRICS = ("REQUEST_COUNT", "REQUESTS_PER_MINUTE", "REQUESTS_PER_SECOND")
 
 
@@ -232,6 +231,9 @@ _MULTIPLIER = re.compile(rf"\s*({_MULTIPLIER_WORDS})\b", re.IGNORECASE)
 _PERCENT = r"(?:[%％]|(?<![a-z])(?:per[\s-]*cent(?:age)?|pct)(?![a-z]))"
 _PERCENT_SUFFIX = rf"\)?[\s-]*{_PERCENT}"
 _PERCENT_AFTER_NUMBER = re.compile(_PERCENT_SUFFIX, re.IGNORECASE)
+THE_NUMBER_OR_FEWER = re.compile(
+    rf"(?:{_PERCENT_SUFFIX})?\s*or\s+(?:fewer|less)\b(?!\s+than)", re.IGNORECASE
+)
 _ANY_PERCENT = re.compile(rf"{_PERCENT}|(?<![a-z])per[\s-]*cent(?:age)?s(?![a-z])", re.IGNORECASE)
 _PERCENT_INSIDE_ANY_WORD = re.compile(
     r"[%％]|pct|percent(?!ile)|per[\s-]+cent(?!er|ury)", re.IGNORECASE
