@@ -891,7 +891,7 @@ class AlertSemanticProcessor:
             return None
         per_second = _threshold_is_per_second(text, found.end)
         per_minute = _asks_for_a_minute_rate(threshold_clause(text, found.end))
-        measure = measure_of_calls(text, found.end, per_second or per_minute)
+        measure = measure_of_calls(text, found.end, found.is_percentage, per_second or per_minute)
         return None if per_second and measure == "TOTAL_COST" else measure
 
     def _extract_metric(self, text: str) -> Optional[str]:

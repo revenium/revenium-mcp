@@ -2834,9 +2834,8 @@ The subscriber data structure has been updated. The old individual fields are no
     def reject_what_submit_refuses(self, arguments: Dict[str, Any]) -> None:
         """Run the deprecated-alias and transaction-id refusals the live submit runs first.
 
-        Every pre-flight path (dry run, validate, the field-validation tool's
-        validate_test_data) calls this, so none of them calls valid a payload
-        the submit refuses.
+        Both pre-flight paths (dry run and validate) call this, so neither calls
+        valid a payload these two checks refuse.
         """
         self.reject_deprecated_submission_aliases(arguments)
         self.reject_unrecognized_transaction_id(arguments)

@@ -27,6 +27,7 @@ from src.revenium_mcp_server.tools_decomposed.cost_controls_management import (
     LIST_ENTRY_EXTRA_FIELDS_NOTE,
     NOTIFICATION_EMAILS_PATCH_NOTE,
     OWN_NUMBERS_ONLY_NOTE,
+    WARN_LEVELS_NOTE,
     CostControlsManager,
     CostControlsManagement,
     _build_enforcement_event_filters,
@@ -270,6 +271,80 @@ class TestCostControlsManagerCreate:
         await cc_manager.create_cost_control({"control_data": data})
         sent = mock_client.create_cost_control.call_args[0][0]
         assert sent["action"] == "THROTTLE"
+
+
+class TestWarnLevelsPassThrough:
+    """BACK-5032: a budget's warning levels reach the platform as sent, and stay away when not sent."""
+
+    @pytest.mark.asyncio
+    async def test_create_sends_the_levels(self, cc_manager, mock_client):
+        mock_client.create_cost_control.return_value = {"id": "cc_new"}
+        data = {**_valid_control_data(), "warnLevels": [50, 80, 90.5]}
+        await cc_manager.create_cost_control({"control_data": data})
+        assert mock_client.create_cost_control.call_args[0][0]["warnLevels"] == [50, 80, 90.5]
+
+    @pytest.mark.asyncio
+    async def test_create_without_levels_sends_none(self, cc_manager, mock_client):
+        mock_client.create_cost_control.return_value = {"id": "cc_new"}
+        await cc_manager.create_cost_control({"control_data": _valid_control_data()})
+        assert "warnLevels" not in mock_client.create_cost_control.call_args[0][0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("levels", [[60, 85], None, []])
+    async def test_update_sends_levels_and_their_removal_unchanged(self, cc_manager, mock_client, levels):
+        mock_client.update_cost_control.return_value = {"id": "cc_1"}
+        await cc_manager.update_cost_control({"control_id": "cc_1", "control_data": {"warnLevels": levels}})
+        assert mock_client.update_cost_control.call_args[0][1] == {"warnLevels": levels}
+
+
+class TestWarnLevelsAreDocumented:
+    """BACK-5032: an agent reading the capabilities, examples or schema learns warnLevels exists."""
+
+    @pytest.mark.asyncio
+    async def test_the_crud_capability_lists_the_field_its_note_and_an_example(self, cc_mgmt):
+        capabilities = await cc_mgmt._get_tool_capabilities()
+        crud = next(cap for cap in capabilities if cap.name == "Cost Control CRUD")
+
+        assert "warnLevels: " + WARN_LEVELS_NOTE in crud.limitations
+        assert "update(control_id='cc_123', control_data={'warnLevels': [50, 80, 90]})" in crud.examples
+        assert "warnThreshold, warnLevels" in crud.parameters["create"]["control_data"]
+
+    @pytest.mark.asyncio
+    async def test_examples_carry_a_warning_levels_update(self, cc_mgmt):
+        result = await cc_mgmt.handle_action("get_examples", {})
+
+        payload = json.loads(result[0].text.split("\n", 1)[1])
+        assert payload["examples"]["warning_levels"] == {
+            "action": "update",
+            "control_id": "cc_123",
+            "control_data": {"warnLevels": [50, 80, 90]},
+        }
+
+    @pytest.mark.asyncio
+    async def test_the_schema_states_the_platform_limits(self, cc_mgmt):
+        schema = await cc_mgmt._get_input_schema()
+        levels = schema["properties"]["control_data"]["properties"]["warnLevels"]
+
+        assert levels["items"] == {"type": "number", "minimum": 1, "maximum": 99.99}
+        assert levels["maxItems"] == 10
+        assert levels["uniqueItems"] is True
+
+
+class TestAReadBudgetSentBackUnchanged:
+    """BACK-5032: a budget read with get can be sent back whole, its warnThresholdAfter included."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("warn_after", [None, 80.0])
+    async def test_update_accepts_the_read_record(self, cc_manager, mock_client, warn_after):
+        read = {
+            **_valid_control_data(),
+            "warnLevels": [50, 80],
+            "hardLimitAfter": 100.0 if warn_after else None,
+            "warnThresholdAfter": warn_after,
+        }
+        mock_client.update_cost_control.return_value = {"id": "cc_1"}
+        await cc_manager.update_cost_control({"control_id": "cc_1", "control_data": dict(read)})
+        assert mock_client.update_cost_control.call_args[0][1] == read
 
 
 class TestCostControlsManagerUpdate:
@@ -1767,7 +1842,29 @@ class TestPeriodOnlyRaise:
 
         assert declared["type"] == ["boolean", "null"]
         assert "On update, omit it to keep the saved value" in declared["description"]
-        assert "no message is sent yet" in declared["description"]
+        assert "no message is sent yet" not in declared["description"]
+        assert "while the company's warnings feature is on" in declared["description"]
+
+    @pytest.mark.asyncio
+    async def test_notify_measured_person_says_when_a_message_is_sent(self, cc_mgmt):
+        description = (await self._control_data(cc_mgmt))["notifyMeasuredPerson"]["description"]
+
+        assert (
+            "From platform release 2.31.0, a message is sent when the person passes the budget's "
+            "warning line (warnThreshold), only for a money (TOTAL_COST) budget"
+        ) in description
+        assert "a person under two budgets may get two" in description
+        assert "anything other than money accepts and keeps the setting but sends nothing" in description
+
+    @pytest.mark.asyncio
+    async def test_copy_department_admins_says_who_gets_the_daily_summary(self, cc_mgmt):
+        description = (await self._control_data(cc_mgmt))["copyDepartmentAdmins"]["description"]
+
+        assert (
+            "one daily summary email to the team's administrators and the person's department admins"
+        ) in description
+        assert "From platform release 2.31.0, the summary goes out once a day" in description
+        assert "it has nothing in it while notifyMeasuredPerson is off" in description
 
     @pytest.mark.asyncio
     async def test_notify_measured_person_names_where_true_is_accepted(self, cc_mgmt):
@@ -1775,6 +1872,7 @@ class TestPeriodOnlyRaise:
 
         assert "split by person" in description
         assert "otherwise the platform refuses it with a 422" in description
+        assert "the platform refuses true on one with a 400" in description
 
     @pytest.mark.asyncio
     async def test_capabilities_show_a_period_only_raise(self, cc_mgmt):
@@ -1851,6 +1949,18 @@ class TestTheListShowsAPendingReturn:
             "id", "name", "metricType", "warnThreshold", "hardLimit", "windowType",
             "action", "enabled", "shadowMode",
         }
+
+
+class TestTheListShowsWarningLevels:
+    """BACK-5032: a list entry carries a budget's warning levels when it has them."""
+
+    _listed = staticmethod(TestTheListShowsAPendingReturn._listed)
+
+    @pytest.mark.asyncio
+    async def test_a_budget_with_warning_levels_lists_them(self, cc_mgmt, mock_client):
+        listed = await self._listed(cc_mgmt, mock_client, {"id": "cc_1", "hardLimit": 50, "warnLevels": [50, 80]})
+
+        assert listed["warnLevels"] == [50, 80]
 
 
 class TestFilterValuesOnTheItemSchema:
@@ -3739,7 +3849,15 @@ class TestGetEnforcementRulesNotifyOnlyBudgets:
         enforcement = next(c for c in caps if "get_enforcement_rules" in c.parameters)
 
         assert ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE.startswith(OWN_NUMBERS_ONLY_NOTE)
-        assert "threshold is then 0 and is not a limit" in ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE
+        assert "rules row threshold is then 0 and is not a limit" in ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE
+        assert (
+            "a row that shows the caller's own number carries their own threshold, warnThreshold "
+            "and percentUsed"
+        ) in ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE
+        assert (
+            "On a lockedRules row threshold is null and warnThreshold has no value"
+            in ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE
+        )
         assert ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE in enforcement.limitations
 
     @pytest.mark.asyncio

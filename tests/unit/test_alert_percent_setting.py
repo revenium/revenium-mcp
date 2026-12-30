@@ -246,6 +246,42 @@ async def test_free_text_saves_an_error_rate_in_every_spelling_as_a_percentage(s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "sentence",
+    [
+        "Alert when failed requests exceed 5 {}",
+        "Alert when failed requests exceed 5-{}",
+        "Alert when more than 5 {} of requests fail",
+    ],
+)
+@pytest.mark.parametrize("spelling", PERCENT_SPELLINGS)
+async def test_free_text_reads_failed_requests_in_every_spelling_as_an_error_rate(
+    spelling, sentence
+):
+    flagged, said, created = await _from_text(sentence.format(spelling))
+
+    assert flagged is False, said
+    assert [
+        (body["metricType"], body["operatorType"], body["threshold"], body["isPercentage"])
+        for body in created
+    ] == [("ERROR_RATE", "GREATER_THAN", 5, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sentence",
+    ["Alert when API calls exceed 5 {}", "Alert when failed requests increase by 5 {}"],
+)
+@pytest.mark.parametrize("spelling", PERCENT_SPELLINGS)
+async def test_free_text_never_saves_a_percentage_as_a_number_of_calls(spelling, sentence):
+    flagged, said, created = await _from_text(sentence.format(spelling))
+
+    assert flagged is True, said
+    assert AMOUNT_REFUSAL in said
+    assert created == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "text",
     [
         "Alert me at 80% of a $1000 monthly budget",

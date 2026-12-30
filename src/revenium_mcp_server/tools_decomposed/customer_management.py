@@ -4764,7 +4764,7 @@ class CustomerManagement(ToolBase):
         result_text += f"- **Not available**: {PR_HEALTH_DIGEST_NOT_ADOPTED_NOTE}\n\n"
         result_text += "## **Team Coding-Assistant Billing Settings**\n"
         result_text += "Which coding assistants the team pays for at real API rates, and which pricing modes someone has confirmed.\n\n"
-        result_text += "- `get_coding_assistant_billing_settings(team_id='jR2kmLs')` - read `apiRateProviders`, `confirmedProviders`, `needsReview`, `classificationSource`, `confidence` and `persistence`\n"
+        result_text += "- `get_coding_assistant_billing_settings(team_id='jR2kmLs')` - read `apiRateProviders`, `spendSources` (when the platform returns it), `confirmedProviders`, `needsReview`, `classificationSource`, `confidence` and `persistence`\n"
         result_text += f"- **Semantics**: {CODING_ASSISTANT_BILLING_SEMANTICS_NOTE}\n"
         result_text += f"- **Confirmation**: {CODING_ASSISTANT_CONFIRMATION_NOTE}\n"
         result_text += f"- **Read-only**: {CODING_ASSISTANT_BILLING_READ_ONLY_NOTE}\n\n"

@@ -22,7 +22,6 @@ from ..client import ReveniumClient
 from ..common.called_tool import called_tool_of, presented_name
 from ..common.error_handling import format_error_response
 from ..common.tool_surface import domain_for
-from ..log_context import bind_tenant_context, clear_tenant_context
 from ..introspection.metadata import (
     MetadataProvider,
     PerformanceMetrics,
@@ -152,66 +151,10 @@ class ToolBase(ABC, MetadataProvider):
             min_response_time_ms=0.0,
         )
 
-        # Defer UCM status logging until first use to avoid timing issues
-        # UCM integration may not be fully initialized during tool construction
-        self._ucm_status_logged = False
-
     @property
     def public_tool_name(self) -> str:
         """The tool name a caller should read: the public tool the current call was sent to."""
         return presented_name(self.tool_name)
-
-    def _verify_ucm_helper(self) -> bool:
-        """Verify UCM helper is functional.
-
-        Returns:
-            True if UCM helper is functional, False otherwise
-        """
-        try:
-            if self.ucm_helper and hasattr(self.ucm_helper, 'ucm') and self.ucm_helper.ucm:
-                logger.debug(f"{self.__class__.__name__}: UCM integration active")
-                return True
-            else:
-                logger.debug(f"{self.__class__.__name__}: UCM helper present but not functional")
-                return False
-        except Exception:
-            logger.debug(f"{self.__class__.__name__}: UCM helper present but not functional")
-            return False
-
-    def _check_global_ucm(self) -> bool:
-        """Check if UCM integration is available globally.
-
-        Returns:
-            True if global UCM integration is available, False otherwise
-        """
-        try:
-            from ..capability_manager.integration_service import ucm_integration_service
-            if ucm_integration_service._initialized:
-                logger.debug(f"{self.__class__.__name__}: Using global UCM integration")
-                return True
-            else:
-                logger.debug(f"{self.__class__.__name__}: No UCM integration (using static capabilities)")
-                return False
-        except Exception:
-            logger.debug(f"{self.__class__.__name__}: No UCM integration (using static capabilities)")
-            return False
-
-    def _check_ucm_status(self) -> bool:
-        """Check UCM integration status dynamically.
-
-        Returns:
-            True if UCM integration is available, False otherwise
-        """
-        if not self._ucm_status_logged:
-            if self.ucm_helper:
-                result = self._verify_ucm_helper()
-            else:
-                result = self._check_global_ucm()
-
-            self._ucm_status_logged = True
-            return result
-
-        return bool(self.ucm_helper)
 
     async def get_client(self, ctx: Optional["TenantContext"] = None) -> ReveniumClient:
         """Get or create a Revenium API client.
@@ -386,62 +329,6 @@ class ToolBase(ABC, MetadataProvider):
             Tool response
         """
         pass
-
-    async def execute(
-        self,
-        action: str,
-        *,
-        ctx: Optional["TenantContext"] = None,
-        **kwargs,
-    ) -> List[Union[TextContent, ImageContent, EmbeddedResource]]:
-        """Execute the tool with the given action and parameters.
-
-        Args:
-            action: Action to perform
-            ctx: Optional tenant context for per-request auth (multi-tenant mode).
-                When None, the tool uses the env-based singleton (legacy mode).
-            **kwargs: Action parameters
-
-        Returns:
-            Tool response
-        """
-        # Auth guard runs BEFORE bind_tenant_context and the error-handling
-        # try/except so that a PermissionError propagates to the caller
-        # (FastMCP middleware) instead of being swallowed as a tool error
-        # response, and so we don't bind logging context for a request that
-        # is about to be rejected.
-        if ctx is None:
-            # Fallback to the ContextVar populated by TenantContextMiddleware
-            # (clerk mode). In env mode the ContextVar stays empty and ctx
-            # remains None, preserving Phase 1's cached-self.client behavior.
-            ctx = current_tenant_context()
-            if ctx is None and read_auth_mode() in ("clerk", "api_key"):
-                # Fail closed: the per-request tenant middleware must have run,
-                # otherwise we would silently fall back to the env-mode
-                # cached client and leak cross-tenant data.
-                raise PermissionError(
-                    "Tenant context unavailable — TenantContextMiddleware (clerk) "
-                    "or ApiKeyAuthMiddleware (api_key) did not run"
-                )
-
-        tokens = bind_tenant_context(ctx)
-        start_time = datetime.now()
-        success = False
-
-        try:
-            self._check_ucm_status()
-
-            logger.info(f"Executing {self.tool_name} action: {action}")
-            result = await self.handle_action(action, kwargs, ctx=ctx)
-            success = True
-            return result
-        except Exception as e:
-            logger.error(f"Error in {self.tool_name} action {action}: {e}")
-            return self.format_error_response(e, f"{self.tool_name}.{action}")
-        finally:
-            execution_time = (datetime.now() - start_time).total_seconds() * 1000
-            await self.update_performance_metrics(execution_time, success)
-            clear_tenant_context(tokens)
 
     async def update_performance_metrics(self, execution_time: float, success: bool):
         """Update performance metrics for this tool execution.

@@ -125,8 +125,29 @@ from .unified_tool_base import ToolBase
 _CREATE_REQUIRED_FIELDS = ("name", "metricType", "hardLimit", "windowType", "action")
 
 # The platform returns ownNumbersOnly on reads and hides it from the published contract.
+# warnLevels and warnThresholdAfter are newer than the committed contract snapshot
+# (hypercurrent BACK-5032). Drop the omission once the snapshot's CostControlResource
+# lists both fields.
 COST_CONTROL_FIELDS = ResourceFields(
-    "a cost control", "CostControlResource", contract_omits=("ownNumbersOnly",)
+    "a cost control",
+    "CostControlResource",
+    contract_omits=("ownNumbersOnly", "warnLevels", "warnThresholdAfter"),
+)
+
+WARN_LEVELS_NOTE = (
+    "warnLevels lists a budget's warning levels, each a percent of hardLimit (or of "
+    "warnThreshold on a budget with no hardLimit): 1 to 99.99, at most 2 decimals, at most 10, "
+    "no repeats. Each level sends one warning per period when spend reaches it. A read leaves it "
+    "out when the budget has a single warning. On update, leaving it out keeps the levels and "
+    "null or [] removes them. warnThresholdAfter is read-only: the warning amount the budget "
+    "returns to when a this-period limit change ends, or null; a record sent back with it is "
+    "accepted and the platform ignores it. With levels and a hardLimit, warnThreshold is the lowest level's "
+    "amount, kept by the platform: a different warnThreshold without warnLevels is refused with "
+    "422 WARN_LEVELS_OWN_THE_WARNING. The platform also refuses levels on a budget that follows "
+    "each person's own numbers (see ownNumbersOnly), on a budget with no positive limit, and when "
+    "every level comes to under one cent; a warnThreshold sent beside warnLevels that is not the "
+    "lowest level's line; and removing the hardLimit on a budget with levels unless warnThreshold "
+    "comes as the new limit. The platform's refusal of invalid levels is shown as is."
 )
 
 # CostControlResource (hypercurrent release/v2.29.0) documents the tool metrics, the
@@ -210,20 +231,30 @@ PERSON_NOTICE_KEPT_NOTE = (
 )
 
 NOTIFY_MEASURED_PERSON_NOTE = (
-    "Tell the person this budget measures, by warning them before the limit stops them. The "
-    "choice is saved now; no message is sent yet. Sending true is accepted only on a blocking "
+    "Tell the person this budget measures, by warning them before the limit stops them. From "
+    "platform release 2.31.0, a message is sent when the person passes the budget's warning line "
+    "(warnThreshold), only for a money (TOTAL_COST) budget and only while the company's warnings "
+    "feature is on; an earlier release saves the setting and sends nothing. Each "
+    "budget sends its own warning, so a person under two budgets may get two. A budget counted "
+    "in tokens or anything other than money accepts and keeps the setting but sends nothing. "
+    "Sending true is accepted only on a blocking "
     "budget (or one paused with a warn-only end date) split by person: grouped by SUBSCRIBER, or "
     "limiting one named person with a single SUBSCRIBER IS filter, with a warning line "
-    "(warnThreshold) below its hard limit; otherwise the platform refuses it with a 422. "
+    "below its hard limit; otherwise the platform refuses it with a 422. A budget that gives "
+    "each person their own number has no shared limit to warn against, so the platform refuses "
+    "true on one with a 400. "
     + PERSON_NOTICE_KEPT_NOTE
     + " Nothing is sent while the budget is not a blocking budget split by person with a "
     "warning line below its hard limit, or while it is in shadow mode, switched off or paused."
 )
 
 COPY_DEPARTMENT_ADMINS_NOTE = (
-    "Send the person's department admins one daily summary of the warnings sent to people under "
-    "this budget, so it has nothing in it while notifyMeasuredPerson is off. The choice is saved "
-    "now; no message is sent yet. Accepted and kept under the same rules as "
+    "Include the warnings sent to people under this budget in the one daily summary email to the "
+    "team's administrators and the person's department admins, so it has nothing in it while "
+    "notifyMeasuredPerson is off. From platform release 2.31.0, the summary goes out once a day "
+    "while the company's warnings feature is on; a team administrator sees every person and a "
+    "department admin only the "
+    "people of their own departments. Accepted and kept under the same rules as "
     "notifyMeasuredPerson, except that sending true does not need a warning line. "
     + PERSON_NOTICE_KEPT_NOTE
 )
@@ -237,7 +268,8 @@ PENDING_RETURN_LIST_FIELDS = ("hardLimitUntil", "hardLimitAfter", "periodEndActi
 
 LIST_ENTRY_EXTRA_FIELDS_NOTE = (
     "A list entry carries hardLimitUntil, hardLimitAfter and periodEndAction only while a "
-    "period-only raise is pending, and ownNumbersOnly only when true; get returns every field. "
+    "period-only raise is pending, ownNumbersOnly only when true, and warnLevels only when the "
+    "budget has them; get returns every field. "
     + OWN_NUMBERS_ONLY_NOTE
 )
 
@@ -260,6 +292,10 @@ def _pending_return(control: Dict[str, Any]) -> Dict[str, Any]:
 
 def _own_numbers_only(control: Dict[str, Any]) -> Dict[str, Any]:
     return {"ownNumbersOnly": True} if control.get("ownNumbersOnly") is True else {}
+
+
+def _warn_levels(control: Dict[str, Any]) -> Dict[str, Any]:
+    return {"warnLevels": control["warnLevels"]} if control.get("warnLevels") else {}
 
 
 NOTIFICATION_EMAILS_MAX = 10
@@ -533,8 +569,12 @@ ENFORCEMENT_NOTIFY_ONLY_ROWS_NOTE = (
 
 ENFORCEMENT_OWN_NUMBERS_ONLY_NOTE = (
     OWN_NUMBERS_ONLY_NOTE
-    + " On a get_enforcement_rules row threshold is then 0 and is not a limit, "
-    "warnThreshold and percentUsed are absent and breached is false."
+    + " On a get_enforcement_rules rules row threshold is then 0 and is not a limit, "
+    "warnThreshold and percentUsed have no value and breached is false; for a Member or "
+    "Department Admin the row is judged on the people they may see, so breached can be true, and "
+    "a row that shows the caller's own number carries their own threshold, warnThreshold and "
+    "percentUsed. On a lockedRules row threshold is null and warnThreshold has no value, because "
+    "the caller's own number is not shown there."
 )
 
 BUDGET_HISTORY_ACTIONS = ("list_changes", "get_changes_summary")
@@ -2578,7 +2618,18 @@ class CostControlsManagement(ToolBase):
                         },
                         "warnThreshold": {
                             "type": "number",
-                            "description": "Spend level that raises a warning without enforcing (optional)",
+                            "description": (
+                                "Spend level that raises a warning without enforcing (optional). "
+                                "On a budget with warnLevels and a hardLimit it is the lowest "
+                                "level's amount, set by the platform."
+                            ),
+                        },
+                        "warnLevels": {
+                            "type": ["array", "null"],
+                            "items": {"type": "number", "minimum": 1, "maximum": 99.99},
+                            "maxItems": 10,
+                            "uniqueItems": True,
+                            "description": WARN_LEVELS_NOTE,
                         },
                         "hardLimit": {
                             "type": "number",
@@ -3040,7 +3091,7 @@ class CostControlsManagement(ToolBase):
                     "create": {
                         "control_data": (
                             "dict (required: name, metricType, hardLimit, windowType, action; "
-                            "optional: description, warnThreshold, shadowMode, enabled, groupBy, "
+                            "optional: description, warnThreshold, warnLevels, shadowMode, enabled, groupBy, "
                             "filters, notificationChannelIds, notificationEmails, changeReason, "
                             "aiAnomalyId, notifyMeasuredPerson, copyDepartmentAdmins; periodOnly "
                             "is refused on create). "
@@ -3075,6 +3126,7 @@ class CostControlsManagement(ToolBase):
                     "update(control_id='cc_123', control_data={'hardLimit': 2000, 'changeReason': 'Raised for the Q4 launch'})",
                     "update(control_id='cc_123', control_data={'action': 'WARN_ONLY', 'warnOnlyUntil': '2027-01-15T00:00:00Z'})",
                     "update(control_id='cc_123', control_data={'hardLimit': 2000, 'periodOnly': 'RESTORE_LIMIT'})",
+                    "update(control_id='cc_123', control_data={'warnLevels': [50, 80, 90]})",
                     "create(control_data={'name': 'Search tool cap', 'metricType': 'TOOL_COST', 'hardLimit': 50, 'windowType': 'MONTHLY', 'action': 'BLOCK', 'filters': [{'dimension': 'TOOL', 'operator': 'IS', 'value': 'web-search'}]})",
                     "delete(control_id='cc_123')",
                     "delete(control_id='cc_123', change_reason='Replaced by the department budget')",
@@ -3089,6 +3141,7 @@ class CostControlsManagement(ToolBase):
                     "warnOnlyUntil: " + WARN_ONLY_UNTIL_NOTE,
                     "periodOnly: " + PERIOD_ONLY_NOTE,
                     "notifyMeasuredPerson: " + NOTIFY_MEASURED_PERSON_NOTE,
+                    "warnLevels: " + WARN_LEVELS_NOTE,
                     "copyDepartmentAdmins: " + COPY_DEPARTMENT_ADMINS_NOTE,
                     LIST_ENTRY_EXTRA_FIELDS_NOTE,
                     "A filter row carries either value or values, never both: "
@@ -3411,6 +3464,11 @@ class CostControlsManagement(ToolBase):
                             "action": "update",
                             "control_id": "cc_123",
                             "control_data": {"hardLimit": 2000, "periodOnly": "RESTORE_LIMIT"},
+                        },
+                        "warning_levels": {
+                            "action": "update",
+                            "control_id": "cc_123",
+                            "control_data": {"warnLevels": [50, 80, 90]},
                         },
                         "tool_cost_guardrail": {
                             "action": "create",
@@ -3980,7 +4038,7 @@ class CostControlsManagement(ToolBase):
         Keeps only the identifying and guardrail-shape fields per entry
         (id, name, metricType, thresholds, action, enabled/shadowMode) so a
         large page of controls does not dump every response-view field, plus a
-        pending period-end return and ownNumbersOnly on the entries that have them.
+        pending period-end return, ownNumbersOnly and warnLevels on the entries that have them.
         """
         compact_entries = []
         for entry in result.get("cost_controls", []):
@@ -4000,6 +4058,7 @@ class CostControlsManagement(ToolBase):
                     "shadowMode": entry.get("shadowMode"),
                     **_pending_return(entry),
                     **_own_numbers_only(entry),
+                    **_warn_levels(entry),
                 }
             )
         return {

@@ -10,6 +10,7 @@ from typing import Any, Dict
 
 CODING_ASSISTANT_BILLING_DISPLAY_FIELDS = (
     "apiRateProviders",
+    "spendSources",
     "confirmedProviders",
     "needsReview",
     "classificationSource",
@@ -22,7 +23,12 @@ CODING_ASSISTANT_BILLING_SEMANTICS_NOTE = (
     "On the analytics API their usage counts as spend, valued at API rates, in every "
     "cost read; the setting decides whether an assistant's usage counts, not which cost "
     "source it is reported under, so usage that arrives as coding-assistant telemetry "
-    "stays under the coding_assistant cost source. Every other assistant is treated as "
+    "stays under the coding_assistant cost source. When the settings carry spendSources, "
+    "it says where each assistant's spend is counted from: TEAM_CHOICE means "
+    "apiRateProviders decides, and VENDOR_BILL (GitHub Copilot's value) means the vendor's "
+    "bill is the source and apiRateProviders never lists the assistant; spend counted from a "
+    "vendor's bill is outside the totals of the analytics cost reads by provider. Every assistant "
+    "outside apiRateProviders that is not marked VENDOR_BILL is treated as "
     "subscription or seat-based usage: the analytics API leaves it out of its cost reads "
     "and the AI Assistant dashboards show it only as an API-equivalent estimate. The "
     "legacy analytics endpoints follow the tenant's coding-assistant filter policy "
@@ -35,7 +41,9 @@ CODING_ASSISTANT_CONFIRMATION_NOTE = (
     "in the app, which confirms only the providers the save lists as billed at API "
     "rates and the ones it removes from that list; a new team starts with every "
     "assistant confirmed, and an assistant outside the list keeps its unconfirmed "
-    "treatment. needsReview is true while some assistant has no confirmed pricing mode, "
+    "treatment. An assistant spendSources marks VENDOR_BILL is always listed, whether "
+    "or not anyone confirmed it. needsReview is true while some assistant has no "
+    "confirmed pricing mode, "
     "including a team still on the account's default settings. classificationSource "
     "says where the policy in force came from: team_explicit when the team has settings "
     "someone answered for (saved, confirmed per assistant, or the answered defaults a "

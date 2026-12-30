@@ -48,7 +48,7 @@ DEPARTMENT_FLOOR_NOTE = (
     "figures do not add up to the totals above."
 )
 INCOMPLETE_TOTALS_NOTE = (
-    "Some checks could not run (marked failed below), so these totals are incomplete."
+    "Some figures could not be fully read, so these totals are incomplete."
 )
 DEPARTMENTS_INCOMPLETE_NOTE = (
     "Some department savings could not be counted. Still give the departments in the "
@@ -68,7 +68,7 @@ class SavingsFindingsFormatter:
     """Render the savings report with the platform's totals and a bounded person list."""
 
     def format(self, findings: SavingsFindings, query: SavingsFindingsQuery) -> str:
-        lines = self._header(findings, query) + self._totals(findings.totals)
+        lines = self._header(findings, query) + self._totals(findings.totals, findings.unread_notes)
         lines += self._assistants(findings)
         if query.level == DEPARTMENT_LEVEL and findings.departments is not None:
             lines += self._departments(findings.departments)
@@ -105,7 +105,7 @@ class SavingsFindingsFormatter:
         return lines
 
     @staticmethod
-    def _totals(totals: SavingsTotals) -> List[str]:
+    def _totals(totals: SavingsTotals, unread_notes: List[str]) -> List[str]:
         lines = [
             "**Totals**",
             TOTALS_NOTE,
@@ -117,7 +117,8 @@ class SavingsFindingsFormatter:
             lines.append(f"- Assistants counted: {totals.assistants_counted}")
         if totals.assistants_left_out:
             lines.append(f"- Assistants left out: {', '.join(totals.assistants_left_out)}")
-        if totals.complete is False:
+        lines += [f"- {note}" for note in unread_notes]
+        if totals.complete is False and not unread_notes:
             lines.append(INCOMPLETE_TOTALS_NOTE)
         return lines + [""]
 

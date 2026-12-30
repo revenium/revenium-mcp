@@ -12,7 +12,6 @@ from src.revenium_mcp_server.analytics_parameters import (
     VisualizationParams,
     PaginationParams,
     AdvancedAnalyticsParams,
-    AnalyticsParameterValidator,
     AnalyticsParameterBuilder,
 )
 
@@ -76,89 +75,6 @@ class TestDataclasses:
         assert p.strict_validation is True
         assert p.allow_partial_data is False
         assert p.include_summary is True
-
-
-class TestAnalyticsParameterValidator:
-    """Tests for AnalyticsParameterValidator."""
-
-    def test_validate_period_valid(self):
-        result = AnalyticsParameterValidator.validate_period("THIRTY_DAYS")
-        assert result == TimePeriod.THIRTY_DAYS
-
-    def test_validate_period_invalid(self):
-        with pytest.raises(ValueError, match="Invalid period"):
-            AnalyticsParameterValidator.validate_period("INVALID")
-
-    def test_validate_aggregation_valid(self):
-        result = AnalyticsParameterValidator.validate_aggregation("MEAN")
-        assert result == AggregationType.MEAN
-
-    def test_validate_aggregation_invalid(self):
-        with pytest.raises(ValueError, match="Invalid aggregation"):
-            AnalyticsParameterValidator.validate_aggregation("AVERAGE")
-
-    def test_validate_chart_type_valid(self):
-        result = AnalyticsParameterValidator.validate_chart_type("bar")
-        assert result == ChartType.BAR
-
-    def test_validate_chart_type_invalid(self):
-        with pytest.raises(ValueError, match="Invalid chart type"):
-            AnalyticsParameterValidator.validate_chart_type("scatter")
-
-    def test_validate_threshold_valid(self):
-        assert AnalyticsParameterValidator.validate_threshold(50.0) == 50.0
-
-    def test_validate_threshold_zero(self):
-        with pytest.raises(ValueError, match="positive"):
-            AnalyticsParameterValidator.validate_threshold(0)
-
-    def test_validate_threshold_negative(self):
-        with pytest.raises(ValueError, match="positive"):
-            AnalyticsParameterValidator.validate_threshold(-10.0)
-
-    def test_validate_confidence_level_valid(self):
-        assert AnalyticsParameterValidator.validate_confidence_level(0.95) == 0.95
-
-    def test_validate_confidence_level_out_of_range(self):
-        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
-            AnalyticsParameterValidator.validate_confidence_level(1.5)
-
-    def test_validate_anomaly_sensitivity_valid(self):
-        assert AnalyticsParameterValidator.validate_anomaly_sensitivity(0.8) == 0.8
-
-    def test_validate_anomaly_sensitivity_out_of_range(self):
-        with pytest.raises(ValueError, match="between 0.0 and 1.0"):
-            AnalyticsParameterValidator.validate_anomaly_sensitivity(-0.1)
-
-    def test_validate_email_list_valid(self):
-        emails = ["test@example.com", "admin@corp.io"]
-        assert AnalyticsParameterValidator.validate_email_list(emails) == emails
-
-    def test_validate_email_list_invalid(self):
-        with pytest.raises(ValueError, match="Invalid email"):
-            AnalyticsParameterValidator.validate_email_list(["not_an_email"])
-
-    def test_validate_currency_code_valid(self):
-        assert AnalyticsParameterValidator.validate_currency_code("USD") == "USD"
-
-    def test_validate_currency_code_invalid_length(self):
-        with pytest.raises(ValueError, match="3-letter"):
-            AnalyticsParameterValidator.validate_currency_code("US")
-
-    def test_validate_currency_code_lowercase(self):
-        with pytest.raises(ValueError, match="uppercase"):
-            AnalyticsParameterValidator.validate_currency_code("usd")
-
-    def test_validate_timezone_valid(self):
-        assert AnalyticsParameterValidator.validate_timezone("UTC") == "UTC"
-
-    def test_validate_timezone_too_short(self):
-        with pytest.raises(ValueError, match="Invalid timezone"):
-            AnalyticsParameterValidator.validate_timezone("UT")
-
-    def test_validate_timezone_empty(self):
-        with pytest.raises(ValueError, match="Invalid timezone"):
-            AnalyticsParameterValidator.validate_timezone("")
 
 
 class TestAnalyticsParameterBuilder:

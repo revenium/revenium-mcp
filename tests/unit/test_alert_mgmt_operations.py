@@ -1781,6 +1781,17 @@ class TestBudgetPortfolioGroupLimit:
         schema = (await alert_mgmt._get_input_schema())["properties"]["group_limit"]
         assert (schema["minimum"], schema["maximum"]) == (1, 100)
 
+    @pytest.mark.asyncio
+    async def test_the_input_schema_and_the_help_say_group_limit_names_the_nearest_groups(self, alert_mgmt):
+        schema = (await alert_mgmt._get_input_schema())["properties"]["group_limit"]
+        examples = _text(await alert_mgmt._handle_get_examples({"alert_type": "cumulative_usage"}))
+        help_text = " ".join(examples.replace("\n# ", " ").split())
+
+        for text in (schema["description"], help_text):
+            assert "the groups nearest the limit that are still under it" in text
+            assert "at most 10 and never more than group_limit" in text
+        assert "get_budget_portfolio(page=0, group_limit=10)" in examples
+
 
 # ---------------------------------------------------------------------------
 # BACK-7509: get_budget_portfolio period_totals -> periodTotals, answered on page 0
@@ -2507,10 +2518,66 @@ class TestHandleGetBudgetPortfolio:
         assert "None" not in text
         assert "0 of 2 groups at or over the threshold" in text
 
+    _GROUPED_ENTRY_LINE = (
+        "- Multi-Model Budget (`g1`) · metric TOTAL_COST · $460.00/$500.00 summed across groups"
+        " · 92% used summed across groups"
+        " · highest group 60% used (the figure the per-group alert uses)"
+        " · risk LOW (from the highest group) · 0 of 2 groups at or over the threshold"
+    )
+
+    async def _grouped_entry_line(self, alert_mgmt, mock_client, **over):
+        text = await self._render_portfolio(alert_mgmt, mock_client, [self._grouped_entry(**over)])
+        return next(ln for ln in text.splitlines() if "`g1`" in ln)
+
+    @pytest.mark.asyncio
+    async def test_portfolio_grouped_entry_shows_the_groups_close_to_the_limit(
+        self, alert_mgmt, mock_client
+    ):
+        """BACK-8430: the count covers 80% up to 100%; the named groups are the nearest
+        ones under the limit, in the platform's order, whether or not they reached 80%."""
+        line = await self._grouped_entry_line(
+            alert_mgmt, mock_client,
+            groupsCloseToLimit=1,
+            closestGroups=[
+                {"groupValue": "acme-corp", "groupDisplayName": "Acme *Corp*\nLtd",
+                 "currentValue": 450.25, "percentUsed": 0.9005},
+                {"groupValue": "beta", "groupDisplayName": "", "currentValue": 160.0, "percentUsed": 0.32},
+            ],
+        )
+        assert line == (
+            f"{self._GROUPED_ENTRY_LINE}"
+            " · groups at 80% or more of the threshold and under 100%: 1 (the unattributed group and deleted departments' groups are not counted)"
+            " · groups nearest the threshold and still under it: Acme \\*Corp\\* Ltd $450.25, beta $160.00"
+        )
+
+    @pytest.mark.asyncio
+    async def test_portfolio_grouped_entry_shows_the_close_count_without_named_groups(
+        self, alert_mgmt, mock_client
+    ):
+        """Without group_limit the platform sends the count alone, and a measured zero is a figure."""
+        line = await self._grouped_entry_line(alert_mgmt, mock_client, groupsCloseToLimit=0)
+        assert line == (
+            f"{self._GROUPED_ENTRY_LINE} · groups at 80% or more of the threshold and under 100%: 0 (the unattributed group and deleted departments' groups are not counted)"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "fields",
+        [{}, {"groupsCloseToLimit": None, "closestGroups": None}, {"closestGroups": []}],
+        ids=["absent", "null", "no-group-under-the-limit"],
+    )
+    async def test_portfolio_grouped_entry_without_close_groups_renders_as_before(
+        self, alert_mgmt, mock_client, fields
+    ):
+        line = await self._grouped_entry_line(alert_mgmt, mock_client, **fields)
+        assert line == self._GROUPED_ENTRY_LINE
+
     @pytest.mark.asyncio
     async def test_portfolio_ungrouped_entry_renders_as_before(self, alert_mgmt, mock_client):
         """A null groupCount is an ungrouped budget: no group wording at all."""
-        entry = self._entry(groupCount=None, worstPercentUsed=None, groupsOverLimit=None, risk="LOW")
+        entry = self._entry(
+            groupCount=None, worstPercentUsed=None, groupsOverLimit=None, groupsCloseToLimit=None, risk="LOW"
+        )
         text = await self._render_portfolio(alert_mgmt, mock_client, [entry])
         line = next(ln for ln in text.splitlines() if "`a1`" in ln)
         assert line == (

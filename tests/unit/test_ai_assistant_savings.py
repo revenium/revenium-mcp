@@ -7,6 +7,7 @@ import pytest
 
 from src.revenium_mcp_server.analytics.formatters.savings_findings_formatter import (
     ASSISTANT_NOT_ENABLED_NOTE,
+    INCOMPLETE_TOTALS_NOTE,
     PERSON_ROWS_SHOWN,
     SAVINGS_NOT_ENABLED_MESSAGE,
     SAVINGS_UNAVAILABLE_MESSAGE,
@@ -305,6 +306,65 @@ class TestPersonLevel:
         assert "max-effort not checked: Not available for this team yet." in text
         assert "- Requests sent above the default effort: $1,235 (from Sam Lee)" in text
         assert "The platform found no savings rows in this window." in text
+
+
+COMPLETE_PERSON_ANSWER = """**Coding-assistant savings findings (by person)**
+
+**Window**: 2026-09-27T00:00:00.000Z to 2026-10-27T00:00:00.000Z
+
+**Totals**
+These totals are the platform's own figures: copy them, never add the rows below up to get them.
+- Savings a month: $1,840
+- Spend to inspect a month: $1,235
+- AI Insights savings: $420
+- Assistants counted: 1
+- Assistants left out: Cursor
+
+**By assistant**
+- Claude Code: savings $1,840 a month, spend to inspect $1,235
+  - max-effort not checked: Not available for this team yet.
+
+**Savings, largest first**
+page and size do not apply at level=person: the platform returns every row at once.
+1. Saving 1: $1,210 a month (from Avery Kim)
+
+**Spend to inspect**
+- Requests sent above the default effort: $1,235 (from Sam Lee)
+"""
+
+
+class TestUnreadFigures:
+    NOTES = [
+        "Some checks could not be fully read for this reply, so this figure may be low: "
+        "the savings total (Claude Code: Old model versions).",
+        "AI Insights could not be read for this reply, so its savings are unknown.",
+    ]
+    INCOMPLETE = {"totals": {**TOTALS, "complete": False}}
+
+    @pytest.mark.asyncio
+    async def test_an_answer_without_notes_reads_as_before(self, tool):
+        text = await _answer(tool, {"level": "person"}, _client(_person_report([_person_row(1, 1210)])))
+        assert text == COMPLETE_PERSON_ANSWER
+
+    @pytest.mark.asyncio
+    async def test_each_note_is_printed_under_the_totals_in_place_of_the_general_one(self, tool):
+        report = {**_person_report([]), **self.INCOMPLETE, "savingsNotes": self.NOTES}
+        text = await _answer(tool, {"level": "person"}, _client(report))
+        assert f"- Assistants left out: Cursor\n- {self.NOTES[0]}\n- {self.NOTES[1]}\n\n" in text
+        assert INCOMPLETE_TOTALS_NOTE not in text
+
+    @pytest.mark.asyncio
+    async def test_a_department_answer_keeps_the_general_sentence_beside_its_own_notes(self, tool):
+        report = {**DEPARTMENT_REPORT, **self.INCOMPLETE, "departmentNotes": self.NOTES}
+        text = await _answer(tool, {}, _client(report))
+        assert INCOMPLETE_TOTALS_NOTE in text
+        assert text.count(self.NOTES[0]) == 1
+
+    @pytest.mark.asyncio
+    async def test_incomplete_totals_without_notes_do_not_blame_a_failed_check(self, tool):
+        text = await _answer(tool, {"level": "person"}, _client({**_person_report([]), **self.INCOMPLETE}))
+        assert "Some figures could not be fully read, so these totals are incomplete." in text
+        assert "failed" not in text
 
 
 class TestDepartmentLevel:

@@ -91,18 +91,16 @@ class TestOnboardingToolsCommonBehavior:
     """Test common behavior across onboarding tools."""
 
     def test_welcome_setup_inherits_from_tool_base(self):
-        """WelcomeSetup must inherit ToolBase and expose execute()."""
+        """WelcomeSetup must inherit ToolBase."""
         from src.revenium_mcp_server.tools_decomposed.unified_tool_base import ToolBase
         tool = WelcomeSetup()
         assert isinstance(tool, ToolBase)
-        assert callable(tool.execute)
 
     def test_configuration_status_inherits_from_tool_base(self):
-        """ConfigurationStatus must inherit ToolBase and expose execute()."""
+        """ConfigurationStatus must inherit ToolBase."""
         from src.revenium_mcp_server.tools_decomposed.unified_tool_base import ToolBase
         tool = ConfigurationStatus()
         assert isinstance(tool, ToolBase)
-        assert callable(tool.execute)
 
     def test_tools_have_different_names(self):
         """Test tools have unique names."""

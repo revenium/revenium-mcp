@@ -4396,17 +4396,18 @@ class ReveniumClient:
         400, 401, 403, 404 and 500 answer an application/json ApiError, and 409,
         422, 429 and 504 a */* ApiError.
 
-        confirmedProviders, classificationSource, confidence, needsReview and
-        persistence are read-only; the deprecated enabled, defaultProviders and
-        allowUserOverride fields are still returned for stored-policy
-        compatibility.
+        spendSources, confirmedProviders, classificationSource, confidence,
+        needsReview and persistence are read-only; the deprecated enabled,
+        defaultProviders and allowUserOverride fields are still returned for
+        stored-policy compatibility.
 
         Args:
             team_id: The team ID
 
         Returns:
             Settings carrying apiRateProviders, confirmedProviders, needsReview,
-            classificationSource, confidence and persistence
+            classificationSource, confidence, persistence and, from platform
+            2.31, spendSources
         """
         params = self._add_tenant_id_to_params()
         return cast(Dict[str, Any], await self.get(
